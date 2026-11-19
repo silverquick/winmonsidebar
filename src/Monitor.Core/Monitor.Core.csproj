@@ -5,6 +5,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Monitor.Windows" />
+    <InternalsVisibleTo Include="Monitor.Optional.Lhm" />
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>Monitor.App.Tests</_Parameter1>
     </AssemblyAttribute>

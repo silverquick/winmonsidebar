@@ -1,4 +1,5 @@
 using System.Globalization;
+using Monitor.Core;
 using Monitor.Core.Abstractions;
 using Monitor.Core.Models;
 using Monitor.Windows.Native;
@@ -11,7 +12,7 @@ namespace Monitor.Windows.Providers;
 /// PDH の GPU カウンターが存在しない環境 (古い Windows / RDP セッションなど) では
 /// IsAvailable=false のまま GpuSnapshot.Empty を返し続ける。
 /// </summary>
-public sealed class GpuProvider : IMetricProvider<GpuSnapshot>
+public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationRetryProvider
 {
     private readonly Func<IGpuVendorSensors?>? _vendorSensorsFactory;
     private IGpuVendorSensors? _vendorSensors;
@@ -21,6 +22,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>
     private PdhMultiCounter? _dedicatedMemoryCounter;
     private IReadOnlyList<DxgiAdapterInfo> _adapters = Array.Empty<DxgiAdapterInfo>();
     private bool _disposed;
+    private readonly InitializationRetry _initialization;
     private GpuSnapshot _lastSuccessfulSnapshot = GpuSnapshot.Empty;
     private long _failedAdapterLuid;
     private string? _failedAdapterCounter;
@@ -46,6 +48,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>
     public GpuProvider(Func<IGpuVendorSensors?>? vendorSensorsFactory = null)
     {
         _vendorSensorsFactory = vendorSensorsFactory;
+        _initialization = new(InitializeCore);
     }
 
     public string Name => "GPU";
@@ -54,17 +57,32 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>
 
     public bool LastSampleFailed { get; private set; }
 
-    public string? LastFailureReason => _failedAdapterCounter is not null ? $"{_failedAdapterCounter}: LUID=0x{_failedAdapterLuid:X16}, no valid adapter items" :
+    public string? LastFailureReason => _initialization.Pending ? "GPU initialization pending retry" : _failedAdapterCounter is not null ? $"{_failedAdapterCounter}: LUID=0x{_failedAdapterLuid:X16}, no valid adapter items" :
         _query is { LastCollectionStatus: not 0 } ? $"PdhCollectQueryData: 0x{_query.LastCollectionStatus:X8}" :
         _engineCounter?.LastReadFailed == true ? $"{_engineCounter.Path}: 0x{_engineCounter.LastNativeStatus:X8}" :
         _dedicatedMemoryCounter?.LastReadFailed == true ? $"{_dedicatedMemoryCounter.Path}: 0x{_dedicatedMemoryCounter.LastNativeStatus:X8}" :
         "PDH collect / GPU sample failed";
 
-    public void Initialize()
+    internal GpuProvider(Func<InitializationResult> initialize, TimeProvider time) : this()
+    {
+        _initialization = new(() =>
+        {
+            InitializationResult result;
+            try { result = initialize(); }
+            catch { result = InitializationResult.Retry; }
+            IsAvailable = result != InitializationResult.Unsupported;
+            return result;
+        }, time);
+    }
+
+    public void Initialize() => _initialization.Initialize();
+    public void StopInitializationRetries() => _initialization.Stop();
+
+    private InitializationResult InitializeCore()
     {
         if (_disposed)
         {
-            return;
+            return InitializationResult.Unsupported;
         }
 
         try
@@ -93,17 +111,27 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>
             _query = PdhQuery.TryCreate();
             if (_query is null)
             {
-                IsAvailable = false;
-                return;
+                IsAvailable = true;
+                return InitializationResult.Retry;
             }
 
             // "GPU Engine" is the counter that must exist for GPU usage reporting to make sense at
             // all; "GPU Adapter Memory" is nice-to-have (VRAM totals still work without it, just as
             // zero) so its absence does not affect IsAvailable.
             _engineCounter = _query.AddMultiCounter(@"\GPU Engine(*)\Utilization Percentage");
+            uint engineStatus = _query.LastAddStatus;
             _dedicatedMemoryCounter = _query.AddMultiCounter(@"\GPU Adapter Memory(*)\Dedicated Usage");
 
-            IsAvailable = _engineCounter is not null;
+            if (_engineCounter is null)
+            {
+                _query.Dispose();
+                _query = null;
+                // Only explicit missing object/counter statuses mean permanent unsupported.
+                bool unsupported = engineStatus is 0xC0000BB8 or 0xC0000BB9;
+                IsAvailable = !unsupported;
+                return unsupported ? InitializationResult.Unsupported : InitializationResult.Retry;
+            }
+            IsAvailable = true;
 
             if (IsAvailable)
             {
@@ -114,18 +142,44 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>
         }
         catch
         {
-            IsAvailable = false;
+            _query?.Dispose();
+            _query = null;
+            _engineCounter = _dedicatedMemoryCounter = null;
+            IsAvailable = true;
+            return InitializationResult.Retry;
         }
+        return InitializationResult.Ready;
     }
 
     public GpuSnapshot Sample(TimeSpan elapsed)
     {
+        if (!System.Threading.Monitor.TryEnter(_initialization.Gate))
+        {
+            LastSampleFailed = true;
+            return GpuSnapshot.Empty;
+        }
+        try
+        {
+            if (_disposed) return GpuSnapshot.Empty;
+            _initialization.Tick();
+            if (_initialization.Pending)
+            {
+                LastSampleFailed = true;
+                return GpuSnapshot.Empty;
+            }
+            return SampleCore(elapsed);
+        }
+        finally { System.Threading.Monitor.Exit(_initialization.Gate); }
+    }
+
+    private GpuSnapshot SampleCore(TimeSpan elapsed)
+    {
+        LastSampleFailed = false;
         if (!IsAvailable || _query is null || _engineCounter is null)
         {
             return GpuSnapshot.Empty;
         }
 
-        LastSampleFailed = false;
         _failedAdapterCounter = null;
         try
         {
@@ -456,12 +510,19 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>
 
     public void Dispose()
     {
+        _initialization.Stop();
+        lock (_initialization.Gate) DisposeCore();
+    }
+
+    private void DisposeCore()
+    {
         if (_disposed)
         {
             return;
         }
 
         _disposed = true;
+        IsAvailable = false;
         _query?.Dispose();
 
         try
