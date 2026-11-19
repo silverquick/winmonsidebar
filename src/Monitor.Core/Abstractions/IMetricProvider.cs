@@ -58,3 +58,9 @@ public interface IThermalProvider : IMetricProvider<ThermalSnapshot>
     /// </summary>
     bool RequiresElevation { get; }
 }
+
+/// <summary>終了開始時に予約中の再初期化を止める。実行中の処理は Dispose まで所有する。</summary>
+public interface IInitializationRetryProvider
+{
+    void StopInitializationRetries();
+}

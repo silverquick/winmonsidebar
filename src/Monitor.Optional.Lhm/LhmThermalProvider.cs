@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Monitor.Core;
 using System.Security.Principal;
 using LibreHardwareMonitor.Hardware;
 using Monitor.Core.Abstractions;
@@ -11,7 +12,7 @@ namespace Monitor.Optional.Lhm;
 /// 管理者権限で起動されたときだけ有効化される。管理者でなければ何もせず、
 /// 常に空の <see cref="ThermalSnapshot"/> を返す（アプリ本体は通常どおり動き続ける）。
 /// </summary>
-public sealed partial class LhmThermalProvider : IThermalProvider
+public sealed partial class LhmThermalProvider : IThermalProvider, IInitializationRetryProvider
 {
     private readonly IReadOnlyDictionary<string, string> _sensorAliases;
     private readonly HashSet<string> _hiddenSensors;
@@ -30,6 +31,9 @@ public sealed partial class LhmThermalProvider : IThermalProvider
     }
 
     private Computer? _computer;
+    private bool _disposed;
+    private readonly InitializationRetry _initialization;
+    private ThermalSnapshot _unavailableSnapshot = ThermalSnapshot.Empty;
     private bool _isElevated;
 
     /// <param name="sensorAliases">
@@ -42,6 +46,7 @@ public sealed partial class LhmThermalProvider : IThermalProvider
     {
         _sensorAliases = sensorAliases ?? new Dictionary<string, string>();
         _hiddenSensors = NormalizeHiddenSensors(hiddenSensors);
+        _initialization = new(InitializeCore);
     }
 
     internal static HashSet<string> NormalizeHiddenSensors(IEnumerable<string>? hiddenSensors) =>
@@ -60,17 +65,34 @@ public sealed partial class LhmThermalProvider : IThermalProvider
 
     public string PawnIoStatus { get; private set; } = "unchecked";
 
-    public void Initialize()
+    internal LhmThermalProvider(Func<InitializationResult> initialize, TimeProvider time) : this()
+    {
+        _initialization = new(() =>
+        {
+            InitializationResult result;
+            try { result = initialize(); }
+            catch { result = InitializationResult.Retry; }
+            IsAvailable = result != InitializationResult.Unsupported;
+            return result;
+        }, time);
+    }
+
+    public string? LastFailureReason => _initialization.Pending ? "LHM initialization pending retry" : "LHM sensor sample failed";
+    public void Initialize() => _initialization.Initialize();
+    public void StopInitializationRetries() => _initialization.Stop();
+
+    private InitializationResult InitializeCore()
     {
         try
         {
             _isElevated = IsRunningElevated();
+            _unavailableSnapshot = ThermalSnapshot.Empty with { IsElevated = _isElevated, Source = "none" };
             if (!_isElevated)
             {
                 // 管理者でなければ Computer.Open() を呼ばない（ドライバロードを試みて無駄に失敗するため）。
                 PawnIoStatus = "skipped(not-elevated)";
                 IsAvailable = false;
-                return;
+                return InitializationResult.Unsupported;
             }
 
             PawnIoStatus = QueryPawnIoServiceStatus();
@@ -87,8 +109,8 @@ public sealed partial class LhmThermalProvider : IThermalProvider
                 IsPsuEnabled = false,
             };
 
-            computer.Open();
             _computer = computer;
+            computer.Open();
 
             bool hasAnySensor = false;
             foreach (IHardware hw in computer.Hardware)
@@ -107,21 +129,44 @@ public sealed partial class LhmThermalProvider : IThermalProvider
                 CloseComputerSafe();
                 _computer = null;
             }
+            return hasAnySensor ? InitializationResult.Ready : InitializationResult.Unsupported;
         }
         catch
         {
-            IsAvailable = false;
+            IsAvailable = true;
             CloseComputerSafe();
             _computer = null;
+            return InitializationResult.Retry;
         }
     }
 
     public ThermalSnapshot Sample(TimeSpan elapsed)
     {
+        if (!System.Threading.Monitor.TryEnter(_initialization.Gate))
+        {
+            LastSampleFailed = true;
+            return _unavailableSnapshot;
+        }
+        try
+        {
+            if (_disposed) return _unavailableSnapshot;
+            _initialization.Tick();
+            if (_initialization.Pending)
+            {
+                LastSampleFailed = true;
+                return _unavailableSnapshot;
+            }
+            return SampleCore(elapsed);
+        }
+        finally { System.Threading.Monitor.Exit(_initialization.Gate); }
+    }
+
+    private ThermalSnapshot SampleCore(TimeSpan elapsed)
+    {
         LastSampleFailed = false;
         if (!IsAvailable || (_computer is null && _hardwareForTest is null))
         {
-            return ThermalSnapshot.Empty with { IsElevated = _isElevated, Source = "none" };
+            return _unavailableSnapshot;
         }
 
         try
@@ -170,15 +215,21 @@ public sealed partial class LhmThermalProvider : IThermalProvider
         catch
         {
             LastSampleFailed = true;
-            return ThermalSnapshot.Empty with { IsElevated = _isElevated, Source = "none" };
+            return _unavailableSnapshot;
         }
     }
 
     public void Dispose()
     {
-        IsAvailable = false;
-        CloseComputerSafe();
-        _computer = null;
+        _initialization.Stop();
+        lock (_initialization.Gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            IsAvailable = false;
+            CloseComputerSafe();
+            _computer = null;
+        }
     }
 
     private void CloseComputerSafe()
@@ -288,28 +339,14 @@ public sealed partial class LhmThermalProvider : IThermalProvider
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseServiceHandle(IntPtr hSCObject);
 
+    // Enumeration failures propagate to InitializeCore and are retryable, not unsupported.
     private static bool HardwareHasAnySensor(IHardware hw)
     {
-        try
+        if (hw.Sensors.Length > 0) return true;
+        foreach (IHardware sub in hw.SubHardware)
         {
-            if (hw.Sensors.Length > 0)
-            {
-                return true;
-            }
-
-            foreach (IHardware sub in hw.SubHardware)
-            {
-                if (HardwareHasAnySensor(sub))
-                {
-                    return true;
-                }
-            }
+            if (HardwareHasAnySensor(sub)) return true;
         }
-        catch
-        {
-            // 無視して false 扱い。
-        }
-
         return false;
     }
 

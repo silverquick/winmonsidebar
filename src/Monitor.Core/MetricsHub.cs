@@ -477,6 +477,9 @@ public sealed class MetricsHub : IAsyncDisposable
 
     private async Task DisposeCoreAsync()
     {
+        // Fence queued retries before waiting for any lane / deferred provider teardown.
+        (_gpu as IInitializationRetryProvider)?.StopInitializationRetries();
+        (_thermal as IInitializationRetryProvider)?.StopInitializationRetries();
         var deadline = Stopwatch.StartNew();
         CancellationTokenSource? cts = _cts;
         Task? loopTask = _loopTask;

@@ -383,6 +383,7 @@ public sealed class PdhQuery : IDisposable
 {
     internal Func<bool>? CollectForTest { get; set; }
     public uint LastCollectionStatus { get; private set; }
+    internal uint LastAddStatus { get; private set; }
     internal int CollectionCount { get; private set; }
     private readonly SafePdhQueryHandle _handle;
     private readonly List<PdhMultiCounter> _multiCounters = new();
@@ -448,7 +449,7 @@ public sealed class PdhQuery : IDisposable
 
         try
         {
-            uint status = Pdh.PdhAddEnglishCounterW(_handle.DangerousGetHandle(), englishPath, IntPtr.Zero, out IntPtr counterHandle);
+            uint status = LastAddStatus = Pdh.PdhAddEnglishCounterW(_handle.DangerousGetHandle(), englishPath, IntPtr.Zero, out IntPtr counterHandle);
             if (status != 0 || counterHandle == IntPtr.Zero)
             {
                 return null;
@@ -460,6 +461,7 @@ public sealed class PdhQuery : IDisposable
         }
         catch
         {
+            LastAddStatus = Pdh.PDH_INVALID_ARGUMENT;
             return null;
         }
     }
