@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.IO;
+using System.Runtime.InteropServices;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Monitor.Core;
 using Monitor.Core.Abstractions;
@@ -65,6 +67,119 @@ public sealed class B18MemoryProviderTests
         Assert.AreEqual(0UL, sample.StandbyBytes);
         Assert.AreEqual(0.0, sample.PageFileUsagePercent);
         rig.Collected = true;
+        rig.Sample();
+        Assert.IsFalse(rig.Provider.LastSampleFailed);
+        Assert.IsNull(rig.Provider.LastFailureReason);
+    }
+
+    [TestMethod]
+    public void FailedCollectCannotPopulatePageFilesFromStaleWildcardDuringSlowRefresh()
+    {
+        using var rig = new MemoryRig();
+        string path = Path.GetTempFileName();
+        IntPtr name = Marshal.StringToHGlobalUni(path);
+        try
+        {
+            using (var file = File.OpenWrite(path)) file.SetLength(1000);
+            int wildcardReads = 0;
+            uint ReadArray(IntPtr handle, uint format, ref uint size, ref uint count, IntPtr buffer)
+            {
+                wildcardReads++;
+                count = 1;
+                uint required = (uint)Marshal.SizeOf<PDH_FMT_COUNTERVALUE_ITEM_W>();
+                if (buffer == IntPtr.Zero || size < required) { size = required; return Pdh.PDH_MORE_DATA; }
+                Marshal.StructureToPtr(new PDH_FMT_COUNTERVALUE_ITEM_W
+                {
+                    szName = name, FmtValue = new() { CStatus = 0, doubleValue = 40 },
+                }, buffer, false);
+                return 0; // Still returns the previous successful value after Collect fails.
+            }
+            using var wildcard = new PdhMultiCounter("pagefile-test", new IntPtr(1), ReadArray);
+            rig.Set("_pagingFileUsageMultiCounter", wildcard);
+            rig.Set("_pagingFileUsagePeakMultiCounter", wildcard);
+            rig.Set("_pagingFileUsagePercentTotalCounter", rig.Counter);
+            int nativeReads = 0;
+            rig.Provider.ReadPageFilesNativeForTest = _ => { nativeReads++; return Array.Empty<PageFileInfo>(); };
+            rig.Set("_lastSlowRefreshUtc", DateTime.MinValue);
+            var good = rig.Sample();
+            Assert.AreEqual(1, good.PageFiles.Count);
+            Assert.AreEqual(1000UL, good.PageFileTotalBytes);
+            Assert.AreEqual(400UL, good.PageFileUsedBytes);
+            Assert.AreEqual(40.0, good.PageFileUsagePercent);
+            Assert.IsFalse(rig.Provider.LastSampleFailed);
+            int reads = wildcardReads;
+
+            rig.Collected = false;
+            rig.Set("_lastSlowRefreshUtc", DateTime.MinValue);
+            var failed = rig.Sample();
+            Assert.AreEqual(2, nativeReads, "Sample must execute the real slow refresh and native-to-PDH fallback decision.");
+            Assert.AreEqual(reads, wildcardReads, "Failed Collect must prevent both wildcard reads.");
+            Assert.AreEqual(0, failed.PageFiles.Count);
+            Assert.AreEqual(0UL, failed.PageFileTotalBytes);
+            Assert.AreEqual(0.0, failed.PageFileUsagePercent);
+            Assert.IsTrue(rig.Provider.LastSampleFailed);
+
+            rig.Collected = true;
+            rig.Set("_lastSlowRefreshUtc", DateTime.MinValue);
+            Assert.AreEqual(40.0, rig.Sample().PageFileUsagePercent);
+            Assert.IsFalse(rig.Provider.LastSampleFailed);
+        }
+        finally { Marshal.FreeHGlobal(name); File.Delete(path); }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void PagingFileScalarFailureAfterWarmupRequiresCapacityAlternative(bool alternative)
+    {
+        using var rig = new MemoryRig();
+        rig.Set("_pagingFileUsagePercentTotalCounter", rig.Scalar("paging-file-test"));
+        if (alternative) rig.Set("_pageFiles", new PageFileInfo[]
+        {
+            new() { Path = "Z:\\pagefile.sys", TotalBytes = 1000, UsedBytes = 250 },
+        });
+        rig.ApiStatus = Pdh.PDH_NO_DATA;
+        rig.Sample();
+        Assert.IsFalse(rig.Provider.LastSampleFailed, "Initial PDH warm-up remains exempt.");
+        var failed = rig.Sample();
+        Assert.AreEqual(!alternative, rig.Provider.LastSampleFailed);
+        Assert.AreEqual(alternative ? 25.0 : 0.0, failed.PageFileUsagePercent);
+        if (!alternative)
+        {
+            StringAssert.Contains(rig.Provider.LastFailureReason!, "paging-file-test");
+            StringAssert.Contains(rig.Provider.LastFailureReason!, $"0x{Pdh.PDH_NO_DATA:X8}");
+        }
+        rig.ApiStatus = 0;
+        rig.Sample();
+        Assert.IsFalse(rig.Provider.LastSampleFailed);
+        Assert.IsNull(rig.Provider.LastFailureReason);
+    }
+
+    [TestMethod]
+    [DataRow("_poolPagedCounter")]
+    [DataRow("_poolNonPagedCounter")]
+    public void PoolFailureDiagnosticsIncludeFreshScalarPathAndCode(string field)
+    {
+        using var rig = new MemoryRig();
+        uint Read(IntPtr handle, uint format, out uint type, out PDH_FMT_COUNTERVALUE value)
+        {
+            type = 0;
+            value = default;
+            return Pdh.PDH_INVALID_DATA;
+        }
+        rig.Set(field, new PdhCounter(field, new IntPtr(2), Read) { Query = rig.Counter.Query });
+        rig.Sample();
+        Assert.IsFalse(rig.Provider.LastSampleFailed, "Fresh GetPerformanceInfo replaces the pool counter during warm-up.");
+        rig.PerformanceOk = false;
+        rig.Sample();
+        Assert.IsTrue(rig.Provider.LastSampleFailed);
+        StringAssert.Contains(rig.Provider.LastFailureReason!, field);
+        StringAssert.Contains(rig.Provider.LastFailureReason!, $"0x{Pdh.PDH_INVALID_DATA:X8}");
+        rig.Collected = false;
+        rig.Sample();
+        StringAssert.Contains(rig.Provider.LastFailureReason!, "PdhCollectQueryData");
+        rig.Collected = true;
+        rig.PerformanceOk = true;
         rig.Sample();
         Assert.IsFalse(rig.Provider.LastSampleFailed);
         Assert.IsNull(rig.Provider.LastFailureReason);
@@ -213,6 +328,7 @@ public sealed class B18MemoryProviderTests
         }
 
         public void Set(string field, object value) => typeof(MemoryProvider).GetField(field, Fields)!.SetValue(Provider, value);
+        public PdhCounter Scalar(string path) => new(path, new IntPtr(1), ReadScalar) { Query = Counter.Query };
         public MemorySnapshot Sample() => Provider.Sample(TimeSpan.FromSeconds(1));
         public void Dispose() => Provider.Dispose();
     }

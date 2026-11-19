@@ -61,6 +61,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     internal delegate bool ReadMemoryStatusFunc(ref MEMORYSTATUSEX status);
     internal ReadMemoryStatusFunc? ReadMemoryStatusForTest { get; set; }
     internal Func<(PERFORMANCE_INFORMATION Info, bool Ok, ulong PageSize)>? ReadPerformanceInfoForTest { get; set; }
+    internal Func<ulong, IReadOnlyList<PageFileInfo>>? ReadPageFilesNativeForTest { get; set; }
 
     private bool _lastCollectionFailed;
     private string? _nativeFailureReason;
@@ -76,11 +77,13 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     // MetricsHub evaluates this only when a failure streak starts.
     public string? LastFailureReason => !LastSampleFailed ? null :
         _lastCollectionFailed ? $"PdhCollectQueryData: 0x{_pdhQuery?.LastCollectionStatus ?? 0:X8}" :
-        _nativeFailureReason ??
+        _nativeFailureReason == "GlobalMemoryStatusEx failed" ? _nativeFailureReason :
         CounterFailure(_cacheBytesCounter) ?? CounterFailure(_modifiedPageListCounter) ??
         CounterFailure(_freeZeroPageListCounter) ?? CounterFailure(_standbyCoreCounter) ??
         CounterFailure(_standbyNormalCounter) ?? CounterFailure(_standbyReserveCounter) ??
-        "Memory sample failed";
+        (_nativeFailureReason == "GetPerformanceInfo failed"
+            ? CounterFailure(_poolPagedCounter) ?? CounterFailure(_poolNonPagedCounter) : null) ??
+        CounterFailure(_pagingFileUsagePercentTotalCounter) ?? _nativeFailureReason ?? "Memory sample failed";
 
     private static string? CounterFailure(PdhCounter? counter) => counter?.LastReadFailed == true
         ? $"{counter.Path}: 0x{counter.LastNativeStatus:X8}" : null;
@@ -130,7 +133,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
                 // レートカウンターではないが、最初の Collect をここで済ませておくことで最初の
                 // Sample() から値が入っている状態にする。
-                _pdhQuery.Collect();
+                _lastCollectionFailed = !_pdhQuery.Collect();
             }
         }
         catch
@@ -250,7 +253,9 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
                 pageFilePeak += pf.PeakBytes;
             }
 
-            LastSampleFailed |= !collected && _pagingFileUsagePercentTotalCounter is not null && pageFileTotal == 0;
+            LastSampleFailed |= pageFileTotal == 0 &&
+                ((!collected && _pagingFileUsagePercentTotalCounter is not null) ||
+                 _pagingFileUsagePercentTotalCounter?.LastReadFailed == true);
             double pageFileUsagePercent = pageFileTotal > 0
                 ? 100.0 * pageFileUsed / pageFileTotal
                 : pdhPageFileUsagePercent;
@@ -400,7 +405,8 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     {
         try
         {
-            IReadOnlyList<PageFileInfo> native = ReadPageFilesNative(pageSize);
+            IReadOnlyList<PageFileInfo> native = ReadPageFilesNativeForTest is { } read
+                ? read(pageSize) : ReadPageFilesNative(pageSize);
             if (native.Count > 0)
             {
                 return native;
@@ -521,7 +527,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     /// (pagefile.sys は開けないが列挙ならサイズが読める)。</summary>
     private IReadOnlyList<PageFileInfo> ReadPageFilesFallback()
     {
-        if (_pagingFileUsageMultiCounter is null)
+        if (_lastCollectionFailed || _pagingFileUsageMultiCounter is null)
         {
             return Array.Empty<PageFileInfo>();
         }
