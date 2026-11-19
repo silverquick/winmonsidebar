@@ -30,10 +30,12 @@
 
 ## P2
 
-### B-04 Core の基盤ロジックにテストがない
+### B-04 Core の基盤ロジックにテストがない（Core 基盤・警告の境界テストは対応済み、MemoryProvider / NvidiaGpuSensors の直接テストは残る）
 - 種別: テスト / 規模: M
-- 根拠: `Monitor.Core.Tests` プロジェクトが存在しない。テストから参照されていないもの: MetricsHistory / RingBuffer / ByteFormatter / SettingsStore / Network・Memory・VolumeProvider / LhmThermalProvider / NvidiaGpuSensors。AlertEvaluator を参照するテストは 1 ファイル、MetricsHub は 2 ファイルのみ。
-- 対応案: Core.Tests を新設し、閾値の境界、リングバッファのラップアラウンド、ByteFormatter の桁境界から書く。B-01 / B-02 の回帰テスト（プロバイダが例外を投げたときのフォールバック、キャンセル）もここに置く。
+- 対応（2026-11-20）: `net10.0` の `Monitor.Core.Tests` を新設し、既存と同じ MSTest でリングバッファの容量・周回・順序、履歴全9系列の値・取得不能時のスキップと復帰・温度保持、単位境界と丸め、容量・コミット・温度・冷却・ネットワークドライブ警告の境界を検証する。既存 App.Tests のテストは移動・複製しない。
+- 根拠（着手前に再確認）: `src/Monitor.Core/Collections/RingBuffer.cs:15-89`、`MetricsHistory.cs:64-92`、`Formatting/ByteFormatter.cs:15-110`、`Alerts/AlertEvaluator.cs:87-230` は直接の境界テストが未整備だった。一方、App.Tests の `MetricsAvailabilityTests.cs:74` に履歴の一部、`DiskBusyAlertTrackerTests.cs:50,95` に Busy 警告、`MetricsHubResilienceTests.cs:29,65,184,212` に例外・キャンセル・停止期限、`SettingsDebounceTests.cs:95,157,203` に設定、`ProviderAvailabilityTests.cs:23,123,148` に Volume / Network、`LhmAvailabilityTests.cs:19-105` に LHM のテストが既にある。MemoryProvider と NvidiaGpuSensors を直接検証するテストは引き続き無い（GPU の factory テストは `GpuProviderTests.cs:12-97` にある）。
+- 影響: Core の主要な境界条件と B-01 / B-02 の既存回帰は検証されるが、Windows / NVIDIA 固有の残りの直接テストは未整備。
+- 対応案: 残る MemoryProvider / NvidiaGpuSensors の直接テストは各連携プロジェクト側で、実機に依存しない取得経路の差し替えを検討して追加する。Core.Tests は Core のみを参照し、既存の App.Tests にある B-01 / B-02 回帰はそのまま維持する。
 
 ### ~~B-05 設定ファイルの入力を検証しない・破損時に全設定が消える~~ ✅ 対応済み（2026-11-15）
 - 対応: `AppSettings.Normalize()` で `TopProcessCount`（`1`〜`16`）・`Edge`・`ThicknessDip`・各種コレクション（非 `null` 化、`HiddenSensors` の空欄除去と上限 128 件）を正規化。破損 JSON は古い `.bak` を上書きして移動する。設定・ログの親からユーザープロファイル直下までの全パス成分（`WinMonSidebar`・`%LOCALAPPDATA%`・その祖先）と最終ファイル・`.tmp`・`.bak` のリパースポイントを拒否する（A2）。検証から使用までの差し替え競合は未対応（B-19）。
