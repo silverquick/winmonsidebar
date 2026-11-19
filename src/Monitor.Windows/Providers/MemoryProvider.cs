@@ -58,6 +58,13 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     private ulong _compressedBytes;
     private IReadOnlyList<PageFileInfo> _pageFiles = Array.Empty<PageFileInfo>();
 
+    internal delegate bool ReadMemoryStatusFunc(ref MEMORYSTATUSEX status);
+    internal ReadMemoryStatusFunc? ReadMemoryStatusForTest { get; set; }
+    internal Func<(PERFORMANCE_INFORMATION Info, bool Ok, ulong PageSize)>? ReadPerformanceInfoForTest { get; set; }
+    internal Func<ulong, IReadOnlyList<PageFileInfo>>? ReadPageFilesNativeForTest { get; set; }
+
+    private bool _lastCollectionFailed;
+    private string? _nativeFailureReason;
     private bool _disposed;
 
     public string Name => "Memory";
@@ -67,13 +74,30 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
     public bool LastSampleFailed { get; private set; }
 
+    // MetricsHub evaluates this only when a failure streak starts.
+    public string? LastFailureReason => !LastSampleFailed ? null :
+        _lastCollectionFailed ? $"PdhCollectQueryData: 0x{_pdhQuery?.LastCollectionStatus ?? 0:X8}" :
+        _nativeFailureReason == "GlobalMemoryStatusEx failed" ? _nativeFailureReason :
+        CounterFailure(_cacheBytesCounter) ?? CounterFailure(_modifiedPageListCounter) ??
+        CounterFailure(_freeZeroPageListCounter) ?? CounterFailure(_standbyCoreCounter) ??
+        CounterFailure(_standbyNormalCounter) ?? CounterFailure(_standbyReserveCounter) ??
+        (_nativeFailureReason == "GetPerformanceInfo failed"
+            ? CounterFailure(_poolPagedCounter) ?? CounterFailure(_poolNonPagedCounter) : null) ??
+        CounterFailure(_pagingFileUsagePercentTotalCounter) ?? _nativeFailureReason ?? "Memory sample failed";
+
+    private static string? CounterFailure(PdhCounter? counter) => counter?.LastReadFailed == true
+        ? $"{counter.Path}: 0x{counter.LastNativeStatus:X8}" : null;
+
+    private bool ReadMemoryStatus(ref MEMORYSTATUSEX status) => ReadMemoryStatusForTest is { } read
+        ? read(ref status) : Kernel32.GlobalMemoryStatusEx(ref status);
+
     public void Initialize()
     {
         try
         {
             // 初期取得の一時失敗でも Sample で再試行できるようにする。
             MEMORYSTATUSEX status = MEMORYSTATUSEX.Create();
-            LastSampleFailed = !Kernel32.GlobalMemoryStatusEx(ref status);
+            LastSampleFailed = !ReadMemoryStatus(ref status);
             IsAvailable = true;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
@@ -109,7 +133,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
                 // レートカウンターではないが、最初の Collect をここで済ませておくことで最初の
                 // Sample() から値が入っている状態にする。
-                _pdhQuery.Collect();
+                _lastCollectionFailed = !_pdhQuery.Collect();
             }
         }
         catch
@@ -152,12 +176,15 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
         }
 
         LastSampleFailed = false;
+        _lastCollectionFailed = false;
+        _nativeFailureReason = null;
         try
         {
             MEMORYSTATUSEX status = MEMORYSTATUSEX.Create();
-            if (!Kernel32.GlobalMemoryStatusEx(ref status))
+            if (!ReadMemoryStatus(ref status))
             {
                 LastSampleFailed = true;
+                _nativeFailureReason = "GlobalMemoryStatusEx failed";
                 return MemorySnapshot.Empty;
             }
 
@@ -168,28 +195,30 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
             // 代替できない内訳カウンターがあるときだけ、収集自体の失敗もサンプル失敗にする。
             bool collected = _pdhQuery?.Collect() != false;
+            _lastCollectionFailed = !collected;
             LastSampleFailed |= !collected && (_cacheBytesCounter is not null || _modifiedPageListCounter is not null ||
                 _freeZeroPageListCounter is not null || _standbyCoreCounter is not null ||
                 _standbyNormalCounter is not null || _standbyReserveCounter is not null);
 
-            ulong committed = ReadCounterUlongOrZero(_committedBytesCounter, out bool committedOk);
-            ulong commitLimit = ReadCounterUlongOrZero(_commitLimitCounter, out bool limitOk);
+            ulong committed = ReadCounterUlongOrZero(_committedBytesCounter, collected, out bool committedOk);
+            ulong commitLimit = ReadCounterUlongOrZero(_commitLimitCounter, collected, out bool limitOk);
             if (!committedOk || !limitOk)
             {
                 (committed, commitLimit) = CommitFallback(status);
             }
 
-            ulong cache = ReadCounterUlongOrZero(_cacheBytesCounter, out _);
-            ulong poolPagedPdh = ReadCounterUlongOrZero(_poolPagedCounter, out bool poolPagedOk);
-            ulong poolNonPagedPdh = ReadCounterUlongOrZero(_poolNonPagedCounter, out bool poolNonPagedOk);
-            ulong modified = ReadCounterUlongOrZero(_modifiedPageListCounter, out _);
-            ulong free = ReadCounterUlongOrZero(_freeZeroPageListCounter, out _);
-            ulong standby = ReadCounterUlongOrZero(_standbyCoreCounter, out _)
-                + ReadCounterUlongOrZero(_standbyNormalCounter, out _)
-                + ReadCounterUlongOrZero(_standbyReserveCounter, out _);
-            double pdhPageFileUsagePercent = ReadCounterDoubleOrZero(_pagingFileUsagePercentTotalCounter);
+            ulong cache = ReadCounterUlongOrZero(_cacheBytesCounter, collected, out _);
+            ulong poolPagedPdh = ReadCounterUlongOrZero(_poolPagedCounter, collected, out bool poolPagedOk);
+            ulong poolNonPagedPdh = ReadCounterUlongOrZero(_poolNonPagedCounter, collected, out bool poolNonPagedOk);
+            ulong modified = ReadCounterUlongOrZero(_modifiedPageListCounter, collected, out _);
+            ulong free = ReadCounterUlongOrZero(_freeZeroPageListCounter, collected, out _);
+            ulong standby = ReadCounterUlongOrZero(_standbyCoreCounter, collected, out _)
+                + ReadCounterUlongOrZero(_standbyNormalCounter, collected, out _)
+                + ReadCounterUlongOrZero(_standbyReserveCounter, collected, out _);
+            double pdhPageFileUsagePercent = ReadCounterDoubleOrZero(_pagingFileUsagePercentTotalCounter, collected);
 
             (PERFORMANCE_INFORMATION perf, bool perfOk, ulong pageSize) = ReadPerformanceInfo();
+            if (!perfOk) _nativeFailureReason = "GetPerformanceInfo failed";
             LastSampleFailed |= !perfOk || _cacheBytesCounter?.LastReadFailed == true ||
                 _modifiedPageListCounter?.LastReadFailed == true || _freeZeroPageListCounter?.LastReadFailed == true ||
                 _standbyCoreCounter?.LastReadFailed == true || _standbyNormalCounter?.LastReadFailed == true ||
@@ -224,6 +253,9 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
                 pageFilePeak += pf.PeakBytes;
             }
 
+            LastSampleFailed |= pageFileTotal == 0 &&
+                ((!collected && _pagingFileUsagePercentTotalCounter is not null) ||
+                 _pagingFileUsagePercentTotalCounter?.LastReadFailed == true);
             double pageFileUsagePercent = pageFileTotal > 0
                 ? 100.0 * pageFileUsed / pageFileTotal
                 : pdhPageFileUsagePercent;
@@ -373,7 +405,8 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     {
         try
         {
-            IReadOnlyList<PageFileInfo> native = ReadPageFilesNative(pageSize);
+            IReadOnlyList<PageFileInfo> native = ReadPageFilesNativeForTest is { } read
+                ? read(pageSize) : ReadPageFilesNative(pageSize);
             if (native.Count > 0)
             {
                 return native;
@@ -494,7 +527,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     /// (pagefile.sys は開けないが列挙ならサイズが読める)。</summary>
     private IReadOnlyList<PageFileInfo> ReadPageFilesFallback()
     {
-        if (_pagingFileUsageMultiCounter is null)
+        if (_lastCollectionFailed || _pagingFileUsageMultiCounter is null)
         {
             return Array.Empty<PageFileInfo>();
         }
@@ -587,10 +620,11 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
     // ---- GetPerformanceInfo ---------------------------------------------------------------
 
-    private static (PERFORMANCE_INFORMATION Info, bool Ok, ulong PageSize) ReadPerformanceInfo()
+    private (PERFORMANCE_INFORMATION Info, bool Ok, ulong PageSize) ReadPerformanceInfo()
     {
         try
         {
+            if (ReadPerformanceInfoForTest is { } read) return read();
             bool ok = Kernel32Ext.GetPerformanceInfo(out PERFORMANCE_INFORMATION info, (uint)Marshal.SizeOf<PERFORMANCE_INFORMATION>());
             ulong pageSize = ok && (ulong)info.PageSize > 0 ? (ulong)info.PageSize : 4096UL;
             return (info, ok, pageSize);
@@ -603,9 +637,10 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
     // ---- PDH ヘルパー ----------------------------------------------------------------------
 
-    private static ulong ReadCounterUlongOrZero(PdhCounter? counter, out bool ok)
+    private static ulong ReadCounterUlongOrZero(PdhCounter? counter, bool collected, out bool ok)
     {
-        if (counter is null)
+        // A successful formatted read can still contain the previous collection's value.
+        if (!collected || counter is null)
         {
             ok = false;
             return 0;
@@ -616,9 +651,9 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
         return ok && value > 0 ? (ulong)value : 0;
     }
 
-    private static double ReadCounterDoubleOrZero(PdhCounter? counter)
+    private static double ReadCounterDoubleOrZero(PdhCounter? counter, bool collected)
     {
-        if (counter is null)
+        if (!collected || counter is null)
         {
             return 0.0;
         }

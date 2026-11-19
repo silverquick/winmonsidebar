@@ -78,9 +78,11 @@
 - 影響: LHM のオープンや GPU の PDH 初期化が一時的に失敗した場合も、アプリを再起動するまで取得を再試行できない。
 - 対応案: 未対応・非搭載と一時的な初期化失敗を区別し、後者だけを低頻度で再初期化する。B-02 のサンプル失敗判定とは別に、キャンセル・破棄・再登録の競合もテストする。
 
-### B-18 メモリの PDH 収集失敗時に古いコミット/プール値を使い続けることがある
+### ~~B-18 メモリの PDH 収集失敗時に古いコミット/プール値を使い続けることがある~~ ✅ 対応済み（2026-11-20）
+- 対応: Collect 失敗時は scalar 読み取りを無効扱いにし、コミットは GlobalMemoryStatusEx、プールは GetPerformanceInfo の新しい値に切り替える。代替できない内訳・ページファイル使用率や Win32 の取得失敗は LastSampleFailed で通知する。初回 warm-up と任意カウンター欠落を失敗にしない規則を維持し、失敗理由はログ開始時だけ遅延生成する。実際の MemoryProvider.Sample に Collect 失敗と成功した古い scalar 値を注入する回帰テスト、および Hub の 2 回保持・3 回目取得不能・回復の統合テストを追加した。
+- 再レビュー対応: `MemoryProvider.cs:238-256 / 522-538`（840bec4 時点）を確認し、Collect 失敗時のページファイル wildcard フォールバックを禁止した。Collect 成功でも使用率 scalar が失敗し容量集計で代替できない場合は失敗サンプルにし、warm-up 除外を維持する。プール・使用率 scalar のカウンター名と PDH コードも遅延診断に含め、実際の Sample と低速更新経路の回帰テストを追加した。
 - 種別: 信頼性 / 規模: S
-- 根拠: `MemoryProvider.cs:170-179 / 183-184 / 209-210`（行番号は B-02 最終レビュー時点）。`Collect` が失敗しても scalar の `GetDouble` が前回の有効値を返すと、committedOk / limitOk / poolPagedOk が true のままになり、Win32 の代替値（CommitFallback / GetPerformanceInfo）が選ばれない。内訳カウンタ 6 本がすべて欠けると LastSampleFailed も false のまま。
+- 根拠: 着手前の `MemoryProvider.cs:170-179 / 183-184 / 209-210` で再確認。`Collect` が失敗しても scalar の `GetDouble` が前回の有効値を返すと、committedOk / limitOk / poolPagedOk が true のままになり、Win32 の代替値（CommitFallback / GetPerformanceInfo）が選ばれない。内訳カウンタ 6 本がすべて欠けると LastSampleFailed も false のまま。
 - 影響: 稀な条件で、メモリのコミット量・プール量が古い値のまま「取れている」扱いで表示される。B-02 の 3 回連続失敗で「—」にする仕組み自体は正しく動く。
 - 対応案: `!collected` のときは scalar 読み取りを無効扱いにして代替経路を選ぶ（代替もなければ失敗サンプルにする）。Collect 失敗＋古い値成功を注入する回帰テストを追加する。
 
