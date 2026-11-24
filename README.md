@@ -63,6 +63,16 @@ dotnet publish src\Monitor.App -c Release -r win-x64 --self-contained -p:Publish
 単一ファイルに埋め込めないため exe と同じ場所に並ぶ。`out\` の内容を丸ごと配置すれば
 .NET のインストールなしで動く（`*.pdb` は配布に不要）。
 
+### サイドバーの画面撮影
+
+WPF の描画内容を含むスクリーンショットを Windows.Graphics.Capture で取得するツールが `tools\WindowCapture` にある。
+
+```powershell
+dotnet run --project tools\WindowCapture
+```
+
+`obj\shots\sidebar-<日時>.png` に保存される。
+
 ## 表示する情報
 
 | セクション | 内容 |
