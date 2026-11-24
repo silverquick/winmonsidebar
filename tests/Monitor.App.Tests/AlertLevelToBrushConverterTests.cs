@@ -319,20 +319,37 @@ public sealed class AlertLevelToBrushConverterTests
         var rtb = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         rtb.Render(border);
 
-        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\.."));
-        string shotsDir = Path.Combine(repoRoot, "obj", "shots");
-        Directory.CreateDirectory(shotsDir);
-        string outputPath = Path.Combine(shotsDir, "storage_disk_rows.png");
-
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(rtb));
-        using (var fs = File.Create(outputPath))
+        string tempDir = Path.Combine(Path.GetTempPath(), "WinMonSidebarTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
         {
-            encoder.Save(fs);
-        }
+            string outputPath = Path.Combine(tempDir, "storage_disk_rows.png");
 
-        Assert.IsTrue(File.Exists(outputPath), $"PNG output must exist at {outputPath}");
-        TestContext.WriteLine($"Rendered offscreen PNG to: {outputPath}");
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(rtb));
+            using (var fs = File.Create(outputPath))
+            {
+                encoder.Save(fs);
+            }
+
+            Assert.IsTrue(File.Exists(outputPath), $"PNG output must exist at {outputPath}");
+            Assert.IsTrue(new FileInfo(outputPath).Length > 0, $"PNG output must not be empty at {outputPath}");
+            TestContext.WriteLine($"Rendered offscreen PNG to: {outputPath}");
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Ignore cleanup IO errors
+            }
+        }
     }
 
     public TestContext TestContext { get; set; } = null!;
