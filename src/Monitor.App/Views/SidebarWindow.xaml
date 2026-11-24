@@ -295,34 +295,33 @@
                                     <Grid VerticalAlignment="Center">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
-                                        <!-- バス種別 "NVMe SSD"/"SATA HDD" は最大8文字。Cascadia Mono 11px は
-                                             1文字約6.6pxなので 8×6.6≒53px。少し余裕を見て54px。 -->
-                                        <ColumnDefinition Width="54" />
-                                        <!-- 読み込み/書き込み: ShortRate の最長は "999T"/"9.9T" などの4文字≒26px。
-                                             TextBlock 側の右マージン6pxを足して34pxにする（列幅=テキスト幅ちょうどだと
-                                             Arrange で列幅にクリップされて数字が欠ける）。 -->
+                                        <!-- バス種別 "NVMe SSD"/"SATA HDD" は最大8文字（Segoe UI 11px で約53px）。
+                                             右マージン4pxを含めて文字が欠けないよう60pxを確保する。 -->
+                                        <ColumnDefinition Width="60" />
+                                        <!-- 読み込み/書き込み: ShortRate の最長は "999K"/"1.2G" などの4文字（Cascadia Mono 11px で約26px）。
+                                             右マージン4pxを足して34px。 -->
                                         <ColumnDefinition Width="34" />
                                         <ColumnDefinition Width="34" />
-                                        <!-- Busy%: 最長 "100%" の4文字≒26px。右マージン6px込みで34px。 -->
+                                        <!-- Busy%: 最長 "100%" の4文字（約26px）。右マージン4px込みで34px。 -->
                                         <ColumnDefinition Width="34" />
-                                        <!-- 温度: 最長 "100°C" の5文字≒33px。最終列で右マージンが無いので36pxで足りる。 -->
-                                        <ColumnDefinition Width="36" />
+                                        <!-- 温度: 最長 "100°C" の5文字（約32px）。右マージン2pxを確保し39px。 -->
+                                        <ColumnDefinition Width="39" />
                                     </Grid.ColumnDefinitions>
 
                                     <TextBlock Grid.Column="0" Text="{Binding ModelText}" Style="{StaticResource ProcessNameStyle}"
                                                FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,6,0" />
                                     <TextBlock Grid.Column="1" Text="{Binding BusTypeText}" Style="{StaticResource SubTextStyle}"
-                                               HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                               HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,4,0" />
                                     <!-- 読み・書きの列には見出しが無いので、上部合計グラフと同じ色を付けて
                                          どちらの列かが色で分かるようにする。 -->
-                                    <TextBlock Grid.Column="2" Text="{Binding ReadText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,6,0"
+                                    <TextBlock Grid.Column="2" Text="{Binding ReadText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,4,0"
                                                Foreground="{StaticResource DiskAccentBrush}" />
-                                    <TextBlock Grid.Column="3" Text="{Binding WriteText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,6,0"
+                                    <TextBlock Grid.Column="3" Text="{Binding WriteText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,4,0"
                                                Foreground="{StaticResource DiskWriteAccentBrush}" />
-                                    <TextBlock Grid.Column="4" Text="{Binding BusyPercentText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,6,0"
-                                               Foreground="{Binding BusyAlertLevel, Converter={StaticResource AlertLevelToBrushConverter}}" />
-                                    <TextBlock Grid.Column="5" Text="{Binding TemperatureText}" Style="{StaticResource ProcessValueStyle}"
-                                               Foreground="{Binding TemperatureAlertLevel, Converter={StaticResource AlertLevelToBrushConverter}}" />
+                                    <TextBlock Grid.Column="4" Text="{Binding BusyPercentText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,4,0"
+                                               Foreground="{Binding BusyAlertLevel, Converter={StaticResource AlertLevelToSubTextBrushConverter}}" />
+                                    <TextBlock Grid.Column="5" Text="{Binding TemperatureText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,2,0"
+                                               Foreground="{Binding TemperatureAlertLevel, Converter={StaticResource AlertLevelToSubTextBrushConverter}}" />
                                     </Grid>
                                 </Grid>
                             </Grid>

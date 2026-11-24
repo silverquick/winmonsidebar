@@ -4,17 +4,18 @@
                     xmlns:controls="clr-namespace:Monitor.App.Controls"
                     xmlns:alerts="clr-namespace:Monitor.Core.Alerts;assembly=Monitor.Core">
 
-    <!-- ===== コンバータ ===== -->
-    <BooleanToVisibilityConverter x:Key="BoolToVisibilityConverter" />
-    <conv:InverseBooleanToVisibilityConverter x:Key="InverseBoolToVisibilityConverter" />
-    <conv:AlertLevelToBrushConverter x:Key="AlertLevelToBrushConverter" />
-
     <!-- ===== ベースカラー ===== -->
     <!-- Acrylic/DWM backdrop の上に重ねる半透明背景。 -->
     <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#CC101014" />
     <SolidColorBrush x:Key="SidebarForegroundBrush" Color="#F0F0F0" />
     <SolidColorBrush x:Key="SidebarSubTextBrush" Color="#9AA0A6" />
     <SolidColorBrush x:Key="SidebarDividerBrush" Color="#22FFFFFF" />
+
+    <!-- ===== コンバータ ===== -->
+    <BooleanToVisibilityConverter x:Key="BoolToVisibilityConverter" />
+    <conv:InverseBooleanToVisibilityConverter x:Key="InverseBoolToVisibilityConverter" />
+    <conv:AlertLevelToBrushConverter x:Key="AlertLevelToBrushConverter" />
+    <conv:AlertLevelToBrushConverter x:Key="AlertLevelToSubTextBrushConverter" NormalBrush="{StaticResource SidebarSubTextBrush}" />
 
     <!-- ===== セクションアクセントカラー ===== -->
     <SolidColorBrush x:Key="CpuAccentBrush" Color="#4EC9F5" />

@@ -112,6 +112,12 @@
 - 影響: GPU の使用率・VRAM は正常でも、起動時だけ NVAPI が失敗すると温度・ファン等はアプリ再起動まで欠落する可能性がある。
 - 対応案: NVAPI/NVML の利用可否と初期化失敗を分類した契約を追加し、PDH 本体を停止・再初期化せず低頻度で追加センサーだけを再試行する。B-17 は LHM と GPU PDH 本体の初期化を対象とし、この任意センサーの契約変更は別途行う。
 
+### ~~B-23 AlertLevelToBrushConverter の DoNothing によるテキスト黒化・警告解除漏れとストレージ行の表示崩れ~~ ✅ 対応済み（2026-11-24）
+- 種別: 不具合・UI / 規模: S
+- 根拠: `src/Monitor.App/Converters/AlertLevelToBrushConverter.cs:25-27` が `AlertLevel.None` 時に `Binding.DoNothing` を返していた。`TextBlock.Foreground` の初期バインディング時にローカル値が設定されずメタデータ既定値（黒: `#FF000000`）で描画され、また Caution/Critical から None への遷移時に前回の警告色が保持されていた。さらに `SidebarWindow.xaml:298-326` でバス種別列（54px）が Segoe UI 11px の "NVMe SSD"（約 53px）およびマージンに対して不足して "NVMe SSI" とクリップされ、R/W レート列と重なり、温度列（36px）も右端枠線に近接して窮屈だった。
+- 影響: ストレージ行の温度や Busy 0% が暗色背景でほぼ黒色になり視認できない。警告解除後も Busy 0% が黄色/赤色のまま残る。バス種別の欠落や数値の重複が生じる。
+- 対応案: `AlertLevelToBrushConverter` で None 時に正常時 Brush（既定 `SidebarForegroundBrush`、または `NormalBrush` / ConverterParameter）を返すよう改修し、サブテキスト用 `AlertLevelToSubTextBrushConverter`（`SidebarSubTextBrush`）を追加。ストレージ見出し行の列幅をバス種別 60px（マージン 4px）、読み書き 34px（マージン 4px）、Busy 34px（マージン 4px）、温度 39px（マージン 2px）に再配分し、モデル名列（*、約 113px）に吸収させてクリップと重なりを解消。回帰テストおよびオフスクリーン描画検証を追加。
+
 ## P3
 
 ### B-09 SidebarViewModel が 1586 行の巨大クラス
