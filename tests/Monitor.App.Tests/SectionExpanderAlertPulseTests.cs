@@ -1,0 +1,141 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Monitor.App.Controls;
+using Monitor.Core.Alerts;
+
+namespace Monitor.App.Tests;
+
+[TestClass]
+public sealed class SectionExpanderAlertPulseTests
+{
+    [STATestMethod]
+    [DataRow(AlertLevel.Caution, "AlertCautionBrush")]
+    [DataRow(AlertLevel.Critical, "AlertCriticalBrush")]
+    public void Template_UsesSharedPulseAndKeepsAlertColors(AlertLevel level, string brushKey)
+    {
+        var section = new SectionExpander();
+        var template = section.Template;
+        var pulseTrigger = FindPulseTrigger(template, level);
+        Assert.HasCount(2, pulseTrigger.Conditions);
+
+        var alertCondition = pulseTrigger.Conditions.Single(condition => Equals(condition.Value, level));
+        var alertBinding = (Binding)alertCondition.Binding;
+        Assert.AreEqual(nameof(SectionExpander.AlertLevel), alertBinding.Path.Path);
+        Assert.AreEqual(RelativeSourceMode.Self, alertBinding.RelativeSource.Mode);
+
+        var animationCondition = pulseTrigger.Conditions.Single(condition => Equals(condition.Value, true));
+        Assert.AreEqual(SystemParameters.ClientAreaAnimation, ((Binding)animationCondition.Binding).Source);
+
+        var begin = (BeginStoryboard)pulseTrigger.EnterActions.Single();
+        var stop = (StopStoryboard)pulseTrigger.ExitActions.Single();
+        Assert.IsFalse(string.IsNullOrEmpty(begin.Name));
+        Assert.AreEqual(begin.Name, stop.BeginStoryboardName);
+        Assert.AreSame(begin, ((INameScope)template).FindName(stop.BeginStoryboardName));
+
+        var expected = (DoubleAnimation)(level == AlertLevel.Caution
+            ? AlertPulse.CautionStoryboard
+            : AlertPulse.CriticalStoryboard).Children.Single();
+        var animations = begin.Storyboard.Children.Cast<DoubleAnimation>().ToArray();
+        CollectionAssert.AreEquivalent(
+            new[] { "PART_AccentBar", "PART_Summary" }, animations.Select(Storyboard.GetTargetName).ToArray());
+        foreach (var animation in animations)
+        {
+            Assert.AreEqual(nameof(UIElement.Opacity), Storyboard.GetTargetProperty(animation).Path);
+            Assert.AreEqual(expected.From, animation.From);
+            Assert.AreEqual(expected.To, animation.To);
+            Assert.AreEqual(expected.Duration, animation.Duration);
+            Assert.AreEqual(expected.RepeatBehavior, animation.RepeatBehavior);
+            Assert.AreEqual(expected.AutoReverse, animation.AutoReverse);
+            Assert.AreEqual(expected.FillBehavior, animation.FillBehavior);
+        }
+
+        var colorTrigger = template.Triggers.OfType<Trigger>()
+            .Single(trigger => trigger.Property == SectionExpander.AlertLevelProperty && Equals(trigger.Value, level));
+        var accentSetter = colorTrigger.Setters.OfType<Setter>().Single(setter => setter.TargetName == "PART_AccentBar");
+        Assert.AreEqual(Shape.FillProperty, accentSetter.Property);
+        Assert.AreEqual(brushKey, ((DynamicResourceExtension)accentSetter.Value).ResourceKey);
+        var summarySetter = colorTrigger.Setters.OfType<Setter>().Single(setter => setter.TargetName == "PART_Summary");
+        Assert.AreEqual(TextBlock.ForegroundProperty, summarySetter.Property);
+        Assert.AreEqual(brushKey, ((DynamicResourceExtension)summarySetter.Value).ResourceKey);
+    }
+
+    [STATestMethod]
+    public void Template_AlertLevelChangesPulseOnlyAccentAndSummary()
+    {
+        var section = new SectionExpander { IsExpanded = false };
+        section.ApplyTemplate();
+
+        var template = section.Template;
+        var accent = (UIElement)template.FindName("PART_AccentBar", section);
+        var summary = (UIElement)template.FindName("PART_Summary", section);
+        var header = (UIElement)template.FindName("PART_Header", section);
+        var content = (UIElement)template.FindName("PART_Content", section);
+
+        bool animationsEnabled = SystemParameters.ClientAreaAnimation;
+        Storyboard? previousStoryboard = null;
+        foreach (var level in new[] { AlertLevel.Caution, AlertLevel.Critical, AlertLevel.Caution })
+        {
+            section.AlertLevel = level;
+            var trigger = FindPulseTrigger(template, level);
+            var storyboard = ((BeginStoryboard)trigger.EnterActions.Single()).Storyboard;
+
+            // 次の描画フレームを待たずにパルスの谷で不透明度を確かめる。
+            double expectedOpacity = 1.0;
+            if (animationsEnabled)
+            {
+                if (previousStoryboard is not null)
+                {
+                    AssertStopsOnNextFrame(previousStoryboard, section);
+                }
+
+                storyboard.SeekAlignedToLastTick(section, TimeSpan.FromMilliseconds(600), TimeSeekOrigin.BeginTime);
+                expectedOpacity = level == AlertLevel.Caution ? 0.45 : 0.25;
+                previousStoryboard = storyboard;
+            }
+
+            Assert.AreEqual(expectedOpacity, accent.Opacity, 1e-8);
+            Assert.AreEqual(expectedOpacity, summary.Opacity, 1e-8);
+            Assert.AreEqual(1.0, header.Opacity);
+            Assert.AreEqual(1.0, content.Opacity);
+        }
+
+        section.AlertLevel = AlertLevel.None;
+        if (previousStoryboard is not null)
+        {
+            AssertStopsOnNextFrame(previousStoryboard, section);
+        }
+
+        Assert.AreEqual(1.0, accent.Opacity);
+        Assert.AreEqual(1.0, summary.Opacity);
+    }
+
+    private static MultiDataTrigger FindPulseTrigger(ControlTemplate template, AlertLevel level)
+    {
+        return template.Triggers.OfType<MultiDataTrigger>()
+            .Single(trigger => trigger.Conditions.Any(condition => Equals(condition.Value, level)));
+    }
+
+    private static void AssertStopsOnNextFrame(Storyboard storyboard, SectionExpander section)
+    {
+        // StopStoryboard を反映するため、描画を1フレーム要求する。
+        EventHandler requestFrame = static (_, _) => { };
+        CompositionTarget.Rendering += requestFrame;
+        try
+        {
+            Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.Background);
+        }
+        finally
+        {
+            CompositionTarget.Rendering -= requestFrame;
+        }
+
+        Assert.AreEqual(ClockState.Stopped, storyboard.GetCurrentState(section));
+    }
+}

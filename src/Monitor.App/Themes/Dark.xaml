@@ -276,13 +276,8 @@
                     <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
-                    <BeginStoryboard x:Name="CautionPulseStoryboard">
-                        <Storyboard>
-                            <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                             From="1.0" To="0.45" Duration="0:0:0.6"
-                                             AutoReverse="True" RepeatBehavior="2x" FillBehavior="Stop" />
-                        </Storyboard>
-                    </BeginStoryboard>
+                    <BeginStoryboard x:Name="CautionPulseStoryboard"
+                                     Storyboard="{x:Static controls:AlertPulse.CautionStoryboard}" />
                 </MultiDataTrigger.EnterActions>
                 <MultiDataTrigger.ExitActions>
                     <StopStoryboard BeginStoryboardName="CautionPulseStoryboard" />
@@ -294,13 +289,8 @@
                     <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
-                    <BeginStoryboard x:Name="CriticalPulseStoryboard">
-                        <Storyboard>
-                            <DoubleAnimation Storyboard.TargetProperty="Opacity"
-                                             From="1.0" To="0.25" Duration="0:0:0.6"
-                                             AutoReverse="True" RepeatBehavior="3x" FillBehavior="Stop" />
-                        </Storyboard>
-                    </BeginStoryboard>
+                    <BeginStoryboard x:Name="CriticalPulseStoryboard"
+                                     Storyboard="{x:Static controls:AlertPulse.CriticalStoryboard}" />
                 </MultiDataTrigger.EnterActions>
                 <MultiDataTrigger.ExitActions>
                     <StopStoryboard BeginStoryboardName="CriticalPulseStoryboard" />

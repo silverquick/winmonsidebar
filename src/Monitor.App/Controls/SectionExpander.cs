@@ -1,7 +1,9 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using Monitor.Core.Alerts;
 
@@ -70,7 +72,8 @@ public sealed class SectionExpander : HeaderedContentControl
     /// <summary>警告レベル。既定は <see cref="AlertLevel.None"/>（正常）。
     /// テンプレートの ControlTemplate.Triggers（BuildTemplate 内）が、この値に応じてアクセントバー
     /// （<see cref="PartAccentBar"/>）の色と、折りたたみ時の <see cref="SectionSummary"/> の文字色を
-    /// 警告色へ切り替える。既存要素の色を変えるだけなので高さは1pxも増えない。</summary>
+    /// 警告色へ切り替える。Windows のアニメーション効果が有効なら、注意・危険への切り替え時に
+    /// この2要素の不透明度を一時的に変えてパルスを表示する。</summary>
     public static readonly DependencyProperty AlertLevelProperty = DependencyProperty.Register(
         nameof(AlertLevel),
         typeof(AlertLevel),
@@ -353,6 +356,8 @@ public sealed class SectionExpander : HeaderedContentControl
         // レイアウトの高さは変わらない。展開時に出る SectionSubtitle（型番などの副題）は対象外。
         template.Triggers.Add(CreateAlertTrigger(AlertLevel.Caution, "AlertCautionBrush"));
         template.Triggers.Add(CreateAlertTrigger(AlertLevel.Critical, "AlertCriticalBrush"));
+        AddAlertPulseTrigger(template, AlertLevel.Caution);
+        AddAlertPulseTrigger(template, AlertLevel.Critical);
 
         template.Seal();
         return template;
@@ -377,6 +382,36 @@ public sealed class SectionExpander : HeaderedContentControl
         });
 
         return trigger;
+    }
+
+    private static void AddAlertPulseTrigger(ControlTemplate template, AlertLevel level)
+    {
+        BeginStoryboard begin = new()
+        {
+            Name = $"{level}PulseStoryboard",
+            Storyboard = new Storyboard
+            {
+                Children =
+                {
+                    AlertPulse.CreateAnimation(level, PartAccentBar),
+                    AlertPulse.CreateAnimation(level, PartSummary),
+                },
+            },
+        };
+        // コードで組み立てたテンプレートでは StopStoryboard が参照する名前を登録する。
+        template.RegisterName(begin.Name, begin);
+
+        MultiDataTrigger trigger = new()
+        {
+            Conditions =
+            {
+                new Condition(new Binding(nameof(AlertLevel)) { RelativeSource = RelativeSource.Self }, level),
+                new Condition(new Binding { Source = SystemParameters.ClientAreaAnimation }, true),
+            },
+        };
+        trigger.EnterActions.Add(begin);
+        trigger.ExitActions.Add(new StopStoryboard { BeginStoryboardName = begin.Name });
+        template.Triggers.Add(trigger);
     }
 
     private static Geometry CreateFrozenGeometry(string pathData)
