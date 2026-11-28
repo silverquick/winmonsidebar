@@ -223,7 +223,6 @@ public sealed class GpuVendorSensorsRetryTests
         var sensors = new FakeSensors();
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        using var disposing = new ManualResetEventSlim();
         var provider = new GpuProvider(() => InitializationResult.Ready, time, () =>
         {
             if (Interlocked.Increment(ref vendorAttempts) == 1) return GpuVendorSensorsResult.TransientFailure("test");
@@ -242,9 +241,18 @@ public sealed class GpuVendorSensorsRetryTests
             GpuSnapshot during = await Task.Run(() => provider.Sample(TimeSpan.FromSeconds(1))).WaitAsync(Timeout);
             Assert.IsFalse(provider.LastSampleFailed, "追加センサーの初期化中もサンプルは待たずに成功する。");
             Assert.IsNull(during.Adapters[0].TemperatureC);
-            disposal = Task.Run(() => { disposing.Set(); provider.Dispose(); });
-            Assert.IsTrue(disposing.Wait(Timeout));
-            Assert.IsFalse(disposal.Wait(TimeSpan.FromMilliseconds(100)), "Dispose は実行中の追加センサーの初期化を待つ。");
+            disposal = Task.Run(provider.Dispose);
+            // Dispose が実際に入り、PDH の Gate を取ったうえで追加センサーの Gate を待っていることを確かめる。
+            object pdhGate = PdhRetry(provider).Gate;
+            Assert.IsTrue(SpinWait.SpinUntil(() =>
+            {
+                if (!System.Threading.Monitor.TryEnter(pdhGate)) return true;
+                System.Threading.Monitor.Exit(pdhGate);
+                return false;
+            }, Timeout), "Dispose が PDH の Gate に入ること。");
+            Assert.IsTrue(VendorStopped(provider), "Dispose は最初に予約を止めている。");
+            Assert.IsFalse(disposal.IsCompleted, "Dispose は実行中の追加センサーの初期化を待つ。");
+            Assert.AreEqual(0, sensors.DisposeCount);
         }
         finally { release.Set(); }
 
@@ -352,11 +360,12 @@ public sealed class GpuVendorSensorsRetryTests
 
     [TestMethod]
     [DataRow(-2, GpuVendorSensorsStatus.Unsupported)]   // NVAPI_LIBRARY_NOT_FOUND
+    [DataRow(-3, GpuVendorSensorsStatus.Unsupported)]   // NVAPI_NO_IMPLEMENTATION
     [DataRow(-6, GpuVendorSensorsStatus.Unsupported)]   // NVAPI_NVIDIA_DEVICE_NOT_FOUND
+    [DataRow(-104, GpuVendorSensorsStatus.Unsupported)] // NVAPI_NOT_SUPPORTED
     [DataRow(-1, GpuVendorSensorsStatus.TransientFailure)]   // NVAPI_ERROR
-    [DataRow(-3, GpuVendorSensorsStatus.TransientFailure)]   // NVAPI_NO_IMPLEMENTATION
     [DataRow(-4, GpuVendorSensorsStatus.TransientFailure)]   // NVAPI_API_NOT_INITIALIZED
-    [DataRow(-104, GpuVendorSensorsStatus.TransientFailure)] // NVAPI_NOT_SUPPORTED
+    [DataRow(-5, GpuVendorSensorsStatus.TransientFailure)]   // NVAPI_INVALID_ARGUMENT
     [DataRow(-999, GpuVendorSensorsStatus.TransientFailure)] // 不明
     public void ClassifyNvApiStatus_OnlyMissingComponentsAreUnsupported(int status, GpuVendorSensorsStatus expected)
     {
@@ -366,12 +375,17 @@ public sealed class GpuVendorSensorsRetryTests
     }
 
     [TestMethod]
-    public void ClassifyInitializeFailure_LibraryMissingIsUnsupported_OthersAreTransient()
+    public void ClassifyInitializeFailure_MissingOrUnusableLibraryIsUnsupported_LoadFailureIsTransient()
     {
         Assert.AreEqual(GpuVendorSensorsStatus.Unsupported,
-            NvidiaGpuSensors.ClassifyInitializeFailure(NvApi.InitializeFailure.LibraryUnavailable, NvApi.NvStatus.Ok).Status);
+            NvidiaGpuSensors.ClassifyInitializeFailure(NvApi.InitializeFailure.LibraryMissing, NvApi.NvStatus.Ok).Status,
+            "システムディレクトリに nvapi64.dll がない（NVIDIA 以外の PC）。");
+        Assert.AreEqual(GpuVendorSensorsStatus.Unsupported,
+            NvidiaGpuSensors.ClassifyInitializeFailure(NvApi.InitializeFailure.LibraryUnusable, NvApi.NvStatus.Ok).Status,
+            "BadImageFormat / nvapi_QueryInterface がない。");
         foreach (NvApi.InitializeFailure failure in new[]
                  {
+                     NvApi.InitializeFailure.LibraryLoadFailed,
                      NvApi.InitializeFailure.InitializeEntryMissing, NvApi.InitializeFailure.EnumEntryMissing,
                      NvApi.InitializeFailure.Exception, NvApi.InitializeFailure.None,
                  })
@@ -400,11 +414,188 @@ public sealed class GpuVendorSensorsRetryTests
         var time = new Clock();
         int vendorAttempts = 0;
         using var provider = new GpuProvider(() => InitializationResult.Ready, time,
-            () => { vendorAttempts++; return default; }, testAdapters: NewAdapters);
+            () =>
+            {
+                vendorAttempts++;
+                GpuVendorSensorsResult broken = GpuVendorSensorsResult.Available(null!);
+                Assert.AreEqual(GpuVendorSensorsStatus.Available, broken.Status);
+                Assert.IsNull(broken.Sensors);
+                return broken;
+            }, testAdapters: NewAdapters);
         provider.Initialize();
         time.Advance(1000);
         Assert.IsNull(provider.Sample(TimeSpan.FromSeconds(1)).Adapters[0].TemperatureC);
         Assert.AreEqual(1, vendorAttempts);
+    }
+
+    [TestMethod]
+    public void PdhUnsupported_DirectSample_DoesNotScheduleVendorRetry()
+    {
+        var time = new Clock();
+        int vendorAttempts = 0;
+        using var provider = new GpuProvider(() => InitializationResult.Unsupported, time,
+            () => { vendorAttempts++; return GpuVendorSensorsResult.TransientFailure("test"); });
+        provider.Initialize();
+        Assert.IsFalse(provider.IsAvailable);
+        Assert.IsTrue(VendorRetry(provider).Pending);
+        for (int i = 0; i < 5; i++)
+        {
+            time.Advance(1000);
+            provider.Sample(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.IsNull(VendorRetry(provider).Worker, "PDH 本体が Unsupported なら Sample() を直接呼んでも予約しない。");
+        Assert.AreEqual(1, vendorAttempts);
+    }
+
+    [TestMethod]
+    public async Task LogCallback_RunsOutsideBothGates_AndMayReenterProvider()
+    {
+        var time = new Clock();
+        var sensors = new FakeSensors();
+        int vendorAttempts = 0;
+        object? pdhGate = null;
+        object? vendorGate = null;
+        var heldGateWhileLogging = new ConcurrentQueue<bool>();
+        GpuProvider? provider = null;
+        provider = new GpuProvider(() => InitializationResult.Ready, time,
+            () => ++vendorAttempts == 1 ? GpuVendorSensorsResult.TransientFailure("test") : GpuVendorSensorsResult.Available(sensors),
+            message =>
+            {
+                heldGateWhileLogging.Enqueue(System.Threading.Monitor.IsEntered(pdhGate!) || System.Threading.Monitor.IsEntered(vendorGate!));
+                // 購読側が同期的にプロバイダへ再入しても止まらない（回復ログの中で Dispose する）。
+                if (message.Contains("回復しました")) provider!.Dispose();
+            });
+        pdhGate = PdhRetry(provider).Gate;
+        vendorGate = VendorRetry(provider).Gate;
+        provider.Initialize();
+        time.Advance(30);
+        provider.Sample(TimeSpan.FromSeconds(1));
+        await VendorRetry(provider).Worker!.WaitAsync(Timeout);
+
+        CollectionAssert.AreEqual(new[] { false, false }, heldGateWhileLogging.ToArray(), "ログはどの Gate も持たずに呼ぶ。");
+        Assert.AreEqual(1, sensors.DisposeCount);
+        Assert.IsFalse(provider.IsAvailable);
+    }
+
+    [TestMethod]
+    public async Task HubDeadline_VendorFactoryReleasedAfterDeadline_InstanceDisposedExactlyOnce()
+    {
+        var time = new Clock();
+        var sensors = new FakeSensors();
+        int vendorAttempts = 0;
+        using var firstAttempt = new ManualResetEventSlim();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var provider = new GpuProvider(() => InitializationResult.Ready, time, () =>
+        {
+            if (Interlocked.Increment(ref vendorAttempts) == 1)
+            {
+                firstAttempt.Set();
+                return GpuVendorSensorsResult.TransientFailure("test");
+            }
+
+            entered.Set();
+            Assert.IsTrue(release.Wait(Timeout));
+            return GpuVendorSensorsResult.Available(sensors);
+        });
+        var hub = new MetricsHub(new()
+        {
+            FastInterval = TimeSpan.FromMilliseconds(5), ThermalInterval = TimeSpan.FromHours(1),
+            ProcessInterval = TimeSpan.FromHours(1), VolumeInterval = TimeSpan.FromHours(1),
+            DisposeTimeout = TimeSpan.FromMilliseconds(100)
+        }, new Fixed<CpuSnapshot>(CpuSnapshot.Empty), new Fixed<MemorySnapshot>(MemorySnapshot.Empty),
+            new Fixed<DiskSnapshot>(DiskSnapshot.Empty), new Fixed<NetworkSnapshot>(NetworkSnapshot.Empty), provider,
+            new Fixed<ProcessSnapshot>(ProcessSnapshot.Empty), new FixedThermal(), new Fixed<IReadOnlyList<VolumeSnapshot>>([]));
+        hub.Start();
+        try
+        {
+            Assert.IsTrue(firstAttempt.Wait(Timeout));
+            time.Advance(30);
+            Assert.IsTrue(entered.Wait(Timeout), "Hub のサンプリングで追加センサーの再試行が始まる。");
+            await hub.DisposeAsync().AsTask().WaitAsync(Timeout);
+            Assert.AreEqual(0, sensors.DisposeCount, "Hub は期限で戻り、GPU の破棄は実行中の初期化を待っている。");
+            Assert.IsTrue(VendorStopped(provider));
+        }
+        finally { release.Set(); }
+
+        Assert.IsTrue(SpinWait.SpinUntil(() => sensors.DisposeCount > 0, Timeout), "期限後に返ったインスタンスを遅延破棄で片付ける。");
+        Assert.IsFalse(SpinWait.SpinUntil(() => sensors.DisposeCount > 1, TimeSpan.FromMilliseconds(200)));
+        Assert.AreEqual(1, sensors.DisposeCount);
+        Assert.IsTrue(SpinWait.SpinUntil(() => !provider.IsAvailable, Timeout));
+        Assert.AreEqual(2, Volatile.Read(ref vendorAttempts));
+    }
+
+    [TestMethod]
+    [DataRow("init-error", GpuVendorSensorsStatus.TransientFailure, false)]
+    [DataRow("init-device-not-found", GpuVendorSensorsStatus.Unsupported, false)]
+    [DataRow("library-missing", GpuVendorSensorsStatus.Unsupported, false)]
+    [DataRow("library-load-failed", GpuVendorSensorsStatus.TransientFailure, false)]
+    [DataRow("library-unusable", GpuVendorSensorsStatus.Unsupported, false)]
+    [DataRow("init-throws", GpuVendorSensorsStatus.TransientFailure, false)]
+    [DataRow("resolve-missing", GpuVendorSensorsStatus.TransientFailure, true)]
+    [DataRow("resolve-throws", GpuVendorSensorsStatus.TransientFailure, true)]
+    [DataRow("enum-error", GpuVendorSensorsStatus.TransientFailure, true)]
+    [DataRow("enum-not-initialized", GpuVendorSensorsStatus.TransientFailure, true)]
+    [DataRow("enum-device-not-found", GpuVendorSensorsStatus.Unsupported, true)]
+    [DataRow("enum-no-implementation", GpuVendorSensorsStatus.Unsupported, true)]
+    [DataRow("enum-not-supported", GpuVendorSensorsStatus.Unsupported, true)]
+    [DataRow("enum-zero", GpuVendorSensorsStatus.Unsupported, true)]
+    [DataRow("enum-throws", GpuVendorSensorsStatus.TransientFailure, true)]
+    public void FailedAttempts_ReleaseEveryReferenceTheyTook(string scenario, GpuVendorSensorsStatus expected, bool referenceTaken)
+    {
+        var session = new FakeSession();
+        switch (scenario)
+        {
+            case "init-error": session.InitFailure = NvApi.InitializeFailure.InitializeFailed; session.InitStatus = NvApi.NvStatus.Error; break;
+            case "init-device-not-found": session.InitFailure = NvApi.InitializeFailure.InitializeFailed; session.InitStatus = NvApi.NvStatus.NvidiaDeviceNotFound; break;
+            case "library-missing": session.InitFailure = NvApi.InitializeFailure.LibraryMissing; break;
+            case "library-load-failed": session.InitFailure = NvApi.InitializeFailure.LibraryLoadFailed; break;
+            case "library-unusable": session.InitFailure = NvApi.InitializeFailure.LibraryUnusable; break;
+            case "init-throws": session.InitThrows = true; break;
+            case "resolve-missing": session.Resolve = false; break;
+            case "resolve-throws": session.ResolveThrows = true; break;
+            case "enum-error": session.EnumStatus = NvApi.NvStatus.Error; break;
+            case "enum-not-initialized": session.EnumStatus = NvApi.NvStatus.ApiNotInitialized; break;
+            case "enum-device-not-found": session.EnumStatus = NvApi.NvStatus.NvidiaDeviceNotFound; break;
+            case "enum-no-implementation": session.EnumStatus = NvApi.NvStatus.NoImplementation; break;
+            case "enum-not-supported": session.EnumStatus = NvApi.NvStatus.NotSupported; break;
+            case "enum-zero": session.EnumCount = 0; break;
+            case "enum-throws": session.EnumThrows = true; break;
+            default: Assert.Fail(scenario); break;
+        }
+
+        // 再試行を何度繰り返しても、毎回 NvAPI_Initialize を呼び、取った参照は毎回 1 回ずつ解放する。
+        for (int i = 1; i <= 5; i++)
+        {
+            Assert.IsNull(NvidiaGpuSensors.TryCreate(session, queryDeviceDetails: false, out GpuVendorSensorsResult failure));
+            Assert.AreEqual(expected, failure.Status, scenario);
+            Assert.AreEqual(i, session.InitializeCalls, "初期化済みの状態をキャッシュしない。");
+            Assert.AreEqual(referenceTaken ? i : 0, session.References, "取った参照の数。");
+            Assert.AreEqual(session.References, session.Unloads, "取った参照はちょうど 1 回ずつ解放する。");
+        }
+    }
+
+    [TestMethod]
+    public void SuccessfulAttempt_TransfersReferenceToInstance_ReleasedOnceOnDispose_ThenReinitializes()
+    {
+        var session = new FakeSession();
+        NvidiaGpuSensors? sensors = NvidiaGpuSensors.TryCreate(session, queryDeviceDetails: false, out GpuVendorSensorsResult failure);
+        Assert.IsNotNull(sensors);
+        Assert.AreEqual(GpuVendorSensorsStatus.Unsupported, failure.Status, "成功時の failure は既定値。");
+        Assert.AreEqual(1, session.References);
+        Assert.AreEqual(0, session.Unloads, "インスタンスが参照を持つ。");
+
+        sensors.Dispose();
+        Assert.AreEqual(1, session.Unloads);
+        sensors.Dispose();
+        Assert.AreEqual(1, session.Unloads, "二重に解放しない。");
+
+        using NvidiaGpuSensors? again = NvidiaGpuSensors.TryCreate(session, queryDeviceDetails: false, out _);
+        Assert.IsNotNull(again);
+        Assert.AreEqual(2, session.InitializeCalls, "Unload のあとは実際に NvAPI_Initialize をやり直す。");
+        Assert.AreEqual(2, session.References);
+        Assert.AreEqual(1, session.Unloads);
     }
 
     private static long AllocatedPerThousandSamples(GpuProvider provider)
@@ -424,6 +615,46 @@ public sealed class GpuVendorSensorsRetryTests
 
     private static InitializationRetry Field(GpuProvider provider, string name) => (InitializationRetry)typeof(GpuProvider)
         .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(provider)!;
+
+    private static bool VendorStopped(GpuProvider provider) => (int)typeof(InitializationRetry)
+        .GetField("_stopped", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(VendorRetry(provider))! != 0;
+
+    /// <summary>NvAPI_Initialize と NvAPI_Unload の対応を数える偽セッション。</summary>
+    private sealed class FakeSession : INvApiSession
+    {
+        internal NvApi.InitializeFailure InitFailure = NvApi.InitializeFailure.None;
+        internal NvApi.NvStatus InitStatus = NvApi.NvStatus.Ok;
+        internal bool InitThrows;
+        internal bool Resolve = true;
+        internal bool ResolveThrows;
+        internal NvApi.NvStatus EnumStatus = NvApi.NvStatus.Ok;
+        internal int EnumCount = 1;
+        internal bool EnumThrows;
+
+        internal int InitializeCalls { get; private set; }
+        internal int References { get; private set; }
+        internal int Unloads { get; private set; }
+
+        public NvApi.InitializeFailure Initialize(out NvApi.NvStatus status)
+        {
+            InitializeCalls++;
+            if (InitThrows) throw new InvalidOperationException("initialize");
+            status = InitStatus;
+            if (InitFailure == NvApi.InitializeFailure.None) References++;
+            return InitFailure;
+        }
+
+        public bool ResolveEntryPoints() => ResolveThrows ? throw new InvalidOperationException("resolve") : Resolve;
+
+        public NvApi.NvStatus EnumPhysicalGpus(NvApi.NvPhysicalGpuHandle[] handles, out int count)
+        {
+            if (EnumThrows) throw new InvalidOperationException("enum");
+            count = EnumCount;
+            return EnumStatus;
+        }
+
+        public void Unload() => Unloads++;
+    }
 
     private sealed class FakeSensors : IGpuVendorSensors
     {

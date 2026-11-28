@@ -30,6 +30,10 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
     private bool _vendorFailing;
     private int _vendorFailedAttempts;
 
+    // Gate 内で組み立て、Gate の外で FlushVendorLog が出力するログ（失敗開始・回復の各 1 行）。
+    private string? _pendingVendorFailureLog;
+    private string? _pendingVendorRecoveryLog;
+
     // テスト専用: PDH の代わりにアダプタ一覧を供給し、追加センサーの突き合わせ結果を観測できるようにする。
     private readonly Func<List<GpuAdapterSnapshot>>? _testAdapters;
 
@@ -63,6 +67,9 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
     /// ファクトリが <see cref="GpuVendorSensorsStatus.TransientFailure"/> を返した場合だけ、PDH 本体が使える
     /// 状態のまま追加センサーの初期化だけを 30 秒→60 秒→最大 120 秒間隔でバックグラウンド再試行する。
     /// <paramref name="log"/> には、その一時的な失敗の開始時と回復時にだけ 1 行ずつ書く。
+    /// <para>契約: <paramref name="vendorSensorsFactory"/> は追加センサーの排他（Gate）を保持したまま呼ばれるため、
+    /// このプロバイダに再入してはならない（Initialize / Sample / Dispose / StopInitializationRetries を呼ばない）。
+    /// 例外は捕捉して一時的な失敗として扱う。<paramref name="log"/> はどの排他も持たない状態で呼ばれる。</para>
     /// </summary>
     public GpuProvider(Func<GpuVendorSensorsResult>? vendorSensorsFactory = null, Action<string>? log = null)
         : this(null, null, vendorSensorsFactory, log)
@@ -95,7 +102,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
         _testAdapters = testAdapters;
         if (vendorSensorsFactory is not null)
         {
-            _vendorInitialization = new(InitializeVendorSensors, time);
+            _vendorInitialization = new(InitializeVendorSensors, time, FlushVendorLog);
         }
 
         _initialization = initialize is null
@@ -112,7 +119,11 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
             }, time);
     }
 
-    public void Initialize() => _initialization.Initialize();
+    public void Initialize()
+    {
+        _initialization.Initialize();
+        FlushVendorLog();
+    }
 
     public void StopInitializationRetries()
     {
@@ -220,7 +231,8 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
             if (_vendorFailing)
             {
                 _vendorFailing = false;
-                Log($"GpuProvider: GPU 追加センサー（温度・ファン・クロック等）の初期化が回復しました（一時的な失敗 {_vendorFailedAttempts} 回）");
+                // 組み立ては Gate 内、出力は Gate を手放してから（FlushVendorLog）。
+                _pendingVendorRecoveryLog = ($"GpuProvider: GPU 追加センサー（温度・ファン・クロック等）の初期化が回復しました（一時的な失敗 {_vendorFailedAttempts} 回）");
             }
 
             return InitializationResult.Ready;
@@ -232,7 +244,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
             if (!_vendorFailing)
             {
                 _vendorFailing = true;
-                Log($"GpuProvider: GPU 追加センサー（温度・ファン・クロック等）の初期化に一時的に失敗しました [{result.FailureStage}: {result.FailureCode}]（GPU 使用率・VRAM は継続。30 秒→60 秒→最大 120 秒間隔で再試行し、回復するまで以降の失敗は記録しません）");
+                _pendingVendorFailureLog = ($"GpuProvider: GPU 追加センサー（温度・ファン・クロック等）の初期化に一時的に失敗しました [{result.FailureStage}: {result.FailureCode}]（GPU 使用率・VRAM は継続。30 秒→60 秒→最大 120 秒間隔で再試行し、回復するまで以降の失敗は記録しません）");
             }
 
             return InitializationResult.Retry;
@@ -240,6 +252,17 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
 
         // 未対応・非搭載（または Available なのにインスタンスがない契約違反）は再試行しない。
         return InitializationResult.Unsupported;
+    }
+
+    /// <summary>Gate 内で組み立てた追加センサーのログを、どの Gate も持たない状態で出力する
+    /// （Initialize の末尾と、再試行ワーカーが Gate を手放した直後に呼ぶ）。ログの購読側が同期的に
+    /// このプロバイダへ再入しても、ロック順の逆転は起きない。</summary>
+    private void FlushVendorLog()
+    {
+        string? failure = Interlocked.Exchange(ref _pendingVendorFailureLog, null);
+        string? recovery = Interlocked.Exchange(ref _pendingVendorRecoveryLog, null);
+        if (failure is not null) Log(failure);
+        if (recovery is not null) Log(recovery);
     }
 
     private void Log(string message)
@@ -282,7 +305,8 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
                 LastSampleFailed = true;
                 return GpuSnapshot.Empty;
             }
-            TickVendorRetry();
+            // PDH 本体が Unsupported（IsAvailable=false）なら追加センサーの値は使われないので予約しない。
+            if (IsAvailable) TickVendorRetry();
             return SampleCore(elapsed);
         }
         finally { System.Threading.Monitor.Exit(_initialization.Gate); }

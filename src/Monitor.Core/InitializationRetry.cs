@@ -3,7 +3,8 @@ namespace Monitor.Core;
 internal enum InitializationResult { Ready, Unsupported, Retry }
 
 /// <summary>Retries run outside the lane. Gate serializes initialization, sampling and disposal.</summary>
-internal sealed class InitializationRetry(Func<InitializationResult> initialize, TimeProvider? timeProvider = null)
+/// <param name="afterRetry">Runs on the retry worker after Gate is released (e.g. deferred logging).</param>
+internal sealed class InitializationRetry(Func<InitializationResult> initialize, TimeProvider? timeProvider = null, Action? afterRetry = null)
 {
     internal readonly object Gate = new();
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
@@ -44,6 +45,8 @@ internal sealed class InitializationRetry(Func<InitializationResult> initialize,
             Attempt();
             _queued = false;
         }
+
+        afterRetry?.Invoke();
     }
 
     private void Attempt()

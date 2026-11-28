@@ -69,8 +69,9 @@ public sealed class NvidiaGpuSensors : IDisposable
     private bool _nvmlInitialized;
     private bool _disposed;
 
-    private NvidiaGpuSensors(NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion, nint[]? nvmlHandles, bool nvmlInitialized)
+    private NvidiaGpuSensors(INvApiSession session, NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion, nint[]? nvmlHandles, bool nvmlInitialized)
     {
+        _session = session;
         _handles = handles;
         _names = names;
         _dedicatedTotalBytes = dedicatedTotalBytes;
@@ -79,6 +80,9 @@ public sealed class NvidiaGpuSensors : IDisposable
         _nvmlInitialized = nvmlInitialized;
     }
 
+    /// <summary>Owner of the one NvAPI_Initialize reference this instance holds; released in Dispose.</summary>
+    private readonly INvApiSession _session;
+
     /// <summary>e.g. "581.29". Null if the driver-version query is unsupported or failed.</summary>
     public string? DriverVersion { get; }
 
@@ -86,25 +90,49 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// nvapi64.dll is missing, there is no NVIDIA GPU, or NvAPI_Initialize/EnumPhysicalGPUs fails;
     /// <paramref name="failure"/> then tells "unsupported" (never retry) apart from a transient
     /// failure (retry later). See <see cref="ClassifyNvApiStatus"/> for the rules.</summary>
-    public static NvidiaGpuSensors? TryCreate(out GpuVendorSensorsResult failure)
+    public static NvidiaGpuSensors? TryCreate(out GpuVendorSensorsResult failure) =>
+        TryCreate(NativeNvApiSession.Instance, queryDeviceDetails: true, out failure);
+
+    /// <summary>
+    /// Every attempt calls NvAPI_Initialize (no cached "initialized" state). Once it succeeds, the
+    /// attempt owns one NVAPI reference: it is handed to the returned instance (released by its
+    /// Dispose), or - on every other exit (transient failure, unsupported -6 / zero GPUs, a missing
+    /// EnumPhysicalGPUs entry, an exception) - released here with exactly one NvAPI_Unload, so
+    /// repeated retries never accumulate references.
+    /// <paramref name="queryDeviceDetails"/> = false skips names / VRAM / driver version / NVML (tests).
+    /// </summary>
+    internal static NvidiaGpuSensors? TryCreate(INvApiSession session, bool queryDeviceDetails, out GpuVendorSensorsResult failure)
     {
+        NvApi.InitializeFailure initFailure;
+        NvApi.NvStatus initStatus;
         try
         {
-            if (!NvApi.TryInitialize(out NvApi.InitializeFailure initFailure, out NvApi.NvStatus initStatus))
-            {
-                failure = ClassifyInitializeFailure(initFailure, initStatus);
-                return null;
-            }
+            initFailure = session.Initialize(out initStatus);
+        }
+        catch
+        {
+            // No OK status was observed, so no reference is owned.
+            failure = GpuVendorSensorsResult.TransientFailure(StageException);
+            return null;
+        }
 
-            NvApi.NvAPI_EnumPhysicalGPUsDelegate? enumPhysicalGpus = NvApi.EnumPhysicalGPUs;
-            if (enumPhysicalGpus is null)
+        if (initFailure != NvApi.InitializeFailure.None)
+        {
+            failure = ClassifyInitializeFailure(initFailure, initStatus);
+            return null;
+        }
+
+        bool ownsReference = true;
+        try
+        {
+            if (!session.ResolveEntryPoints())
             {
                 failure = ClassifyInitializeFailure(NvApi.InitializeFailure.EnumEntryMissing, NvApi.NvStatus.Ok);
                 return null;
             }
 
             var handles = new NvApi.NvPhysicalGpuHandle[NvApi.MaxPhysicalGpus];
-            NvApi.NvStatus status = enumPhysicalGpus(handles, out int count);
+            NvApi.NvStatus status = session.EnumPhysicalGpus(handles, out int count);
             if (status != NvApi.NvStatus.Ok || count <= 0)
             {
                 failure = ClassifyEnumeration(status, count);
@@ -115,27 +143,54 @@ public sealed class NvidiaGpuSensors : IDisposable
 
             var names = new string?[count];
             var dedicatedTotalBytes = new ulong?[count];
-            for (int i = 0; i < count; i++)
+            string? driverVersion = null;
+            nint[]? nvmlHandles = null;
+            bool nvmlInitialized = false;
+            if (queryDeviceDetails)
             {
-                names[i] = TryGetName(handles[i]);
-                dedicatedTotalBytes[i] = TryGetDedicatedTotalBytes(handles[i]);
+                for (int i = 0; i < count; i++)
+                {
+                    names[i] = TryGetName(handles[i]);
+                    dedicatedTotalBytes[i] = TryGetDedicatedTotalBytes(handles[i]);
+                }
+
+                driverVersion = TryGetDriverVersion();
+                (nvmlHandles, nvmlInitialized) = TryCreateNvml(count);
             }
 
-            string? driverVersion = TryGetDriverVersion();
-
-            (nint[]? nvmlHandles, bool nvmlInitialized) = TryCreateNvml(count);
-
+            var sensors = new NvidiaGpuSensors(session, handles, names, dedicatedTotalBytes, driverVersion, nvmlHandles, nvmlInitialized);
+            ownsReference = false;
             failure = default;
-            return new NvidiaGpuSensors(handles, names, dedicatedTotalBytes, driverVersion, nvmlHandles, nvmlInitialized);
+            return sensors;
         }
         catch
         {
             failure = GpuVendorSensorsResult.TransientFailure(StageException);
             return null;
         }
+        finally
+        {
+            if (ownsReference)
+            {
+                UnloadQuietly(session);
+            }
+        }
+    }
+
+    private static void UnloadQuietly(INvApiSession session)
+    {
+        try
+        {
+            session.Unload();
+        }
+        catch
+        {
+            // Best-effort cleanup only.
+        }
     }
 
     internal const string StageLibrary = "nvapi64.dll";
+    internal const string StageLibraryLoad = "LoadLibrary(nvapi64.dll)";
     internal const string StageInitializeEntry = "nvapi_QueryInterface(NvAPI_Initialize)";
     internal const string StageInitialize = "NvAPI_Initialize";
     internal const string StageEnumEntry = "nvapi_QueryInterface(NvAPI_EnumPhysicalGPUs)";
@@ -143,27 +198,32 @@ public sealed class NvidiaGpuSensors : IDisposable
     internal const string StageException = "NVAPI initialization exception";
 
     /// <summary>
-    /// Maps an NVAPI status from NvAPI_Initialize / NvAPI_EnumPhysicalGPUs to "unsupported" or
-    /// "transient". Only the statuses that NVIDIA's public header (nvapi_lite_common.h, enum
-    /// _NvAPI_Status) documents as a missing component are permanent:
+    /// Maps an NVAPI status from the required calls NvAPI_Initialize / NvAPI_EnumPhysicalGPUs to
+    /// "unsupported" or "transient". Permanent (per NVIDIA's public header nvapi_lite_common.h, enum
+    /// _NvAPI_Status) are the statuses that say a required component or capability is absent:
     ///   NVAPI_LIBRARY_NOT_FOUND (-2)       "NVAPI support library cannot be loaded."
+    ///   NVAPI_NO_IMPLEMENTATION (-3)       "not implemented in current driver installation"
     ///   NVAPI_NVIDIA_DEVICE_NOT_FOUND (-6) "No NVIDIA display driver, or NVIDIA GPU driving a display, was found."
+    ///   NVAPI_NOT_SUPPORTED (-104)         "Requested feature is not supported in the selected GPU"
     /// Everything else - NVAPI_ERROR (-1), NVAPI_API_NOT_INITIALIZED (-4), any status this project
     /// does not name - is treated as transient, so an unexpected driver state is retried at a low
     /// rate instead of hiding the sensors until the app restarts.
     /// </summary>
     internal static GpuVendorSensorsStatus ClassifyNvApiStatus(NvApi.NvStatus status) => status switch
     {
-        NvApi.NvStatus.LibraryNotFound or NvApi.NvStatus.NvidiaDeviceNotFound => GpuVendorSensorsStatus.Unsupported,
+        NvApi.NvStatus.LibraryNotFound or NvApi.NvStatus.NoImplementation
+            or NvApi.NvStatus.NvidiaDeviceNotFound or NvApi.NvStatus.NotSupported => GpuVendorSensorsStatus.Unsupported,
         _ => GpuVendorSensorsStatus.TransientFailure,
     };
 
-    /// <summary>nvapi64.dll that cannot be loaded (missing, wrong image, no nvapi_QueryInterface
-    /// export) is permanent. A NULL QueryInterface result, an unexpected exception, or any status
-    /// that <see cref="ClassifyNvApiStatus"/> does not call permanent is transient.</summary>
+    /// <summary>nvapi64.dll absent from the system directory (non-NVIDIA PC), a bad image, or one
+    /// without the nvapi_QueryInterface export is permanent. A DLL that exists but fails to load
+    /// (missing dependency, DllMain failure), a NULL QueryInterface result, an unexpected exception,
+    /// or any status that <see cref="ClassifyNvApiStatus"/> does not call permanent is transient.</summary>
     internal static GpuVendorSensorsResult ClassifyInitializeFailure(NvApi.InitializeFailure failure, NvApi.NvStatus status) => failure switch
     {
-        NvApi.InitializeFailure.LibraryUnavailable => GpuVendorSensorsResult.Unsupported(StageLibrary),
+        NvApi.InitializeFailure.LibraryMissing or NvApi.InitializeFailure.LibraryUnusable => GpuVendorSensorsResult.Unsupported(StageLibrary),
+        NvApi.InitializeFailure.LibraryLoadFailed => GpuVendorSensorsResult.TransientFailure(StageLibraryLoad),
         NvApi.InitializeFailure.InitializeFailed => FromStatus(StageInitialize, status),
         NvApi.InitializeFailure.InitializeEntryMissing => GpuVendorSensorsResult.TransientFailure(StageInitializeEntry),
         NvApi.InitializeFailure.EnumEntryMissing => GpuVendorSensorsResult.TransientFailure(StageEnumEntry),
@@ -265,14 +325,7 @@ public sealed class NvidiaGpuSensors : IDisposable
 
         _disposed = true;
 
-        try
-        {
-            NvApi.Unload?.Invoke();
-        }
-        catch
-        {
-            // Best-effort cleanup only.
-        }
+        UnloadQuietly(_session);
 
         if (_nvmlInitialized)
         {

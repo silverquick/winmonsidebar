@@ -107,7 +107,7 @@
 - 残り: 88f6145 より前の Volume 3 回 / 706 回の原因は旧ログから確定できない。今後の再発時に新しい診断ログで確認する（本項目の修正・診断追加は完了）。
 
 ### ~~B-22 NVIDIA 追加センサーの初期化結果が未対応と一時失敗を区別しない~~ ✅ 対応済み（2026-11-29）
-- 対応: 追加センサーのファクトリ契約を `GpuVendorSensorsResult`（使える / 未対応・非搭載 / 一時的な失敗）に変更した。nvapi64.dll を読み込めない（DLL なし・不正イメージ・`nvapi_QueryInterface` なし）、NVAPI の `NVAPI_LIBRARY_NOT_FOUND`(-2) / `NVAPI_NVIDIA_DEVICE_NOT_FOUND`(-6)（`nvapi_lite_common.h` で確認）、列挙成功で 0 台だけを未対応とし、それ以外の NVAPI エラーと例外は一時的な失敗とする（分類は純粋関数でテスト）。GPU の PDH 本体は止めず作り直さず、PDH 本体が Ready のあとに追加センサーだけを B-17 の `InitializationRetry`（別の Gate）で 30 秒→60 秒→最大 120 秒の間隔でバックグラウンド再試行する。待機中の GPU サンプルは成功扱いで追加センサーの項目は null、回復後の次のサンプルから温度などが出る。インスタンスは volatile で公開し、Dispose は実行中の追加センサー初期化を待ってから破棄する。`StopInitializationRetries` と Dispose で追加センサーの予約も止める。`app.log` には一時的な失敗の開始時と回復時だけを 1 行ずつ記録する。回復・未対応・バックオフ・PDH 再試行中の非重複・待機中/回復後の確保・停止/破棄競合・Hub 終了・ログを `GpuVendorSensorsRetryTests` で検証。NVML の初期化失敗は対象外として B-24 に分けた。
+- 対応: 追加センサーのファクトリ契約を `GpuVendorSensorsResult`（使える / 未対応・非搭載 / 一時的な失敗）に変更した。未対応とするのは、システムディレクトリに nvapi64.dll がない場合、不正イメージまたは `nvapi_QueryInterface` がない場合、必須の Initialize / EnumPhysicalGPUs が `NVAPI_LIBRARY_NOT_FOUND`(-2) / `NVAPI_NO_IMPLEMENTATION`(-3) / `NVAPI_NVIDIA_DEVICE_NOT_FOUND`(-6) / `NVAPI_NOT_SUPPORTED`(-104) を返す場合（`nvapi_lite_common.h` で確認）、列挙成功で 0 台の場合だけ。DLL はあるのに読み込めない場合、それ以外の NVAPI エラー、例外は一時的な失敗とする（分類は純粋関数でテスト）。試行のたびに `NvAPI_Initialize` を呼び（初期化済みのキャッシュは持たない）、初期化に成功したのにインスタンスを作れなかった試行は `NvAPI_Unload` で参照を 1 回返す。Initialize / Unload の対応は注入可能な `INvApiSession` で各経路をテストした。GPU の PDH 本体は止めず作り直さず、PDH 本体が Ready（Unsupported のときは直接の `Sample()` でも予約しない）のあとに追加センサーだけを B-17 の `InitializationRetry`（別の Gate）で 30 秒→60 秒→最大 120 秒の間隔でバックグラウンド再試行する。待機中の GPU サンプルは成功扱いで追加センサーの項目は null、回復後の次のサンプルから温度などが出る。インスタンスは volatile で公開し、Dispose は実行中の追加センサー初期化を待ってから破棄する。`StopInitializationRetries` と Dispose で追加センサーの予約も止める。`app.log` には一時的な失敗の開始時と回復時だけを 1 行ずつ、どの排他も手放してから記録する（ファクトリはプロバイダに再入しない契約を XML ドキュメントに明記）。回復・未対応・バックオフ・PDH 再試行中の非重複・PDH 未対応時の非予約・待機中/回復後の確保・停止/破棄競合・Hub の期限切れ後の遅延破棄・ログを `GpuVendorSensorsRetryTests` で検証。独立レビュー（must-fix 1、should-fix 6、nit 1）を反映済み。NVML の初期化失敗は対象外として B-24 に分けた。
 - 種別: 信頼性 / 規模: M
 - 根拠: `src/Monitor.Vendors.Nvidia/NvidiaGpuSensors.cs:88-97` の `TryCreate` は DLL 不在・GPU 非搭載と NVAPI 初期化失敗をすべて null にする。`src/Monitor.Windows/Providers/GpuProvider.cs:98-109` はその null を受け入れ、PDH が正常なら追加センサーの初期化を再試行しない（B-17 作業で確認）。
 - 影響: GPU の使用率・VRAM は正常でも、起動時だけ NVAPI が失敗すると温度・ファン等はアプリ再起動まで欠落する可能性がある。
@@ -157,7 +157,7 @@
 
 ### B-24 NVML（電力値）の一時的な初期化失敗から復旧しない
 - 種別: 信頼性 / 規模: S
-- 根拠: `src/Monitor.Vendors.Nvidia/NvidiaGpuSensors.cs:195-231` の `TryCreateNvml` は `nvmlInit` / `nvmlDeviceGetCount` / `nvmlDeviceGetHandleByIndex` の失敗と例外をすべて `(null, false)` にし、NVAPI 側の初期化が成功すると追加センサー全体は「使える」になるため、B-22 の再試行対象にもならない（B-22 作業時点、2026-11-29）。
+- 根拠: `src/Monitor.Vendors.Nvidia/NvidiaGpuSensors.cs:255-291` の `TryCreateNvml` は `nvmlInit` / `nvmlDeviceGetCount` / `nvmlDeviceGetHandleByIndex` の失敗と例外をすべて `(null, false)` にし、NVAPI 側の初期化が成功すると追加センサー全体は「使える」になるため、B-22 の再試行対象にもならない（B-22 レビュー対応後の行番号、2026-11-29）。
 - 影響: 起動時だけ NVML が失敗すると、温度・ファン・クロックは出るが消費電力・電力上限はアプリ再起動まで null のまま。
 - 対応案: NVML の結果も「未対応（DLL なし・`NVML_ERROR_LIBRARY_NOT_FOUND` / `NVML_ERROR_DRIVER_NOT_LOADED` 等）」と一時失敗に分け、NVAPI のインスタンスを保ったまま NVML だけを低頻度で再初期化する。デバイス数不一致は恒久扱いのままでよいかも確認する。
 
