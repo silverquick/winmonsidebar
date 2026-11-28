@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Reflection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Monitor.Core;
@@ -423,8 +424,11 @@ public sealed class GpuVendorSensorsRetryTests
                 return broken;
             }, testAdapters: NewAdapters);
         provider.Initialize();
+        Assert.IsFalse(VendorRetry(provider).Pending, "Available + null は再試行の待機にしない。");
         time.Advance(1000);
         Assert.IsNull(provider.Sample(TimeSpan.FromSeconds(1)).Adapters[0].TemperatureC);
+        Assert.IsFalse(VendorRetry(provider).Pending);
+        Assert.IsNull(VendorRetry(provider).Worker, "期限を過ぎても再試行を予約しない。");
         Assert.AreEqual(1, vendorAttempts);
     }
 
@@ -507,17 +511,30 @@ public sealed class GpuVendorSensorsRetryTests
         }, new Fixed<CpuSnapshot>(CpuSnapshot.Empty), new Fixed<MemorySnapshot>(MemorySnapshot.Empty),
             new Fixed<DiskSnapshot>(DiskSnapshot.Empty), new Fixed<NetworkSnapshot>(NetworkSnapshot.Empty), provider,
             new Fixed<ProcessSnapshot>(ProcessSnapshot.Empty), new FixedThermal(), new Fixed<IReadOnlyList<VolumeSnapshot>>([]));
+        InitializationRetry retry = VendorRetry(provider);
         hub.Start();
         try
         {
             Assert.IsTrue(firstAttempt.Wait(Timeout));
+            // ファクトリが戻り、初回の失敗時刻（バックオフの起点）が Gate 内で記録されたことを確かめてから時刻を進める。
+            Assert.IsTrue(SpinWait.SpinUntil(() =>
+            {
+                if (!retry.Pending || !System.Threading.Monitor.TryEnter(retry.Gate)) return false;
+                System.Threading.Monitor.Exit(retry.Gate);
+                return true;
+            }, Timeout), "初回の失敗が記録されること。");
             time.Advance(30);
             Assert.IsTrue(entered.Wait(Timeout), "Hub のサンプリングで追加センサーの再試行が始まる。");
             await hub.DisposeAsync().AsTask().WaitAsync(Timeout);
             Assert.AreEqual(0, sensors.DisposeCount, "Hub は期限で戻り、GPU の破棄は実行中の初期化を待っている。");
             Assert.IsTrue(VendorStopped(provider));
         }
-        finally { release.Set(); }
+        finally
+        {
+            release.Set();
+            // テストが途中で失敗しても Hub を必ず終了させる（2 回目以降の DisposeAsync は既存の終了処理を待つだけ）。
+            await hub.DisposeAsync();
+        }
 
         Assert.IsTrue(SpinWait.SpinUntil(() => sensors.DisposeCount > 0, Timeout), "期限後に返ったインスタンスを遅延破棄で片付ける。");
         Assert.IsFalse(SpinWait.SpinUntil(() => sensors.DisposeCount > 1, TimeSpan.FromMilliseconds(200)));
@@ -527,31 +544,39 @@ public sealed class GpuVendorSensorsRetryTests
     }
 
     [TestMethod]
-    [DataRow("init-error", GpuVendorSensorsStatus.TransientFailure, false)]
-    [DataRow("init-device-not-found", GpuVendorSensorsStatus.Unsupported, false)]
-    [DataRow("library-missing", GpuVendorSensorsStatus.Unsupported, false)]
-    [DataRow("library-load-failed", GpuVendorSensorsStatus.TransientFailure, false)]
-    [DataRow("library-unusable", GpuVendorSensorsStatus.Unsupported, false)]
-    [DataRow("init-throws", GpuVendorSensorsStatus.TransientFailure, false)]
-    [DataRow("resolve-missing", GpuVendorSensorsStatus.TransientFailure, true)]
-    [DataRow("resolve-throws", GpuVendorSensorsStatus.TransientFailure, true)]
-    [DataRow("enum-error", GpuVendorSensorsStatus.TransientFailure, true)]
-    [DataRow("enum-not-initialized", GpuVendorSensorsStatus.TransientFailure, true)]
-    [DataRow("enum-device-not-found", GpuVendorSensorsStatus.Unsupported, true)]
-    [DataRow("enum-no-implementation", GpuVendorSensorsStatus.Unsupported, true)]
-    [DataRow("enum-not-supported", GpuVendorSensorsStatus.Unsupported, true)]
-    [DataRow("enum-zero", GpuVendorSensorsStatus.Unsupported, true)]
-    [DataRow("enum-throws", GpuVendorSensorsStatus.TransientFailure, true)]
-    public void FailedAttempts_ReleaseEveryReferenceTheyTook(string scenario, GpuVendorSensorsStatus expected, bool referenceTaken)
+    [DataRow("library-missing", GpuVendorSensorsStatus.Unsupported, false, false)]
+    [DataRow("library-probe-failed", GpuVendorSensorsStatus.TransientFailure, false, false)]
+    [DataRow("library-load-failed", GpuVendorSensorsStatus.TransientFailure, false, false)]
+    [DataRow("library-unusable", GpuVendorSensorsStatus.Unsupported, false, false)]
+    [DataRow("resolve-required-exception", GpuVendorSensorsStatus.TransientFailure, false, false)]
+    [DataRow("initialize-entry-missing", GpuVendorSensorsStatus.TransientFailure, false, false)]
+    [DataRow("unload-entry-missing", GpuVendorSensorsStatus.Unsupported, false, false)]
+    [DataRow("init-error", GpuVendorSensorsStatus.TransientFailure, true, false)]
+    [DataRow("init-device-not-found", GpuVendorSensorsStatus.Unsupported, true, false)]
+    [DataRow("init-throws", GpuVendorSensorsStatus.TransientFailure, true, false)]
+    [DataRow("resolve-missing", GpuVendorSensorsStatus.TransientFailure, true, true)]
+    [DataRow("resolve-throws", GpuVendorSensorsStatus.TransientFailure, true, true)]
+    [DataRow("enum-error", GpuVendorSensorsStatus.TransientFailure, true, true)]
+    [DataRow("enum-not-initialized", GpuVendorSensorsStatus.TransientFailure, true, true)]
+    [DataRow("enum-device-not-found", GpuVendorSensorsStatus.Unsupported, true, true)]
+    [DataRow("enum-no-implementation", GpuVendorSensorsStatus.Unsupported, true, true)]
+    [DataRow("enum-not-supported", GpuVendorSensorsStatus.Unsupported, true, true)]
+    [DataRow("enum-zero", GpuVendorSensorsStatus.Unsupported, true, true)]
+    [DataRow("enum-throws", GpuVendorSensorsStatus.TransientFailure, true, true)]
+    public void FailedAttempts_ReleaseEveryReferenceTheyTook(string scenario, GpuVendorSensorsStatus expected, bool initializeCalled, bool referenceTaken)
     {
         var session = new FakeSession();
         switch (scenario)
         {
-            case "init-error": session.InitFailure = NvApi.InitializeFailure.InitializeFailed; session.InitStatus = NvApi.NvStatus.Error; break;
-            case "init-device-not-found": session.InitFailure = NvApi.InitializeFailure.InitializeFailed; session.InitStatus = NvApi.NvStatus.NvidiaDeviceNotFound; break;
-            case "library-missing": session.InitFailure = NvApi.InitializeFailure.LibraryMissing; break;
-            case "library-load-failed": session.InitFailure = NvApi.InitializeFailure.LibraryLoadFailed; break;
-            case "library-unusable": session.InitFailure = NvApi.InitializeFailure.LibraryUnusable; break;
+            case "library-missing": session.Presence = NvApi.LibraryPresence.Missing; break;
+            case "library-probe-failed": session.Presence = NvApi.LibraryPresence.Unknown; break;
+            case "library-load-failed": session.ResolveFailure = NvApi.InitializeFailure.LibraryLoadFailed; break;
+            case "library-unusable": session.ResolveFailure = NvApi.InitializeFailure.LibraryUnusable; break;
+            case "resolve-required-exception": session.ResolveFailure = NvApi.InitializeFailure.Exception; break;
+            case "initialize-entry-missing": session.InitializeResolvable = false; break;
+            case "unload-entry-missing": session.UnloadResolvable = false; break;
+            case "init-error": session.InitStatus = NvApi.NvStatus.Error; break;
+            case "init-device-not-found": session.InitStatus = NvApi.NvStatus.NvidiaDeviceNotFound; break;
             case "init-throws": session.InitThrows = true; break;
             case "resolve-missing": session.Resolve = false; break;
             case "resolve-throws": session.ResolveThrows = true; break;
@@ -565,15 +590,26 @@ public sealed class GpuVendorSensorsRetryTests
             default: Assert.Fail(scenario); break;
         }
 
-        // 再試行を何度繰り返しても、毎回 NvAPI_Initialize を呼び、取った参照は毎回 1 回ずつ解放する。
+        // DLL と必須の入口（Unload を含む）を使える試行は毎回 NvAPI_Initialize を呼び、取った参照は毎回 1 回ずつ解放する。
         for (int i = 1; i <= 5; i++)
         {
             Assert.IsNull(NvidiaGpuSensors.TryCreate(session, queryDeviceDetails: false, out GpuVendorSensorsResult failure));
             Assert.AreEqual(expected, failure.Status, scenario);
-            Assert.AreEqual(i, session.InitializeCalls, "初期化済みの状態をキャッシュしない。");
+            Assert.AreEqual(initializeCalled ? i : 0, session.InitializeCalls, "初期化済みの状態をキャッシュしない。");
             Assert.AreEqual(referenceTaken ? i : 0, session.References, "取った参照の数。");
             Assert.AreEqual(session.References, session.Unloads, "取った参照はちょうど 1 回ずつ解放する。");
         }
+    }
+
+    [TestMethod]
+    public void UnloadUnresolvable_NeverCallsInitialize_AndIsUnsupported()
+    {
+        var session = new FakeSession { UnloadResolvable = false };
+        Assert.IsNull(NvidiaGpuSensors.TryCreate(session, queryDeviceDetails: false, out GpuVendorSensorsResult failure));
+        Assert.AreEqual(GpuVendorSensorsStatus.Unsupported, failure.Status);
+        Assert.AreEqual(NvidiaGpuSensors.StageUnloadEntry, failure.FailureStage);
+        Assert.AreEqual(0, session.InitializeCalls, "解放できない参照は取らない。");
+        Assert.AreEqual(0, session.References);
     }
 
     [TestMethod]
@@ -598,6 +634,79 @@ public sealed class GpuVendorSensorsRetryTests
         Assert.AreEqual(1, session.Unloads);
     }
 
+    [TestMethod]
+    public void LiveInstance_KeepsItsOwnUnload_WhenLaterAttemptCannotResolveIt()
+    {
+        var first = new FakeSession();
+        NvidiaGpuSensors? live = NvidiaGpuSensors.TryCreate(first, queryDeviceDetails: false, out _);
+        Assert.IsNotNull(live);
+
+        // 後の試行で Unload が解決できなくなっても（未対応になっても）、生きているインスタンスの解放先は変わらない。
+        first.UnloadResolvable = false;
+        Assert.IsNull(NvidiaGpuSensors.TryCreate(first, queryDeviceDetails: false, out GpuVendorSensorsResult later));
+        Assert.AreEqual(GpuVendorSensorsStatus.Unsupported, later.Status);
+        Assert.AreEqual(1, first.InitializeCalls);
+
+        live.Dispose();
+        Assert.AreEqual(1, first.Unloads, "作られた時点の Unload で解放する。");
+    }
+
+    [TestMethod]
+    public void ConcurrentDispose_ReleasesReferenceExactlyOnce()
+    {
+        for (int round = 0; round < 50; round++)
+        {
+            var session = new FakeSession();
+            NvidiaGpuSensors sensors = NvidiaGpuSensors.TryCreate(session, queryDeviceDetails: false, out _)!;
+            const int threads = 8;
+            using var barrier = new Barrier(threads);
+            var tasks = new Task[threads];
+            for (int t = 0; t < threads; t++)
+            {
+                tasks[t] = Task.Factory.StartNew(() => { barrier.SignalAndWait(Timeout); sensors.Dispose(); }, TaskCreationOptions.LongRunning);
+            }
+
+            Assert.IsTrue(Task.WaitAll(tasks, Timeout));
+            Assert.AreEqual(1, session.Unloads, $"round {round}");
+            Assert.AreEqual(0, sensors.Read().Count);
+        }
+    }
+
+    [TestMethod]
+    [DataRow("file-not-found", GpuVendorSensorsStatus.Unsupported)]
+    [DataRow("directory-not-found", GpuVendorSensorsStatus.Unsupported)]
+    [DataRow("access-denied", GpuVendorSensorsStatus.TransientFailure)]
+    [DataRow("io-error", GpuVendorSensorsStatus.TransientFailure)]
+    public void ExistenceProbe_ThroughClassification(string scenario, GpuVendorSensorsStatus expected)
+    {
+        string? probedPath = null;
+        var session = new NativeNvApiSession(path =>
+        {
+            probedPath = path;
+            throw scenario switch
+            {
+                "file-not-found" => new FileNotFoundException(),
+                "directory-not-found" => new DirectoryNotFoundException(),
+                "access-denied" => new UnauthorizedAccessException(),
+                _ => new IOException("sharing violation"),
+            };
+        }, @"C:\probe\nvapi64.dll");
+
+        // 存在を確かめられなかった時点で返るので、実際の DLL は読み込まない。
+        Assert.IsNull(NvidiaGpuSensors.TryCreate(session, queryDeviceDetails: false, out GpuVendorSensorsResult failure));
+        Assert.AreEqual(@"C:\probe\nvapi64.dll", probedPath);
+        Assert.AreEqual(expected, failure.Status);
+        Assert.AreEqual(expected == GpuVendorSensorsStatus.Unsupported ? NvidiaGpuSensors.StageLibrary : NvidiaGpuSensors.StageLibraryProbe,
+            failure.FailureStage);
+    }
+
+    [TestMethod]
+    public void SystemLibraryPath_PointsAtSystemDirectory()
+    {
+        Assert.AreEqual(Path.Combine(Environment.SystemDirectory, "nvapi64.dll"), NvApi.SystemLibraryPath);
+        Assert.AreEqual(NvApi.LibraryPresence.Present, NvApi.ProbeLibrary(_ => FileAttributes.Normal, "x"));
+    }
+
     private static long AllocatedPerThousandSamples(GpuProvider provider)
     {
         provider.Sample(TimeSpan.FromSeconds(1)); // Warm lock / JIT before allocation measurement.
@@ -619,10 +728,13 @@ public sealed class GpuVendorSensorsRetryTests
     private static bool VendorStopped(GpuProvider provider) => (int)typeof(InitializationRetry)
         .GetField("_stopped", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(VendorRetry(provider))! != 0;
 
-    /// <summary>NvAPI_Initialize と NvAPI_Unload の対応を数える偽セッション。</summary>
+    /// <summary>存在確認・入口の解決・NvAPI_Initialize と NvAPI_Unload の対応を数える偽セッション。</summary>
     private sealed class FakeSession : INvApiSession
     {
-        internal NvApi.InitializeFailure InitFailure = NvApi.InitializeFailure.None;
+        internal NvApi.LibraryPresence Presence = NvApi.LibraryPresence.Present;
+        internal NvApi.InitializeFailure ResolveFailure = NvApi.InitializeFailure.None;
+        internal bool InitializeResolvable = true;
+        internal bool UnloadResolvable = true;
         internal NvApi.NvStatus InitStatus = NvApi.NvStatus.Ok;
         internal bool InitThrows;
         internal bool Resolve = true;
@@ -631,17 +743,34 @@ public sealed class GpuVendorSensorsRetryTests
         internal int EnumCount = 1;
         internal bool EnumThrows;
 
-        internal int InitializeCalls { get; private set; }
-        internal int References { get; private set; }
-        internal int Unloads { get; private set; }
+        private int _initializeCalls;
+        private int _references;
+        private int _unloads;
+        internal int InitializeCalls => Volatile.Read(ref _initializeCalls);
+        internal int References => Volatile.Read(ref _references);
+        internal int Unloads => Volatile.Read(ref _unloads);
 
-        public NvApi.InitializeFailure Initialize(out NvApi.NvStatus status)
+        public NvApi.LibraryPresence ProbeLibrary() => Presence;
+
+        public NvApi.InitializeFailure ResolveRequired(out NvApi.NvAPI_InitializeDelegate? initialize, out NvApi.NvAPI_UnloadDelegate? unload)
         {
-            InitializeCalls++;
+            initialize = InitializeResolvable ? NativeInitialize : null;
+            unload = UnloadResolvable ? NativeUnload : null;
+            return ResolveFailure;
+        }
+
+        private NvApi.NvStatus NativeInitialize()
+        {
+            Interlocked.Increment(ref _initializeCalls);
             if (InitThrows) throw new InvalidOperationException("initialize");
-            status = InitStatus;
-            if (InitFailure == NvApi.InitializeFailure.None) References++;
-            return InitFailure;
+            if (InitStatus == NvApi.NvStatus.Ok) Interlocked.Increment(ref _references);
+            return InitStatus;
+        }
+
+        private NvApi.NvStatus NativeUnload()
+        {
+            Interlocked.Increment(ref _unloads);
+            return NvApi.NvStatus.Ok;
         }
 
         public bool ResolveEntryPoints() => ResolveThrows ? throw new InvalidOperationException("resolve") : Resolve;
@@ -652,8 +781,6 @@ public sealed class GpuVendorSensorsRetryTests
             count = EnumCount;
             return EnumStatus;
         }
-
-        public void Unload() => Unloads++;
     }
 
     private sealed class FakeSensors : IGpuVendorSensors

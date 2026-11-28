@@ -67,11 +67,11 @@ public sealed class NvidiaGpuSensors : IDisposable
     private readonly nint[]? _nvmlHandles;
 
     private bool _nvmlInitialized;
-    private bool _disposed;
+    private int _disposed;
 
-    private NvidiaGpuSensors(INvApiSession session, NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion, nint[]? nvmlHandles, bool nvmlInitialized)
+    private NvidiaGpuSensors(NvApi.NvAPI_UnloadDelegate unload, NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion, nint[]? nvmlHandles, bool nvmlInitialized)
     {
-        _session = session;
+        _unload = unload;
         _handles = handles;
         _names = names;
         _dedicatedTotalBytes = dedicatedTotalBytes;
@@ -80,8 +80,9 @@ public sealed class NvidiaGpuSensors : IDisposable
         _nvmlInitialized = nvmlInitialized;
     }
 
-    /// <summary>Owner of the one NvAPI_Initialize reference this instance holds; released in Dispose.</summary>
-    private readonly INvApiSession _session;
+    /// <summary>The NvAPI_Unload entry resolved when this instance's reference was taken. Kept per
+    /// instance so that a later attempt can never change where this reference is released.</summary>
+    private readonly NvApi.NvAPI_UnloadDelegate _unload;
 
     /// <summary>e.g. "581.29". Null if the driver-version query is unsupported or failed.</summary>
     public string? DriverVersion { get; }
@@ -94,20 +95,48 @@ public sealed class NvidiaGpuSensors : IDisposable
         TryCreate(NativeNvApiSession.Instance, queryDeviceDetails: true, out failure);
 
     /// <summary>
-    /// Every attempt calls NvAPI_Initialize (no cached "initialized" state). Once it succeeds, the
-    /// attempt owns one NVAPI reference: it is handed to the returned instance (released by its
-    /// Dispose), or - on every other exit (transient failure, unsupported -6 / zero GPUs, a missing
-    /// EnumPhysicalGPUs entry, an exception) - released here with exactly one NvAPI_Unload, so
-    /// repeated retries never accumulate references.
+    /// One attempt. NvAPI_Initialize is called only when the DLL is present and loadable and both
+    /// NvAPI_Initialize and NvAPI_Unload resolve; then it is called every time (no cached
+    /// "initialized" state). Without a resolvable NvAPI_Unload the reference could never be released,
+    /// so that case is "unsupported" and NvAPI_Initialize is not called at all.
+    /// Once NvAPI_Initialize returns OK the attempt owns one reference: it is handed to the returned
+    /// instance (released by its Dispose), or - on every other exit (transient failure, unsupported
+    /// -3 / -6 / -104 / zero GPUs, a missing EnumPhysicalGPUs entry, an exception) - released here
+    /// with exactly one call to the same NvAPI_Unload, so repeated retries never accumulate references.
+    /// A failure status returned by NvAPI_Unload itself (e.g. NVAPI_API_IN_USE) is not retried; that is
+    /// out of scope for B-22.
     /// <paramref name="queryDeviceDetails"/> = false skips names / VRAM / driver version / NVML (tests).
     /// </summary>
     internal static NvidiaGpuSensors? TryCreate(INvApiSession session, bool queryDeviceDetails, out GpuVendorSensorsResult failure)
     {
-        NvApi.InitializeFailure initFailure;
+        NvApi.NvAPI_UnloadDelegate? unload;
         NvApi.NvStatus initStatus;
         try
         {
-            initFailure = session.Initialize(out initStatus);
+            NvApi.LibraryPresence presence = session.ProbeLibrary();
+            if (presence != NvApi.LibraryPresence.Present)
+            {
+                failure = ClassifyInitializeFailure(
+                    presence == NvApi.LibraryPresence.Missing ? NvApi.InitializeFailure.LibraryMissing : NvApi.InitializeFailure.LibraryProbeFailed,
+                    NvApi.NvStatus.Ok);
+                return null;
+            }
+
+            NvApi.InitializeFailure resolveFailure = session.ResolveRequired(out NvApi.NvAPI_InitializeDelegate? initialize, out unload);
+            if (resolveFailure == NvApi.InitializeFailure.None)
+            {
+                resolveFailure = initialize is null ? NvApi.InitializeFailure.InitializeEntryMissing
+                    : unload is null ? NvApi.InitializeFailure.UnloadEntryMissing
+                    : NvApi.InitializeFailure.None;
+            }
+
+            if (resolveFailure != NvApi.InitializeFailure.None)
+            {
+                failure = ClassifyInitializeFailure(resolveFailure, NvApi.NvStatus.Ok);
+                return null;
+            }
+
+            initStatus = initialize!();
         }
         catch
         {
@@ -116,9 +145,9 @@ public sealed class NvidiaGpuSensors : IDisposable
             return null;
         }
 
-        if (initFailure != NvApi.InitializeFailure.None)
+        if (initStatus != NvApi.NvStatus.Ok)
         {
-            failure = ClassifyInitializeFailure(initFailure, initStatus);
+            failure = ClassifyInitializeFailure(NvApi.InitializeFailure.InitializeFailed, initStatus);
             return null;
         }
 
@@ -158,7 +187,7 @@ public sealed class NvidiaGpuSensors : IDisposable
                 (nvmlHandles, nvmlInitialized) = TryCreateNvml(count);
             }
 
-            var sensors = new NvidiaGpuSensors(session, handles, names, dedicatedTotalBytes, driverVersion, nvmlHandles, nvmlInitialized);
+            var sensors = new NvidiaGpuSensors(unload!, handles, names, dedicatedTotalBytes, driverVersion, nvmlHandles, nvmlInitialized);
             ownsReference = false;
             failure = default;
             return sensors;
@@ -172,16 +201,18 @@ public sealed class NvidiaGpuSensors : IDisposable
         {
             if (ownsReference)
             {
-                UnloadQuietly(session);
+                UnloadQuietly(unload!);
             }
         }
     }
 
-    private static void UnloadQuietly(INvApiSession session)
+    /// <summary>Releases one reference. The returned status (e.g. NVAPI_API_IN_USE) is not acted on:
+    /// retrying a refused NvAPI_Unload is out of scope for B-22.</summary>
+    private static void UnloadQuietly(NvApi.NvAPI_UnloadDelegate unload)
     {
         try
         {
-            session.Unload();
+            unload();
         }
         catch
         {
@@ -190,8 +221,10 @@ public sealed class NvidiaGpuSensors : IDisposable
     }
 
     internal const string StageLibrary = "nvapi64.dll";
+    internal const string StageLibraryProbe = "GetFileAttributes(nvapi64.dll)";
     internal const string StageLibraryLoad = "LoadLibrary(nvapi64.dll)";
     internal const string StageInitializeEntry = "nvapi_QueryInterface(NvAPI_Initialize)";
+    internal const string StageUnloadEntry = "nvapi_QueryInterface(NvAPI_Unload)";
     internal const string StageInitialize = "NvAPI_Initialize";
     internal const string StageEnumEntry = "nvapi_QueryInterface(NvAPI_EnumPhysicalGPUs)";
     internal const string StageEnumerate = "NvAPI_EnumPhysicalGPUs";
@@ -216,13 +249,17 @@ public sealed class NvidiaGpuSensors : IDisposable
         _ => GpuVendorSensorsStatus.TransientFailure,
     };
 
-    /// <summary>nvapi64.dll absent from the system directory (non-NVIDIA PC), a bad image, or one
-    /// without the nvapi_QueryInterface export is permanent. A DLL that exists but fails to load
-    /// (missing dependency, DllMain failure), a NULL QueryInterface result, an unexpected exception,
+    /// <summary>nvapi64.dll absent from the system directory (FileNotFound / DirectoryNotFound:
+    /// non-NVIDIA PC), a bad image, one without the nvapi_QueryInterface export, or a driver whose
+    /// NvAPI_Unload cannot be resolved is permanent. A DLL whose existence cannot be determined (access
+    /// denied, I/O error), one that exists but fails to load (missing dependency, DllMain failure), a
+    /// NULL QueryInterface result for NvAPI_Initialize / EnumPhysicalGPUs, an unexpected exception,
     /// or any status that <see cref="ClassifyNvApiStatus"/> does not call permanent is transient.</summary>
     internal static GpuVendorSensorsResult ClassifyInitializeFailure(NvApi.InitializeFailure failure, NvApi.NvStatus status) => failure switch
     {
         NvApi.InitializeFailure.LibraryMissing or NvApi.InitializeFailure.LibraryUnusable => GpuVendorSensorsResult.Unsupported(StageLibrary),
+        NvApi.InitializeFailure.UnloadEntryMissing => GpuVendorSensorsResult.Unsupported(StageUnloadEntry),
+        NvApi.InitializeFailure.LibraryProbeFailed => GpuVendorSensorsResult.TransientFailure(StageLibraryProbe),
         NvApi.InitializeFailure.LibraryLoadFailed => GpuVendorSensorsResult.TransientFailure(StageLibraryLoad),
         NvApi.InitializeFailure.InitializeFailed => FromStatus(StageInitialize, status),
         NvApi.InitializeFailure.InitializeEntryMissing => GpuVendorSensorsResult.TransientFailure(StageInitializeEntry),
@@ -295,7 +332,7 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// whole call, so one bad sensor never hides the rest of the machine's readings.</summary>
     public IReadOnlyList<NvidiaGpuReading> Read()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return Array.Empty<NvidiaGpuReading>();
         }
@@ -318,14 +355,13 @@ public sealed class NvidiaGpuSensors : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        // Exactly once even when called concurrently: never release this reference twice.
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-
-        UnloadQuietly(_session);
+        UnloadQuietly(_unload);
 
         if (_nvmlInitialized)
         {

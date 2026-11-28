@@ -372,28 +372,40 @@ internal static partial class NvApi
     public delegate NvStatus NvAPI_GPU_GetThermalSensorsDelegate(NvPhysicalGpuHandle gpuHandle, ref NvThermalSensorsEx sensors);
 
     // ---- Resolved entry points (null = unsupported on this driver/GPU; callers must check) --------
+    // Each pointer is written at most once (null -> value) by ResolveOnce and never cleared, so a live
+    // instance's release / measurement entry points cannot be broken by a later attempt.
 
-    public static NvAPI_UnloadDelegate? Unload { get; private set; }
-    public static NvAPI_EnumPhysicalGPUsDelegate? EnumPhysicalGPUs { get; private set; }
-    public static NvAPI_GPU_GetFullNameDelegate? GpuGetFullName { get; private set; }
-    public static NvAPI_SYS_GetDriverAndBranchVersionDelegate? SysGetDriverAndBranchVersion { get; private set; }
-    public static NvAPI_GPU_GetThermalSettingsDelegate? GpuGetThermalSettings { get; private set; }
-    public static NvAPI_GPU_GetTachReadingDelegate? GpuGetTachReading { get; private set; }
-    public static NvAPI_GPU_GetAllClockFrequenciesDelegate? GpuGetAllClockFrequencies { get; private set; }
-    public static NvAPI_GPU_GetDynamicPstatesInfoExDelegate? GpuGetDynamicPstatesInfoEx { get; private set; }
-    public static NvAPI_GPU_GetMemoryInfoExDelegate? GpuGetMemoryInfoEx { get; private set; }
-    public static NvAPI_GPU_GetCoolerSettingsDelegate? GpuGetCoolerSettings { get; private set; }
-    public static NvAPI_GPU_ClientFanCoolersGetStatusDelegate? GpuClientFanCoolersGetStatus { get; private set; }
-    public static NvAPI_GPU_ClientPowerTopologyGetStatusDelegate? GpuClientPowerTopologyGetStatus { get; private set; }
-    public static NvAPI_GPU_GetThermalSensorsDelegate? GpuGetThermalSensors { get; private set; }
+    private static NvAPI_InitializeDelegate? s_initialize;
+
+    private static NvAPI_UnloadDelegate? s_unload;
+    public static NvAPI_UnloadDelegate? Unload => Volatile.Read(ref s_unload);
+    private static NvAPI_EnumPhysicalGPUsDelegate? s_enumPhysicalGpus;
+    public static NvAPI_EnumPhysicalGPUsDelegate? EnumPhysicalGPUs => Volatile.Read(ref s_enumPhysicalGpus);
+    private static NvAPI_GPU_GetFullNameDelegate? s_gpuGetFullName;
+    public static NvAPI_GPU_GetFullNameDelegate? GpuGetFullName => Volatile.Read(ref s_gpuGetFullName);
+    private static NvAPI_SYS_GetDriverAndBranchVersionDelegate? s_sysGetDriverAndBranchVersion;
+    public static NvAPI_SYS_GetDriverAndBranchVersionDelegate? SysGetDriverAndBranchVersion => Volatile.Read(ref s_sysGetDriverAndBranchVersion);
+    private static NvAPI_GPU_GetThermalSettingsDelegate? s_gpuGetThermalSettings;
+    public static NvAPI_GPU_GetThermalSettingsDelegate? GpuGetThermalSettings => Volatile.Read(ref s_gpuGetThermalSettings);
+    private static NvAPI_GPU_GetTachReadingDelegate? s_gpuGetTachReading;
+    public static NvAPI_GPU_GetTachReadingDelegate? GpuGetTachReading => Volatile.Read(ref s_gpuGetTachReading);
+    private static NvAPI_GPU_GetAllClockFrequenciesDelegate? s_gpuGetAllClockFrequencies;
+    public static NvAPI_GPU_GetAllClockFrequenciesDelegate? GpuGetAllClockFrequencies => Volatile.Read(ref s_gpuGetAllClockFrequencies);
+    private static NvAPI_GPU_GetDynamicPstatesInfoExDelegate? s_gpuGetDynamicPstatesInfoEx;
+    public static NvAPI_GPU_GetDynamicPstatesInfoExDelegate? GpuGetDynamicPstatesInfoEx => Volatile.Read(ref s_gpuGetDynamicPstatesInfoEx);
+    private static NvAPI_GPU_GetMemoryInfoExDelegate? s_gpuGetMemoryInfoEx;
+    public static NvAPI_GPU_GetMemoryInfoExDelegate? GpuGetMemoryInfoEx => Volatile.Read(ref s_gpuGetMemoryInfoEx);
+    private static NvAPI_GPU_GetCoolerSettingsDelegate? s_gpuGetCoolerSettings;
+    public static NvAPI_GPU_GetCoolerSettingsDelegate? GpuGetCoolerSettings => Volatile.Read(ref s_gpuGetCoolerSettings);
+    private static NvAPI_GPU_ClientFanCoolersGetStatusDelegate? s_gpuClientFanCoolersGetStatus;
+    public static NvAPI_GPU_ClientFanCoolersGetStatusDelegate? GpuClientFanCoolersGetStatus => Volatile.Read(ref s_gpuClientFanCoolersGetStatus);
+    private static NvAPI_GPU_ClientPowerTopologyGetStatusDelegate? s_gpuClientPowerTopologyGetStatus;
+    public static NvAPI_GPU_ClientPowerTopologyGetStatusDelegate? GpuClientPowerTopologyGetStatus => Volatile.Read(ref s_gpuClientPowerTopologyGetStatus);
+    private static NvAPI_GPU_GetThermalSensorsDelegate? s_gpuGetThermalSensors;
+    public static NvAPI_GPU_GetThermalSensorsDelegate? GpuGetThermalSensors => Volatile.Read(ref s_gpuGetThermalSensors);
 
     [LibraryImport(Dll64, EntryPoint = "nvapi_QueryInterface")]
     private static partial nint QueryInterfaceRaw(uint id);
-
-    /// <summary>Resolves a function ID to a typed delegate. Returns null (never throws) if the DLL
-    /// is missing, the entry point is absent, or this driver/GPU does not implement the ID - the
-    /// per-ID runtime check the task calls for instead of trusting IDs blindly.</summary>
-    private static T? GetDelegate<T>(uint id) where T : Delegate => GetDelegate<T>(id, out _);
 
     private enum LoadFailure
     {
@@ -407,6 +419,9 @@ internal static partial class NvApi
         Unusable,
     }
 
+    /// <summary>Resolves a function ID to a typed delegate. Returns null (never throws for load
+    /// failures) if the DLL cannot be loaded, the entry point is absent, or this driver/GPU does not
+    /// implement the ID - the per-ID runtime check instead of trusting IDs blindly.</summary>
     private static T? GetDelegate<T>(uint id, out LoadFailure loadFailure) where T : Delegate
     {
         loadFailure = LoadFailure.None;
@@ -439,14 +454,19 @@ internal static partial class NvApi
     public static uint MakeVersion<T>(int versionNumber) where T : struct
         => (uint)Marshal.SizeOf<T>() | ((uint)versionNumber << 16);
 
-    /// <summary>Why <see cref="InitializeReference"/> (or the steps after it) failed. See
-    /// NvidiaGpuSensors.ClassifyInitializeFailure for which of these are "unsupported".</summary>
+    /// <summary>Why an initialization attempt failed. See NvidiaGpuSensors.ClassifyInitializeFailure
+    /// for which of these are "unsupported".</summary>
     public enum InitializeFailure
     {
         None,
 
-        /// <summary>nvapi64.dll does not exist in the system directory (non-NVIDIA PC). Permanent.</summary>
+        /// <summary>nvapi64.dll does not exist in the system directory (FileNotFound /
+        /// DirectoryNotFound: non-NVIDIA PC). Permanent.</summary>
         LibraryMissing,
+
+        /// <summary>The existence of nvapi64.dll could not be determined (access denied or another
+        /// I/O error while reading its attributes). Transient.</summary>
+        LibraryProbeFailed,
 
         /// <summary>nvapi64.dll exists but could not be loaded (DllNotFoundException: a dependency is
         /// missing, DllMain failed, ...). May succeed later, so transient.</summary>
@@ -458,6 +478,10 @@ internal static partial class NvApi
         /// <summary>QueryInterface returned NULL for NvAPI_Initialize.</summary>
         InitializeEntryMissing,
 
+        /// <summary>QueryInterface returned NULL for NvAPI_Unload. NvAPI_Initialize is then never
+        /// called, because the reference it takes could not be released. Permanent.</summary>
+        UnloadEntryMissing,
+
         /// <summary>NvAPI_Initialize returned a non-OK status (see the status out-parameter).</summary>
         InitializeFailed,
 
@@ -468,43 +492,63 @@ internal static partial class NvApi
         Exception,
     }
 
+    /// <summary>Result of looking for nvapi64.dll before loading it.</summary>
+    public enum LibraryPresence
+    {
+        Present,
+        Missing,
+        Unknown,
+    }
+
     /// <summary>Full path the loader uses for nvapi64.dll (DllImport search is restricted to System32
     /// by AssemblyInfo.cs).</summary>
     internal static string SystemLibraryPath => Path.Combine(Environment.SystemDirectory, Dll64);
 
     /// <summary>
-    /// Calls NvAPI_Initialize - every time. No "already initialized" state is cached, so a retry after
-    /// a failure (including EnumPhysicalGPUs returning NVAPI_API_NOT_INITIALIZED) or after NvAPI_Unload
-    /// really re-initializes. NVAPI reference-counts NvAPI_Initialize: when this returns
-    /// <see cref="InitializeFailure.None"/> the caller owns exactly one reference and must release it
-    /// with <see cref="UnloadReference"/> exactly once. Any other result means no reference was taken.
-    /// Never throws.
+    /// Distinguishes "the file is not there" from "could not tell". Only FileNotFound /
+    /// DirectoryNotFound mean <see cref="LibraryPresence.Missing"/>; access denied and other I/O
+    /// errors are <see cref="LibraryPresence.Unknown"/> (File.Exists would fold both into false).
     /// </summary>
-    public static InitializeFailure InitializeReference(out NvStatus status)
+    internal static LibraryPresence ProbeLibrary(Func<string, FileAttributes> getAttributes, string path)
     {
-        status = NvStatus.Ok;
         try
         {
-            if (!File.Exists(SystemLibraryPath))
+            getAttributes(path);
+            return LibraryPresence.Present;
+        }
+        catch (FileNotFoundException)
+        {
+            return LibraryPresence.Missing;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return LibraryPresence.Missing;
+        }
+        catch
+        {
+            return LibraryPresence.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// Loads nvapi64.dll (if needed) and resolves NvAPI_Initialize and NvAPI_Unload without calling
+    /// either. Returns a library failure, or <see cref="InitializeFailure.None"/> with the delegates
+    /// (either may be null when QueryInterface returned NULL; the caller decides). Never throws.
+    /// </summary>
+    public static InitializeFailure ResolveRequired(out NvAPI_InitializeDelegate? initialize, out NvAPI_UnloadDelegate? unload)
+    {
+        initialize = null;
+        unload = null;
+        try
+        {
+            initialize = ResolveOnce(ref s_initialize, FunctionId.Initialize, out LoadFailure loadFailure);
+            if (loadFailure != LoadFailure.None)
             {
-                return InitializeFailure.LibraryMissing;
+                return loadFailure == LoadFailure.LoadFailed ? InitializeFailure.LibraryLoadFailed : InitializeFailure.LibraryUnusable;
             }
 
-            var initialize = GetDelegate<NvAPI_InitializeDelegate>(FunctionId.Initialize, out LoadFailure loadFailure);
-            if (initialize is null)
-            {
-                return loadFailure switch
-                {
-                    LoadFailure.LoadFailed => InitializeFailure.LibraryLoadFailed,
-                    LoadFailure.Unusable => InitializeFailure.LibraryUnusable,
-                    _ => InitializeFailure.InitializeEntryMissing,
-                };
-            }
-
-            // Resolve Unload before taking the reference so that the reference can always be released.
-            Unload = GetDelegate<NvAPI_UnloadDelegate>(FunctionId.Unload);
-            status = initialize();
-            return status == NvStatus.Ok ? InitializeFailure.None : InitializeFailure.InitializeFailed;
+            unload = ResolveOnce(ref s_unload, FunctionId.Unload, out _);
+            return InitializeFailure.None;
         }
         catch
         {
@@ -513,36 +557,47 @@ internal static partial class NvApi
         }
     }
 
-    /// <summary>Resolves every other entry point after a successful <see cref="InitializeReference"/>.
-    /// Returns false if EnumPhysicalGPUs (the one entry point everything else is useless without) is
-    /// missing. May throw; the caller still owns the reference either way.</summary>
+    /// <summary>Resolves every other entry point after a successful NvAPI_Initialize. Returns false if
+    /// EnumPhysicalGPUs (the one entry point everything else is useless without) is missing. Entry
+    /// points already resolved are kept as they are (see <see cref="ResolveOnce{T}"/>). May throw.</summary>
     public static bool ResolveEntryPoints()
     {
-        EnumPhysicalGPUs = GetDelegate<NvAPI_EnumPhysicalGPUsDelegate>(FunctionId.EnumPhysicalGPUs);
-        GpuGetFullName = GetDelegate<NvAPI_GPU_GetFullNameDelegate>(FunctionId.GPU_GetFullName);
-        SysGetDriverAndBranchVersion = GetDelegate<NvAPI_SYS_GetDriverAndBranchVersionDelegate>(FunctionId.SYS_GetDriverAndBranchVersion);
-        GpuGetThermalSettings = GetDelegate<NvAPI_GPU_GetThermalSettingsDelegate>(FunctionId.GPU_GetThermalSettings);
-        GpuGetTachReading = GetDelegate<NvAPI_GPU_GetTachReadingDelegate>(FunctionId.GPU_GetTachReading);
-        GpuGetAllClockFrequencies = GetDelegate<NvAPI_GPU_GetAllClockFrequenciesDelegate>(FunctionId.GPU_GetAllClockFrequencies);
-        GpuGetDynamicPstatesInfoEx = GetDelegate<NvAPI_GPU_GetDynamicPstatesInfoExDelegate>(FunctionId.GPU_GetDynamicPstatesInfoEx);
-        GpuGetMemoryInfoEx = GetDelegate<NvAPI_GPU_GetMemoryInfoExDelegate>(FunctionId.GPU_GetMemoryInfoEx);
-        GpuGetCoolerSettings = GetDelegate<NvAPI_GPU_GetCoolerSettingsDelegate>(FunctionId.GPU_GetCoolerSettings);
-        GpuClientFanCoolersGetStatus = GetDelegate<NvAPI_GPU_ClientFanCoolersGetStatusDelegate>(FunctionId.GPU_ClientFanCoolersGetStatus);
-        GpuClientPowerTopologyGetStatus = GetDelegate<NvAPI_GPU_ClientPowerTopologyGetStatusDelegate>(FunctionId.GPU_ClientPowerTopologyGetStatus);
-        GpuGetThermalSensors = GetDelegate<NvAPI_GPU_GetThermalSensorsDelegate>(FunctionId.GPU_GetThermalSensors);
+        ResolveOnce(ref s_enumPhysicalGpus, FunctionId.EnumPhysicalGPUs, out _);
+        ResolveOnce(ref s_gpuGetFullName, FunctionId.GPU_GetFullName, out _);
+        ResolveOnce(ref s_sysGetDriverAndBranchVersion, FunctionId.SYS_GetDriverAndBranchVersion, out _);
+        ResolveOnce(ref s_gpuGetThermalSettings, FunctionId.GPU_GetThermalSettings, out _);
+        ResolveOnce(ref s_gpuGetTachReading, FunctionId.GPU_GetTachReading, out _);
+        ResolveOnce(ref s_gpuGetAllClockFrequencies, FunctionId.GPU_GetAllClockFrequencies, out _);
+        ResolveOnce(ref s_gpuGetDynamicPstatesInfoEx, FunctionId.GPU_GetDynamicPstatesInfoEx, out _);
+        ResolveOnce(ref s_gpuGetMemoryInfoEx, FunctionId.GPU_GetMemoryInfoEx, out _);
+        ResolveOnce(ref s_gpuGetCoolerSettings, FunctionId.GPU_GetCoolerSettings, out _);
+        ResolveOnce(ref s_gpuClientFanCoolersGetStatus, FunctionId.GPU_ClientFanCoolersGetStatus, out _);
+        ResolveOnce(ref s_gpuClientPowerTopologyGetStatus, FunctionId.GPU_ClientPowerTopologyGetStatus, out _);
+        ResolveOnce(ref s_gpuGetThermalSensors, FunctionId.GPU_GetThermalSensors, out _);
         return EnumPhysicalGPUs is not null;
     }
 
-    /// <summary>Releases one reference taken by <see cref="InitializeReference"/>. Never throws.</summary>
-    public static void UnloadReference()
+    /// <summary>
+    /// Resolves a function pointer at most once per process: a non-null value, once published, is
+    /// never replaced - in particular never by null from a later attempt - so instances that are still
+    /// alive keep valid release and measurement entry points. A NULL result is not cached, so a later
+    /// attempt may still resolve it.
+    /// </summary>
+    private static T? ResolveOnce<T>(ref T? field, uint id, out LoadFailure loadFailure) where T : Delegate
     {
-        try
+        T? existing = Volatile.Read(ref field);
+        if (existing is not null)
         {
-            Unload?.Invoke();
+            loadFailure = LoadFailure.None;
+            return existing;
         }
-        catch
+
+        T? resolved = GetDelegate<T>(id, out loadFailure);
+        if (resolved is null)
         {
-            // Best-effort cleanup only.
+            return null;
         }
+
+        return Interlocked.CompareExchange(ref field, resolved, null) ?? resolved;
     }
 }
