@@ -125,6 +125,7 @@ public sealed class NvidiaGpuSensors : IDisposable
             NvApi.InitializeFailure resolveFailure = session.ResolveRequired(out NvApi.NvAPI_InitializeDelegate? initialize, out unload);
             if (resolveFailure == NvApi.InitializeFailure.None)
             {
+                // Either required entry missing (or both) is permanent; NvAPI_Initialize is not called.
                 resolveFailure = initialize is null ? NvApi.InitializeFailure.InitializeEntryMissing
                     : unload is null ? NvApi.InitializeFailure.UnloadEntryMissing
                     : NvApi.InitializeFailure.None;
@@ -250,10 +251,11 @@ public sealed class NvidiaGpuSensors : IDisposable
     };
 
     /// <summary>nvapi64.dll absent from the system directory (FileNotFound / DirectoryNotFound:
-    /// non-NVIDIA PC), a bad image, one without the nvapi_QueryInterface export, or a driver whose
-    /// NvAPI_Unload cannot be resolved is permanent. A DLL whose existence cannot be determined (access
-    /// denied, I/O error), one that exists but fails to load (missing dependency, DllMain failure), a
-    /// NULL QueryInterface result for NvAPI_Initialize / EnumPhysicalGPUs, an unexpected exception,
+    /// non-NVIDIA PC), a bad image, one without the nvapi_QueryInterface export, or a driver for which
+    /// QueryInterface returns NULL for either required entry (NvAPI_Initialize, NvAPI_Unload, or both -
+    /// NvAPI_Initialize is then never called) is permanent. A DLL whose existence cannot be determined
+    /// (access denied, I/O error), one that exists but fails to load (missing dependency, DllMain
+    /// failure), a NULL QueryInterface result for EnumPhysicalGPUs, an unexpected exception,
     /// or any status that <see cref="ClassifyNvApiStatus"/> does not call permanent is transient.</summary>
     internal static GpuVendorSensorsResult ClassifyInitializeFailure(NvApi.InitializeFailure failure, NvApi.NvStatus status) => failure switch
     {
@@ -262,7 +264,7 @@ public sealed class NvidiaGpuSensors : IDisposable
         NvApi.InitializeFailure.LibraryProbeFailed => GpuVendorSensorsResult.TransientFailure(StageLibraryProbe),
         NvApi.InitializeFailure.LibraryLoadFailed => GpuVendorSensorsResult.TransientFailure(StageLibraryLoad),
         NvApi.InitializeFailure.InitializeFailed => FromStatus(StageInitialize, status),
-        NvApi.InitializeFailure.InitializeEntryMissing => GpuVendorSensorsResult.TransientFailure(StageInitializeEntry),
+        NvApi.InitializeFailure.InitializeEntryMissing => GpuVendorSensorsResult.Unsupported(StageInitializeEntry),
         NvApi.InitializeFailure.EnumEntryMissing => GpuVendorSensorsResult.TransientFailure(StageEnumEntry),
         _ => GpuVendorSensorsResult.TransientFailure(StageException, (int)status),
     };

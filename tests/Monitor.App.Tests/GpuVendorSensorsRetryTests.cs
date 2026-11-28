@@ -384,10 +384,16 @@ public sealed class GpuVendorSensorsRetryTests
         Assert.AreEqual(GpuVendorSensorsStatus.Unsupported,
             NvidiaGpuSensors.ClassifyInitializeFailure(NvApi.InitializeFailure.LibraryUnusable, NvApi.NvStatus.Ok).Status,
             "BadImageFormat / nvapi_QueryInterface がない。");
+        Assert.AreEqual(GpuVendorSensorsStatus.Unsupported,
+            NvidiaGpuSensors.ClassifyInitializeFailure(NvApi.InitializeFailure.InitializeEntryMissing, NvApi.NvStatus.Ok).Status,
+            "必須の入口（NvAPI_Initialize）がない。");
+        Assert.AreEqual(GpuVendorSensorsStatus.Unsupported,
+            NvidiaGpuSensors.ClassifyInitializeFailure(NvApi.InitializeFailure.UnloadEntryMissing, NvApi.NvStatus.Ok).Status,
+            "必須の入口（NvAPI_Unload）がない。");
         foreach (NvApi.InitializeFailure failure in new[]
                  {
-                     NvApi.InitializeFailure.LibraryLoadFailed,
-                     NvApi.InitializeFailure.InitializeEntryMissing, NvApi.InitializeFailure.EnumEntryMissing,
+                     NvApi.InitializeFailure.LibraryLoadFailed, NvApi.InitializeFailure.LibraryProbeFailed,
+                     NvApi.InitializeFailure.EnumEntryMissing,
                      NvApi.InitializeFailure.Exception, NvApi.InitializeFailure.None,
                  })
         {
@@ -549,8 +555,9 @@ public sealed class GpuVendorSensorsRetryTests
     [DataRow("library-load-failed", GpuVendorSensorsStatus.TransientFailure, false, false)]
     [DataRow("library-unusable", GpuVendorSensorsStatus.Unsupported, false, false)]
     [DataRow("resolve-required-exception", GpuVendorSensorsStatus.TransientFailure, false, false)]
-    [DataRow("initialize-entry-missing", GpuVendorSensorsStatus.TransientFailure, false, false)]
+    [DataRow("initialize-entry-missing", GpuVendorSensorsStatus.Unsupported, false, false)]
     [DataRow("unload-entry-missing", GpuVendorSensorsStatus.Unsupported, false, false)]
+    [DataRow("both-entries-missing", GpuVendorSensorsStatus.Unsupported, false, false)]
     [DataRow("init-error", GpuVendorSensorsStatus.TransientFailure, true, false)]
     [DataRow("init-device-not-found", GpuVendorSensorsStatus.Unsupported, true, false)]
     [DataRow("init-throws", GpuVendorSensorsStatus.TransientFailure, true, false)]
@@ -575,6 +582,7 @@ public sealed class GpuVendorSensorsRetryTests
             case "resolve-required-exception": session.ResolveFailure = NvApi.InitializeFailure.Exception; break;
             case "initialize-entry-missing": session.InitializeResolvable = false; break;
             case "unload-entry-missing": session.UnloadResolvable = false; break;
+            case "both-entries-missing": session.InitializeResolvable = false; session.UnloadResolvable = false; break;
             case "init-error": session.InitStatus = NvApi.NvStatus.Error; break;
             case "init-device-not-found": session.InitStatus = NvApi.NvStatus.NvidiaDeviceNotFound; break;
             case "init-throws": session.InitThrows = true; break;
@@ -663,7 +671,7 @@ public sealed class GpuVendorSensorsRetryTests
             var tasks = new Task[threads];
             for (int t = 0; t < threads; t++)
             {
-                tasks[t] = Task.Factory.StartNew(() => { barrier.SignalAndWait(Timeout); sensors.Dispose(); }, TaskCreationOptions.LongRunning);
+                tasks[t] = Task.Factory.StartNew(() => { Assert.IsTrue(barrier.SignalAndWait(Timeout), "全スレッドがそろってから Dispose する。"); sensors.Dispose(); }, TaskCreationOptions.LongRunning);
             }
 
             Assert.IsTrue(Task.WaitAll(tasks, Timeout));

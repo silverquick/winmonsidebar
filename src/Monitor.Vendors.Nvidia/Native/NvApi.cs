@@ -475,7 +475,8 @@ internal static partial class NvApi
         /// <summary>nvapi64.dll is a bad image or lacks the nvapi_QueryInterface export. Permanent.</summary>
         LibraryUnusable,
 
-        /// <summary>QueryInterface returned NULL for NvAPI_Initialize.</summary>
+        /// <summary>QueryInterface returned NULL for NvAPI_Initialize (with or without NvAPI_Unload).
+        /// Permanent, like a missing required export.</summary>
         InitializeEntryMissing,
 
         /// <summary>QueryInterface returned NULL for NvAPI_Unload. NvAPI_Initialize is then never

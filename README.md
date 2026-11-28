@@ -448,7 +448,7 @@ NVIDIA の追加センサー（温度・ファン・クロック等、NVAPI）�
 回復した次のサンプルから表示される。次のいずれかは未対応・非搭載として再試行しない。
 - システムディレクトリに nvapi64.dll がない（属性の取得が FileNotFound / DirectoryNotFound になる。NVIDIA 以外の PC）
 - nvapi64.dll が不正なイメージである、または `nvapi_QueryInterface` をエクスポートしていない
-- `NvAPI_Unload` を解決できない（解放できない参照は取らないため、`NvAPI_Initialize` も呼ばない）
+- 必須の入口 `NvAPI_Initialize` / `NvAPI_Unload` のどちらか（または両方）を解決できない（`NvAPI_Initialize` は呼ばない）
 - 必須の `NvAPI_Initialize` / `NvAPI_EnumPhysicalGPUs` が `NVAPI_LIBRARY_NOT_FOUND`(-2) / `NVAPI_NO_IMPLEMENTATION`(-3) /
   `NVAPI_NVIDIA_DEVICE_NOT_FOUND`(-6) / `NVAPI_NOT_SUPPORTED`(-104) を返す
 - GPU の列挙は成功したが 0 台
@@ -457,7 +457,7 @@ DLL の存在を確かめられない場合（アクセス拒否などの I/O �
 不足や DLL の初期化失敗）、そのほかの NVAPI エラー（-1、-4 など）、例外は、一時的な失敗として再試行する。
 DLL と必須の入口（`NvAPI_Initialize` と `NvAPI_Unload`）を使える試行では、毎回 `NvAPI_Initialize` を実際に呼び、
 初期化済みの状態はキャッシュしない。初期化に成功したのにセンサーを作れずに終わった試行は、その場で同じ
-`NvAPI_Unload` を 1 回呼んで参照を返すため、再試行を繰り返しても参照は増えない。センサーのインスタンスは
+`NvAPI_Unload` を 1 回呼んで参照を返すため、解放が成功する限り、再試行を繰り返しても参照は増えない。センサーのインスタンスは
 作られた時点の `NvAPI_Unload` を自分で持ち、破棄は並行して呼ばれても 1 回だけ行う。一度解決した関数ポインタは
 後の試行で上書きしない。`NvAPI_Unload` 自体が失敗コード（`NVAPI_API_IN_USE` など）を返した場合の再試行はしない。
 ログは一時的な失敗の開始時と回復時に各 1 行だけ、排他を手放してから記録する。
