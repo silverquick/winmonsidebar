@@ -14,8 +14,24 @@ namespace Monitor.Windows.Providers;
 /// </summary>
 public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationRetryProvider
 {
-    private readonly Func<IGpuVendorSensors?>? _vendorSensorsFactory;
-    private IGpuVendorSensors? _vendorSensors;
+    private readonly Func<GpuVendorSensorsResult>? _vendorSensorsFactory;
+    private readonly Action<string>? _log;
+
+    // 追加センサーの初期化は PDH 本体とは別の InitializationRetry（別の Gate）で行う。追加センサーの
+    // 初期化中も Sample() は PDH の Gate だけで進められ、待たされない。ロック順は常に
+    // PDH の Gate → 追加センサーの Gate（逆順に取る経路はない）。
+    private readonly InitializationRetry? _vendorInitialization;
+
+    // 追加センサーの Gate 下で書き、Sample()（PDH の Gate 下）から volatile で読む。null → インスタンスの
+    // 一方向にしか変わらず、破棄は両方の Gate を取った DisposeCore だけが行う。
+    private volatile IGpuVendorSensors? _vendorSensors;
+
+    // 以下 2 つは追加センサーの Gate 下でだけ読み書きする（ログを失敗開始・回復時だけに絞るため）。
+    private bool _vendorFailing;
+    private int _vendorFailedAttempts;
+
+    // テスト専用: PDH の代わりにアダプタ一覧を供給し、追加センサーの突き合わせ結果を観測できるようにする。
+    private readonly Func<List<GpuAdapterSnapshot>>? _testAdapters;
 
     private PdhQuery? _query;
     private PdhMultiCounter? _engineCounter;
@@ -44,11 +60,13 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
     /// 電力/クロック）を遅延生成するファクトリ。層を逆転させないため、この層は具体的なベンダー実装を知らない。
     /// 初期化は <see cref="Initialize"/> 時にバックグラウンドで実行される。
     /// null なら該当項目は常に null のままになる（NVIDIA 以外の GPU / ドライバ無し等）。
+    /// ファクトリが <see cref="GpuVendorSensorsStatus.TransientFailure"/> を返した場合だけ、PDH 本体が使える
+    /// 状態のまま追加センサーの初期化だけを 30 秒→60 秒→最大 120 秒間隔でバックグラウンド再試行する。
+    /// <paramref name="log"/> には、その一時的な失敗の開始時と回復時にだけ 1 行ずつ書く。
     /// </summary>
-    public GpuProvider(Func<IGpuVendorSensors?>? vendorSensorsFactory = null)
+    public GpuProvider(Func<GpuVendorSensorsResult>? vendorSensorsFactory = null, Action<string>? log = null)
+        : this(null, null, vendorSensorsFactory, log)
     {
-        _vendorSensorsFactory = vendorSensorsFactory;
-        _initialization = new(InitializeCore);
     }
 
     public string Name => "GPU";
@@ -63,20 +81,44 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
         _dedicatedMemoryCounter?.LastReadFailed == true ? $"{_dedicatedMemoryCounter.Path}: 0x{_dedicatedMemoryCounter.LastNativeStatus:X8}" :
         "PDH collect / GPU sample failed";
 
-    internal GpuProvider(Func<InitializationResult> initialize, TimeProvider time) : this()
+    /// <summary>テスト用。<paramref name="initialize"/> が非 null なら PDH 本体の初期化をそれに置き換え、
+    /// <paramref name="testAdapters"/> が非 null なら PDH の読み取りの代わりにそのアダプタ一覧を使う。</summary>
+    internal GpuProvider(
+        Func<InitializationResult>? initialize,
+        TimeProvider? time,
+        Func<GpuVendorSensorsResult>? vendorSensorsFactory = null,
+        Action<string>? log = null,
+        Func<List<GpuAdapterSnapshot>>? testAdapters = null)
     {
-        _initialization = new(() =>
+        _vendorSensorsFactory = vendorSensorsFactory;
+        _log = log;
+        _testAdapters = testAdapters;
+        if (vendorSensorsFactory is not null)
         {
-            InitializationResult result;
-            try { result = initialize(); }
-            catch { result = InitializationResult.Retry; }
-            IsAvailable = result != InitializationResult.Unsupported;
-            return result;
-        }, time);
+            _vendorInitialization = new(InitializeVendorSensors, time);
+        }
+
+        _initialization = initialize is null
+            ? new(InitializeCore, time)
+            : new(() =>
+            {
+                if (_disposed) return InitializationResult.Unsupported;
+                _vendorInitialization?.Initialize();
+                InitializationResult result;
+                try { result = initialize(); }
+                catch { result = InitializationResult.Retry; }
+                IsAvailable = result != InitializationResult.Unsupported;
+                return result;
+            }, time);
     }
 
     public void Initialize() => _initialization.Initialize();
-    public void StopInitializationRetries() => _initialization.Stop();
+
+    public void StopInitializationRetries()
+    {
+        _initialization.Stop();
+        _vendorInitialization?.Stop();
+    }
 
     private InitializationResult InitializeCore()
     {
@@ -94,17 +136,10 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
             _adapters = Array.Empty<DxgiAdapterInfo>();
         }
 
-        if (_vendorSensors is null && _vendorSensorsFactory is not null)
-        {
-            try
-            {
-                _vendorSensors = _vendorSensorsFactory();
-            }
-            catch
-            {
-                _vendorSensors = null;
-            }
-        }
+        // 追加センサーの初回の初期化は一度だけ（InitializationRetry.Initialize は冪等）。PDH 本体の
+        // 再試行でここに戻っても追加センサーの初期化は繰り返さない。追加センサーの再試行は PDH 本体が
+        // Ready になってから Sample() でだけ予約されるため、PDH 本体の再試行と重ならない。
+        _vendorInitialization?.Initialize();
 
         try
         {
@@ -151,6 +186,86 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
         return InitializationResult.Ready;
     }
 
+    /// <summary>追加センサーを 1 回初期化する。<see cref="_vendorInitialization"/> の Gate 下で呼ばれる
+    /// （初回は PDH の初期化から、再試行はバックグラウンドの InitializationRetry から）。
+    /// DisposeCore も同じ Gate を取るため、ここで作ったインスタンスは公開されて DisposeCore に破棄されるか、
+    /// 破棄済みならここで破棄されるかのどちらか一方になる。</summary>
+    private InitializationResult InitializeVendorSensors()
+    {
+        if (_disposed || _vendorSensorsFactory is null)
+        {
+            return InitializationResult.Unsupported;
+        }
+
+        GpuVendorSensorsResult result;
+        try
+        {
+            result = _vendorSensorsFactory();
+        }
+        catch
+        {
+            result = GpuVendorSensorsResult.TransientFailure("vendor sensor factory exception");
+        }
+
+        IGpuVendorSensors? sensors = result.Status == GpuVendorSensorsStatus.Available ? result.Sensors : null;
+        if (sensors is not null)
+        {
+            if (_disposed || _vendorSensors is not null)
+            {
+                DisposeQuietly(sensors);
+                return InitializationResult.Unsupported;
+            }
+
+            _vendorSensors = sensors;
+            if (_vendorFailing)
+            {
+                _vendorFailing = false;
+                Log($"GpuProvider: GPU 追加センサー（温度・ファン・クロック等）の初期化が回復しました（一時的な失敗 {_vendorFailedAttempts} 回）");
+            }
+
+            return InitializationResult.Ready;
+        }
+
+        if (result.Status == GpuVendorSensorsStatus.TransientFailure)
+        {
+            _vendorFailedAttempts++;
+            if (!_vendorFailing)
+            {
+                _vendorFailing = true;
+                Log($"GpuProvider: GPU 追加センサー（温度・ファン・クロック等）の初期化に一時的に失敗しました [{result.FailureStage}: {result.FailureCode}]（GPU 使用率・VRAM は継続。30 秒→60 秒→最大 120 秒間隔で再試行し、回復するまで以降の失敗は記録しません）");
+            }
+
+            return InitializationResult.Retry;
+        }
+
+        // 未対応・非搭載（または Available なのにインスタンスがない契約違反）は再試行しない。
+        return InitializationResult.Unsupported;
+    }
+
+    private void Log(string message)
+    {
+        try
+        {
+            _log?.Invoke(message);
+        }
+        catch
+        {
+            // ログ出力先の例外でプロバイダを止めない。
+        }
+    }
+
+    private static void DisposeQuietly(IGpuVendorSensors sensors)
+    {
+        try
+        {
+            sensors.Dispose();
+        }
+        catch
+        {
+            // Dispose 中の例外は無視する。
+        }
+    }
+
     public GpuSnapshot Sample(TimeSpan elapsed)
     {
         if (!System.Threading.Monitor.TryEnter(_initialization.Gate))
@@ -167,15 +282,48 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
                 LastSampleFailed = true;
                 return GpuSnapshot.Empty;
             }
+            TickVendorRetry();
             return SampleCore(elapsed);
         }
         finally { System.Threading.Monitor.Exit(_initialization.Gate); }
     }
 
+    /// <summary>PDH 本体が使える状態で、追加センサーが一時的な失敗のときだけ再試行を予約する。
+    /// 追加センサーの初期化が実行中（Gate が取れない）なら待たずに次のサンプルへ回す。予約時以外は確保しない。</summary>
+    private void TickVendorRetry()
+    {
+        InitializationRetry? vendor = _vendorInitialization;
+        if (vendor is null || !vendor.Pending || !System.Threading.Monitor.TryEnter(vendor.Gate))
+        {
+            return;
+        }
+
+        try
+        {
+            vendor.Tick();
+        }
+        finally
+        {
+            System.Threading.Monitor.Exit(vendor.Gate);
+        }
+    }
+
     private GpuSnapshot SampleCore(TimeSpan elapsed)
     {
         LastSampleFailed = false;
-        if (!IsAvailable || _query is null || _engineCounter is null)
+        if (!IsAvailable)
+        {
+            return GpuSnapshot.Empty;
+        }
+
+        if (_testAdapters is not null)
+        {
+            List<GpuAdapterSnapshot> testAdapters = _testAdapters();
+            MergeVendorSensors(testAdapters);
+            return new GpuSnapshot { Adapters = testAdapters };
+        }
+
+        if (_query is null || _engineCounter is null)
         {
             return GpuSnapshot.Empty;
         }
@@ -364,7 +512,8 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
     /// </summary>
     private void MergeVendorSensors(List<GpuAdapterSnapshot> adapters)
     {
-        if (_vendorSensors is null || adapters.Count == 0)
+        IGpuVendorSensors? vendorSensors = _vendorSensors;
+        if (vendorSensors is null || adapters.Count == 0)
         {
             return;
         }
@@ -372,7 +521,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
         IReadOnlyList<GpuVendorReading> vendorReadings;
         try
         {
-            vendorReadings = _vendorSensors.Read();
+            vendorReadings = vendorSensors.Read();
         }
         catch
         {
@@ -510,8 +659,19 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
 
     public void Dispose()
     {
-        _initialization.Stop();
-        lock (_initialization.Gate) DisposeCore();
+        StopInitializationRetries();
+        lock (_initialization.Gate)
+        {
+            InitializationRetry? vendor = _vendorInitialization;
+            if (vendor is null)
+            {
+                DisposeCore();
+                return;
+            }
+
+            // 実行中の追加センサーの初期化を待ってから閉じる（そこで作られたインスタンスも破棄対象にする）。
+            lock (vendor.Gate) DisposeCore();
+        }
     }
 
     private void DisposeCore()
@@ -525,13 +685,11 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
         IsAvailable = false;
         _query?.Dispose();
 
-        try
+        IGpuVendorSensors? vendorSensors = _vendorSensors;
+        _vendorSensors = null;
+        if (vendorSensors is not null)
         {
-            _vendorSensors?.Dispose();
-        }
-        catch
-        {
-            // Dispose 中の例外は無視する。
+            DisposeQuietly(vendorSensors);
         }
     }
 

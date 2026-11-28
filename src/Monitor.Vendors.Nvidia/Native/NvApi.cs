@@ -75,12 +75,23 @@ internal static partial class NvApi
     }
 
     /// <summary>Subset of NvAPI_Status actually inspected by this project; every other nonzero value
-    /// is still a failure, it just isn't named here.</summary>
+    /// is still a failure, it just isn't named here. Values match NVIDIA's public header
+    /// (https://github.com/NVIDIA/nvapi/blob/main/nvapi_lite_common.h, enum _NvAPI_Status:
+    /// NVAPI_OK = 0, NVAPI_ERROR = -1, NVAPI_LIBRARY_NOT_FOUND = -2, NVAPI_INVALID_ARGUMENT = -5,
+    /// NVAPI_NVIDIA_DEVICE_NOT_FOUND = -6, NVAPI_INCOMPATIBLE_STRUCT_VERSION = -9,
+    /// NVAPI_NOT_SUPPORTED = -104).</summary>
     public enum NvStatus
     {
         Ok = 0,
         Error = -1,
+
+        /// <summary>NVAPI_LIBRARY_NOT_FOUND: "NVAPI support library cannot be loaded."</summary>
+        LibraryNotFound = -2,
         InvalidArgument = -5,
+
+        /// <summary>NVAPI_NVIDIA_DEVICE_NOT_FOUND: "No NVIDIA display driver, or NVIDIA GPU driving a
+        /// display, was found."</summary>
+        NvidiaDeviceNotFound = -6,
         IncompatibleStructVersion = -9,
         NotSupported = -104,
         FunctionNotFound = -136,
@@ -377,8 +388,14 @@ internal static partial class NvApi
     /// <summary>Resolves a function ID to a typed delegate. Returns null (never throws) if the DLL
     /// is missing, the entry point is absent, or this driver/GPU does not implement the ID - the
     /// per-ID runtime check the task calls for instead of trusting IDs blindly.</summary>
-    private static T? GetDelegate<T>(uint id) where T : Delegate
+    private static T? GetDelegate<T>(uint id) where T : Delegate => GetDelegate<T>(id, out _);
+
+    /// <summary><paramref name="libraryUnavailable"/> is true only when nvapi64.dll itself cannot be
+    /// loaded (missing, wrong image) or does not export nvapi_QueryInterface - permanent conditions
+    /// for this process. A NULL pointer for a known ID is reported as false.</summary>
+    private static T? GetDelegate<T>(uint id, out bool libraryUnavailable) where T : Delegate
     {
+        libraryUnavailable = false;
         nint ptr;
         try
         {
@@ -386,10 +403,17 @@ internal static partial class NvApi
         }
         catch (DllNotFoundException)
         {
+            libraryUnavailable = true;
             return null;
         }
         catch (EntryPointNotFoundException)
         {
+            libraryUnavailable = true;
+            return null;
+        }
+        catch (BadImageFormatException)
+        {
+            libraryUnavailable = true;
             return null;
         }
 
@@ -401,11 +425,36 @@ internal static partial class NvApi
     public static uint MakeVersion<T>(int versionNumber) where T : struct
         => (uint)Marshal.SizeOf<T>() | ((uint)versionNumber << 16);
 
+    /// <summary>Why <see cref="TryInitialize"/> failed. Only <see cref="LibraryUnavailable"/> and a
+    /// permanent <see cref="InitializeFailed"/> status (see NvidiaGpuSensors.ClassifyNvApiStatus) are
+    /// treated as "unsupported"; the rest are retried.</summary>
+    public enum InitializeFailure
+    {
+        None,
+
+        /// <summary>nvapi64.dll could not be loaded or lacks nvapi_QueryInterface.</summary>
+        LibraryUnavailable,
+
+        /// <summary>QueryInterface returned NULL for NvAPI_Initialize.</summary>
+        InitializeEntryMissing,
+
+        /// <summary>NvAPI_Initialize returned a non-OK status (see the status out-parameter).</summary>
+        InitializeFailed,
+
+        /// <summary>EnumPhysicalGPUs could not be resolved after a successful NvAPI_Initialize.</summary>
+        EnumEntryMissing,
+
+        /// <summary>An unexpected exception escaped the driver/interop layer.</summary>
+        Exception,
+    }
+
     /// <summary>Idempotent. Returns true only if nvapi64.dll is present, NvAPI_Initialize succeeded,
     /// and EnumPhysicalGPUs (the one entry point everything else is useless without) resolved. Never
-    /// throws.</summary>
-    public static bool TryInitialize()
+    /// throws; on failure <paramref name="failure"/> / <paramref name="status"/> say why.</summary>
+    public static bool TryInitialize(out InitializeFailure failure, out NvStatus status)
     {
+        failure = InitializeFailure.None;
+        status = NvStatus.Ok;
         if (IsAvailable)
         {
             return true;
@@ -413,9 +462,17 @@ internal static partial class NvApi
 
         try
         {
-            var initialize = GetDelegate<NvAPI_InitializeDelegate>(FunctionId.Initialize);
-            if (initialize is null || initialize() != NvStatus.Ok)
+            var initialize = GetDelegate<NvAPI_InitializeDelegate>(FunctionId.Initialize, out bool libraryUnavailable);
+            if (initialize is null)
             {
+                failure = libraryUnavailable ? InitializeFailure.LibraryUnavailable : InitializeFailure.InitializeEntryMissing;
+                return false;
+            }
+
+            status = initialize();
+            if (status != NvStatus.Ok)
+            {
+                failure = InitializeFailure.InitializeFailed;
                 return false;
             }
 
@@ -434,12 +491,18 @@ internal static partial class NvApi
             GpuGetThermalSensors = GetDelegate<NvAPI_GPU_GetThermalSensorsDelegate>(FunctionId.GPU_GetThermalSensors);
 
             IsAvailable = EnumPhysicalGPUs is not null;
+            if (!IsAvailable)
+            {
+                failure = InitializeFailure.EnumEntryMissing;
+            }
+
             return IsAvailable;
         }
         catch
         {
             // Never let a driver/version quirk escape into caller code - "no sensors" beats a crash.
             IsAvailable = false;
+            failure = InitializeFailure.Exception;
             return false;
         }
     }

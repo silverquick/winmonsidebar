@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Monitor.Core.Abstractions;
 using Monitor.Vendors.Nvidia.Native;
 
 namespace Monitor.Vendors.Nvidia;
@@ -82,20 +83,31 @@ public sealed class NvidiaGpuSensors : IDisposable
     public string? DriverVersion { get; }
 
     /// <summary>Initializes NVAPI and enumerates physical GPUs. Returns null - never throws - if
-    /// nvapi64.dll is missing, there is no NVIDIA GPU, or NvAPI_Initialize/EnumPhysicalGPUs fails.</summary>
-    public static NvidiaGpuSensors? TryCreate()
+    /// nvapi64.dll is missing, there is no NVIDIA GPU, or NvAPI_Initialize/EnumPhysicalGPUs fails;
+    /// <paramref name="failure"/> then tells "unsupported" (never retry) apart from a transient
+    /// failure (retry later). See <see cref="ClassifyNvApiStatus"/> for the rules.</summary>
+    public static NvidiaGpuSensors? TryCreate(out GpuVendorSensorsResult failure)
     {
         try
         {
-            if (!NvApi.TryInitialize() || NvApi.EnumPhysicalGPUs is null)
+            if (!NvApi.TryInitialize(out NvApi.InitializeFailure initFailure, out NvApi.NvStatus initStatus))
             {
+                failure = ClassifyInitializeFailure(initFailure, initStatus);
+                return null;
+            }
+
+            NvApi.NvAPI_EnumPhysicalGPUsDelegate? enumPhysicalGpus = NvApi.EnumPhysicalGPUs;
+            if (enumPhysicalGpus is null)
+            {
+                failure = ClassifyInitializeFailure(NvApi.InitializeFailure.EnumEntryMissing, NvApi.NvStatus.Ok);
                 return null;
             }
 
             var handles = new NvApi.NvPhysicalGpuHandle[NvApi.MaxPhysicalGpus];
-            NvApi.NvStatus status = NvApi.EnumPhysicalGPUs(handles, out int count);
+            NvApi.NvStatus status = enumPhysicalGpus(handles, out int count);
             if (status != NvApi.NvStatus.Ok || count <= 0)
             {
+                failure = ClassifyEnumeration(status, count);
                 return null;
             }
 
@@ -113,13 +125,70 @@ public sealed class NvidiaGpuSensors : IDisposable
 
             (nint[]? nvmlHandles, bool nvmlInitialized) = TryCreateNvml(count);
 
+            failure = default;
             return new NvidiaGpuSensors(handles, names, dedicatedTotalBytes, driverVersion, nvmlHandles, nvmlInitialized);
         }
         catch
         {
+            failure = GpuVendorSensorsResult.TransientFailure(StageException);
             return null;
         }
     }
+
+    internal const string StageLibrary = "nvapi64.dll";
+    internal const string StageInitializeEntry = "nvapi_QueryInterface(NvAPI_Initialize)";
+    internal const string StageInitialize = "NvAPI_Initialize";
+    internal const string StageEnumEntry = "nvapi_QueryInterface(NvAPI_EnumPhysicalGPUs)";
+    internal const string StageEnumerate = "NvAPI_EnumPhysicalGPUs";
+    internal const string StageException = "NVAPI initialization exception";
+
+    /// <summary>
+    /// Maps an NVAPI status from NvAPI_Initialize / NvAPI_EnumPhysicalGPUs to "unsupported" or
+    /// "transient". Only the statuses that NVIDIA's public header (nvapi_lite_common.h, enum
+    /// _NvAPI_Status) documents as a missing component are permanent:
+    ///   NVAPI_LIBRARY_NOT_FOUND (-2)       "NVAPI support library cannot be loaded."
+    ///   NVAPI_NVIDIA_DEVICE_NOT_FOUND (-6) "No NVIDIA display driver, or NVIDIA GPU driving a display, was found."
+    /// Everything else - NVAPI_ERROR (-1), NVAPI_API_NOT_INITIALIZED (-4), any status this project
+    /// does not name - is treated as transient, so an unexpected driver state is retried at a low
+    /// rate instead of hiding the sensors until the app restarts.
+    /// </summary>
+    internal static GpuVendorSensorsStatus ClassifyNvApiStatus(NvApi.NvStatus status) => status switch
+    {
+        NvApi.NvStatus.LibraryNotFound or NvApi.NvStatus.NvidiaDeviceNotFound => GpuVendorSensorsStatus.Unsupported,
+        _ => GpuVendorSensorsStatus.TransientFailure,
+    };
+
+    /// <summary>nvapi64.dll that cannot be loaded (missing, wrong image, no nvapi_QueryInterface
+    /// export) is permanent. A NULL QueryInterface result, an unexpected exception, or any status
+    /// that <see cref="ClassifyNvApiStatus"/> does not call permanent is transient.</summary>
+    internal static GpuVendorSensorsResult ClassifyInitializeFailure(NvApi.InitializeFailure failure, NvApi.NvStatus status) => failure switch
+    {
+        NvApi.InitializeFailure.LibraryUnavailable => GpuVendorSensorsResult.Unsupported(StageLibrary),
+        NvApi.InitializeFailure.InitializeFailed => FromStatus(StageInitialize, status),
+        NvApi.InitializeFailure.InitializeEntryMissing => GpuVendorSensorsResult.TransientFailure(StageInitializeEntry),
+        NvApi.InitializeFailure.EnumEntryMissing => GpuVendorSensorsResult.TransientFailure(StageEnumEntry),
+        _ => GpuVendorSensorsResult.TransientFailure(StageException, (int)status),
+    };
+
+    /// <summary>A successful enumeration that found zero GPUs means "no NVIDIA GPU" (permanent); a
+    /// failed enumeration follows <see cref="ClassifyNvApiStatus"/>; an OK status with a negative
+    /// count is nonsensical and treated as transient.</summary>
+    internal static GpuVendorSensorsResult ClassifyEnumeration(NvApi.NvStatus status, int count)
+    {
+        if (status != NvApi.NvStatus.Ok)
+        {
+            return FromStatus(StageEnumerate, status);
+        }
+
+        return count == 0
+            ? GpuVendorSensorsResult.Unsupported(StageEnumerate)
+            : GpuVendorSensorsResult.TransientFailure(StageEnumerate, count);
+    }
+
+    private static GpuVendorSensorsResult FromStatus(string stage, NvApi.NvStatus status) =>
+        ClassifyNvApiStatus(status) == GpuVendorSensorsStatus.Unsupported
+            ? GpuVendorSensorsResult.Unsupported(stage, (int)status)
+            : GpuVendorSensorsResult.TransientFailure(stage, (int)status);
 
     /// <summary>Best-effort NVML init. Never throws and never fails GPU sensor creation as a whole -
     /// NVML only feeds absolute power watts, everything else keeps working via NVAPI regardless.</summary>

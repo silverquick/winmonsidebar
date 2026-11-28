@@ -16,18 +16,21 @@ public sealed class NvidiaVendorSensors : IGpuVendorSensors
         _sensors = sensors;
     }
 
-    /// <summary>nvapi64.dll が無い / NVIDIA GPU が無い / 初期化失敗のいずれでも null を返す
-    /// （例外は投げない）。呼び出し側はこの結果をそのまま <c>GpuProvider</c> へ渡してよい。</summary>
-    public static IGpuVendorSensors? TryCreate()
+    /// <summary>NVAPI を初期化して追加センサーを作る（例外は投げない）。nvapi64.dll を読み込めない・
+    /// NVIDIA デバイスなし・GPU 0 台は <see cref="GpuVendorSensorsStatus.Unsupported"/>、それ以外の
+    /// NVAPI エラーと例外は <see cref="GpuVendorSensorsStatus.TransientFailure"/> を返す（分類の根拠は
+    /// <see cref="NvidiaGpuSensors.ClassifyNvApiStatus"/>）。呼び出し側はこの結果をそのまま
+    /// <c>GpuProvider</c> へ渡してよい。</summary>
+    public static GpuVendorSensorsResult TryCreate()
     {
         try
         {
-            NvidiaGpuSensors? sensors = NvidiaGpuSensors.TryCreate();
-            return sensors is null ? null : new NvidiaVendorSensors(sensors);
+            NvidiaGpuSensors? sensors = NvidiaGpuSensors.TryCreate(out GpuVendorSensorsResult failure);
+            return sensors is null ? failure : GpuVendorSensorsResult.Available(new NvidiaVendorSensors(sensors));
         }
         catch
         {
-            return null;
+            return GpuVendorSensorsResult.TransientFailure(NvidiaGpuSensors.StageException);
         }
     }
 

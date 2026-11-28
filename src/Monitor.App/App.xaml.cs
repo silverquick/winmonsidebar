@@ -98,7 +98,7 @@ public partial class App : Application
             new MemoryProvider(),
             new DiskProvider(),
             new NetworkProvider(),
-            new GpuProvider(NvidiaVendorSensors.TryCreate),
+            new GpuProvider(NvidiaVendorSensors.TryCreate, static message => AppLog.Write(message)),
             new ProcessProvider(options.TopProcessCount),
             thermalProvider,
             new VolumeProvider());

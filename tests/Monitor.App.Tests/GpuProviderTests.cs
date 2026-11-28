@@ -15,7 +15,7 @@ public sealed class GpuProviderTests
         var provider = new GpuProvider(() =>
         {
             factoryCalled = true;
-            return null;
+            return GpuVendorSensorsResult.Unsupported();
         });
 
         Assert.IsFalse(factoryCalled, "GpuProvider のコンストラクタ内でファクトリを即時実行してはならない（起動遅延の防止）。");
@@ -32,7 +32,7 @@ public sealed class GpuProviderTests
         var provider = new GpuProvider(() =>
         {
             factoryCallCount++;
-            return fakeSensors;
+            return GpuVendorSensorsResult.Available(fakeSensors);
         });
 
         Assert.AreEqual(0, factoryCallCount);
@@ -72,7 +72,7 @@ public sealed class GpuProviderTests
     [TestMethod]
     public void Initialize_WhenFactoryReturnsNull_OperatesGracefully()
     {
-        var provider = new GpuProvider(() => null);
+        var provider = new GpuProvider(() => GpuVendorSensorsResult.Unsupported());
 
         provider.Initialize();
         GpuSnapshot snapshot = provider.Sample(TimeSpan.FromSeconds(1));
