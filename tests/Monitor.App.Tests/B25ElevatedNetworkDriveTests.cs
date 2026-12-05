@@ -1,3 +1,4 @@
+using Monitor.App.Diagnostics;
 using System.Collections.Concurrent;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Monitor.Windows.Providers;
@@ -600,6 +601,54 @@ public sealed class B25ElevatedNetworkDriveTests
         p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
         await p.RefreshForTest();
         Assert.IsTrue(publishedAtLogTime, "ログを書く時点で、結果は公開済み（PublishCache のあとにまとめて書く）。");
+    }
+
+    [TestMethod]
+    public async Task StalledLogWriter_DoesNotDelayOtherDrivesOrTheNextRefresh()
+    {
+        // B-26: 本番どおり AppLog.Write を渡し、書き込みスレッドを止めても、公開と次の更新は進む。
+        using var release = new ManualResetEventSlim();
+        using var entered = new ManualResetEventSlim();
+        AppLog.BeforeWriteForTest = () => { entered.Set(); release.Wait(TimeSpan.FromSeconds(30)); };
+        try
+        {
+            AppLog.Write("stall the writer");
+            Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(10)));
+            using var p = new VolumeProvider(AppLog.Write, true)
+            {
+                ReadDriveNamesForTest = () => ["C:\\", "D:\\"],
+                ReadPersistentMappingsForTest = () => [("Z", Unc)],
+                QueryUncCapacityForTest = _ => Fail(1326),
+                ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false),
+            };
+            Task round1 = p.RefreshForTest();
+            Assert.IsTrue(round1.Wait(TimeSpan.FromSeconds(10)), "ログの書き込みが止まっていても、更新は終わる。");
+            Assert.AreEqual(3, p.Sample(TimeSpan.Zero).Count, "Z: も C: / D: も公開される。");
+            Task round2 = p.RefreshForTest();
+            Assert.IsTrue(round2.Wait(TimeSpan.FromSeconds(10)), "次の更新も遅れない。");
+        }
+        finally
+        {
+            AppLog.BeforeWriteForTest = null;
+            release.Set();
+            AppLog.Flush(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [TestMethod]
+    public async Task Dispose_DuringBatchLogging_SkipsTheRemainingLogs()
+    {
+        var logs = new ConcurrentQueue<string>();
+        VolumeProvider? p = null;
+        p = new VolumeProvider(m => { logs.Enqueue(m); p!.Dispose(); }, true)
+        {
+            ReadDriveNamesForTest = () => ["C:\\"],
+            ReadPersistentMappingsForTest = () => [("Y", Unc), ("Z", @"\\other\share")],
+            QueryUncCapacityForTest = _ => Fail(1326),
+            ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false),
+        };
+        await p.RefreshForTest();
+        Assert.AreEqual(1, logs.Count, "1 件目のログ中に Dispose が済んだら、残りは出さない。");
     }
 
     [TestMethod]

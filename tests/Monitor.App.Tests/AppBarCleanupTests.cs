@@ -108,6 +108,48 @@ public sealed class AppBarCleanupTests
     }
 
     [STATestMethod]
+    public void ReRegistrationDuringUnregister_IsNotRemovedByTheStaleUnregister()
+    {
+        // 古い解除が所有権を取ったあと（ABM_REMOVE・後始末の前）で、UI スレッドが再登録する順序。
+        var (host, window, hwnd) = CreateHost();
+        try
+        {
+            host.AttachForTest(hwnd);
+            DispatcherTimer firstTimer = GetTimer(host);
+            using var tookOwnership = new ManualResetEventSlim();
+            using var resume = new ManualResetEventSlim();
+            host.UnregisterTookOwnershipForTest = () => { tookOwnership.Set(); Assert.IsTrue(resume.Wait(TimeSpan.FromSeconds(10))); };
+
+            Exception? failure = null;
+            var stale = new Thread(() => { try { host.Unregister(); } catch (Exception ex) { failure = ex; } });
+            stale.Start();
+            Assert.IsTrue(tookOwnership.Wait(TimeSpan.FromSeconds(10)));
+
+            host.UnregisterTookOwnershipForTest = null;
+            host.AttachForTest(hwnd); // 解除の途中で再登録
+            var secondHook = host.CurrentRegistrationForTest!.Value.Hook;
+
+            resume.Set();
+            Assert.IsTrue(stale.Join(TimeSpan.FromSeconds(10)));
+            Assert.IsNull(failure);
+            PumpDispatcher();
+
+            Assert.IsFalse(firstTimer.IsEnabled, "古い登録の後始末は済む。");
+            Assert.IsTrue(host.IsRegistered, "新しい登録は外れない。");
+            Assert.AreSame(secondHook, host.CurrentRegistrationForTest!.Value.Hook);
+            Assert.IsTrue(host.CurrentRegistrationForTest!.Value.TimerEnabled);
+            Assert.AreEqual(1, Ping(host, hwnd));
+            host.Unregister();
+            Assert.AreEqual(0, Ping(host, hwnd));
+        }
+        finally
+        {
+            host.Dispose();
+            window.Close();
+        }
+    }
+
+    [STATestMethod]
     public void Unregister_OnDispatcher_CompletesOnceSynchronously()
     {
         var (host, window, hwnd) = CreateHost();

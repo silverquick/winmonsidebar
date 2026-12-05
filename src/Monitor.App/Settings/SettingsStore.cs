@@ -107,6 +107,13 @@ public static class SettingsStore
     /// <summary>debounce 中の保存があれば呼び出し元スレッドで同期的に書き出す。例外は外へ投げない。</summary>
     public static void FlushPendingSaves() => Debouncer.Flush();
 
+    /// <summary>保留中の保存の書き出しを、上限付きで待つ。上限を超えたら false（書き込みは背景で続き、
+    /// 一時ファイル→置き換えのため途中で壊れない）。UI スレッドを無期限に待たせないための入口。</summary>
+    public static bool FlushPendingSaves(TimeSpan timeout) => FlushPendingSavesAsync().Wait(timeout);
+
+    /// <summary>保留中の保存をバックグラウンドで書き出す Task。呼び出し側が上限を付けて待つ。</summary>
+    public static Task FlushPendingSavesAsync() => Task.Run(Debouncer.Flush);
+
     private static string? TrySerialize(AppSettings settings)
     {
         try

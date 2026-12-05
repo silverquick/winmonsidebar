@@ -23,6 +23,16 @@ public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Global\WinMonSidebar_SingleInstance";
 
+    /// <summary>単一インスタンスのミューテックスを待つ時間。「管理者で再起動」では旧プロセスの終了
+    /// （Hub 2 秒 + 設定 2 秒 + ログ 1 秒が上限）より長くする。</summary>
+    private static readonly TimeSpan MutexWait = TimeSpan.FromSeconds(15);
+
+    /// <summary>終了時に設定の書き出しを待つ上限。</summary>
+    internal static readonly TimeSpan SettingsFlushTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>終了時にログの書き出しを待つ上限。</summary>
+    internal static readonly TimeSpan LogFlushTimeout = TimeSpan.FromSeconds(1);
+
     private Mutex? _singleInstanceMutex;
     private bool _ownsSingleInstanceMutex;
     private MetricsHub? _hub;
@@ -49,13 +59,13 @@ public partial class App : Application
         // 新旧どちらが先にミューテックスへ到達するかはタイミング次第になる。新プロセスが先に
         // 見に行くと「既に起動中」と判断して即終了し、その後で旧プロセスも終了するので、
         // 「UAC を承認したのにアプリが消える（または昇格しないまま残る）」という結果になる。
-        // そこで少しの間だけ待ってから諦める。真の多重起動ではこの待ち時間のあと終了する。
+        // そこで旧プロセスの終了の上限（Hub 2 秒 + 設定 2 秒 + ログ 1 秒）より長く待ってから諦める。真の多重起動ではこの待ち時間のあと終了する。
         try
         {
             _singleInstanceMutex = new Mutex(initiallyOwned: false, SingleInstanceMutexName);
             try
             {
-                _ownsSingleInstanceMutex = _singleInstanceMutex.WaitOne(TimeSpan.FromSeconds(5));
+                _ownsSingleInstanceMutex = _singleInstanceMutex.WaitOne(MutexWait);
             }
             catch (AbandonedMutexException)
             {
@@ -73,7 +83,7 @@ public partial class App : Application
         if (_singleInstanceMutex is not null && !_ownsSingleInstanceMutex)
         {
             // startup: begin より前に抜けるが、「管理者で再起動」の競合で新旧どちらも消える場合を見分けられるよう残す。
-            ShutdownTrace.Current.Log("startup: 既に起動中のインスタンスがミューテックスを保持しているため終了する（5 秒待機後）");
+            ShutdownTrace.Current.Log("startup: 既に起動中のインスタンスがミューテックスを保持しているため終了する（15 秒待機後）");
             ShutdownTrace.Current.TrySetReason(ShutdownReason.MutexNotAcquired);
             Shutdown();
             return;
@@ -176,6 +186,53 @@ public partial class App : Application
     /// <see cref="MetricsHubOptions.DisposeTimeout"/> のまま。2 回目以降の呼び出しは何もしない。</summary>
     internal static void RequestShutdown(int exitCode = 0)
     {
+        if (TryBeginShutdown())
+        {
+            CompleteShutdown(exitCode);
+        }
+    }
+
+    /// <summary>終了の開始を一度だけ確保し、ウィンドウの入力を止める（設定がこれ以上変わらないように）。
+    /// 確保できなければ false（すでに終了中。2 回目以降の呼び出しや別の入口からは何もしない）。
+    /// 昇格プロセスの起動のように、成功するまで終了を確定できない処理は、この前に呼び、
+    /// 失敗したら <see cref="CancelShutdown"/> で戻す。</summary>
+    internal static bool TryBeginShutdown()
+    {
+        if (Current is not App app)
+        {
+            return true;
+        }
+
+        if (Interlocked.CompareExchange(ref app._shutdownRequested, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        if (app._window is { } window)
+        {
+            window.IsEnabled = false;
+        }
+
+        return true;
+    }
+
+    /// <summary><see cref="TryBeginShutdown"/> で確保した終了を取り消し、入力を戻す（UAC のキャンセルなど）。</summary>
+    internal static void CancelShutdown()
+    {
+        if (Current is App app)
+        {
+            if (app._window is { } window)
+            {
+                window.IsEnabled = true;
+            }
+
+            Interlocked.Exchange(ref app._shutdownRequested, 0);
+        }
+    }
+
+    /// <summary><see cref="TryBeginShutdown"/> で確保したあと、終了を進める。</summary>
+    internal static void CompleteShutdown(int exitCode = 0)
+    {
         if (Current is App app)
         {
             _ = app.ShutdownAsync(exitCode);
@@ -188,11 +245,6 @@ public partial class App : Application
 
     private async Task ShutdownAsync(int exitCode)
     {
-        if (Interlocked.Exchange(ref _shutdownRequested, 1) != 0)
-        {
-            return;
-        }
-
         try
         {
             await StartHubDispose().ConfigureAwait(true);
@@ -206,7 +258,12 @@ public partial class App : Application
         {
             // 展開トグルなどで debounce 中の設定保存を取りこぼさないよう、ウィンドウを閉じる前に書き出す（UI スレッドは待たせない）。
             // 閉じるまでに来た保存要求は OnExit の最後の書き出しで拾う。
-            await Task.Run(SettingsStore.FlushPendingSaves).ConfigureAwait(true);
+            // 上限（SettingsFlushTimeout）を超えたら、ログに残して終了に進む。書き込みは一時ファイル→置き換えで、途中で壊れない。
+            Task flush = SettingsStore.FlushPendingSavesAsync();
+            if (await Task.WhenAny(flush, Task.Delay(SettingsFlushTimeout)).ConfigureAwait(true) != flush)
+            {
+                AppLog.Write($"exit: 設定の保存が {SettingsFlushTimeout.TotalSeconds:0} 秒以内に終わらないため、待たずに終了する");
+            }
         }
         catch
         {
@@ -256,7 +313,10 @@ public partial class App : Application
         // ウィンドウはこの時点で閉じているため、以降に新しい保存要求は来ない。
         try
         {
-            SettingsStore.FlushPendingSaves();
+            if (!SettingsStore.FlushPendingSaves(SettingsFlushTimeout))
+            {
+                AppLog.Write($"exit: 設定の保存が {SettingsFlushTimeout.TotalSeconds:0} 秒以内に終わらないため、待たずに終了する");
+            }
         }
         catch
         {
@@ -277,6 +337,8 @@ public partial class App : Application
             // ミューテックス解放の失敗は無視する。
         }
 
+        // ログは別スレッドが書く。残りを上限付きで書き出してから終わる。
+        AppLog.Flush(LogFlushTimeout);
         base.OnExit(e);
     }
 
@@ -288,7 +350,11 @@ public partial class App : Application
         base.OnSessionEnding(e);
     }
 
-    private static void OnProcessExit(object? sender, EventArgs e) => ShutdownTrace.Current.LogProcessExit();
+    private static void OnProcessExit(object? sender, EventArgs e)
+    {
+        ShutdownTrace.Current.LogProcessExit();
+        AppLog.Flush(LogFlushTimeout);
+    }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {

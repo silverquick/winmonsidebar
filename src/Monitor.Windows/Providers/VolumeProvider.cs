@@ -541,13 +541,14 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         if (pending is null) return;
         List<string> logs = pending;
         pending = null;
-        lock (_cacheGate)
-        {
-            if (_disposed) return;
-        }
-
         for (int i = 0; i < logs.Count; i++)
         {
+            // 1 件ごとに終了状態を確かめる（ログ出力中に Dispose が済んでも、残りは出さない）。
+            lock (_cacheGate)
+            {
+                if (_disposed) return;
+            }
+
             WriteLog(logs[i]);
         }
     }

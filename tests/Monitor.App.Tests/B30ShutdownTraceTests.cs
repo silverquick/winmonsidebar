@@ -134,6 +134,7 @@ public sealed class B30ShutdownTraceTests
         var trace = new ShutdownTrace(log: null, processId: 99);
         trace.Log("menu: " + marker);
 
+        Assert.IsTrue(AppLog.Flush(TimeSpan.FromSeconds(10)));
         string text = File.ReadAllText(AppLog.FilePath);
         StringAssert.Contains(text, $"menu: {marker} pid=99");
     }

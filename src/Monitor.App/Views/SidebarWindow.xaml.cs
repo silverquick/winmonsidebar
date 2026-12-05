@@ -53,7 +53,7 @@ public partial class SidebarWindow : AppBarWindow
 
     /// <summary>
     /// 昇格しているときは「管理者で再起動」の入口（右クリックメニューと温度欄のボタン）を隠して押せなくする。
-    /// 昇格した状態で選ぶと UAC を出さずに新しいプロセスを起動し、旧プロセスの終了が新プロセスのミューテックス待ち（5 秒）を
+    /// 昇格した状態で選ぶと UAC を出さずに新しいプロセスを起動し、旧プロセスの終了が新プロセスのミューテックス待ち（15 秒）を
     /// 超えると新旧どちらも消えるため、そもそも選べないようにする。
     /// </summary>
     internal static void ApplyRestartAsAdminAvailability(bool isElevated, params UIElement?[] entryPoints)
@@ -102,11 +102,18 @@ public partial class SidebarWindow : AppBarWindow
             return;
         }
 
+        // 終了の開始を昇格プロセスの起動より前に一度だけ確保する（2 回目以降や別の入口からの押下は無視。入力も止まる）。
+        if (!App.TryBeginShutdown())
+        {
+            return;
+        }
+
         try
         {
             string? exePath = Process.GetCurrentProcess().MainModule?.FileName;
             if (string.IsNullOrEmpty(exePath))
             {
+                App.CancelShutdown();
                 return;
             }
 
@@ -122,11 +129,12 @@ public partial class SidebarWindow : AppBarWindow
         {
             // UAC のキャンセルや起動失敗はここで握りつぶし、現在のインスタンスは動作を継続する。
             ShutdownTrace.Current.Log($"restart: 管理者での起動に失敗したため継続する exception={ex.GetType().Name}");
+            App.CancelShutdown();
             return;
         }
 
         ShutdownTrace.Current.TrySetReason(ShutdownReason.RestartAsAdmin);
-        App.RequestShutdown();
+        App.CompleteShutdown();
     }
 
     protected override void OnClosed(EventArgs e)

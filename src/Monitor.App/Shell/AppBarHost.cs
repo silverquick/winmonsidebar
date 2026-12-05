@@ -53,7 +53,7 @@ public sealed class AppBarHost : IDisposable
     /// pixels at the target monitor's DPI whenever the position is (re)computed.</summary>
     public int ThicknessDip { get; set; } = 340;
 
-    public bool IsRegistered { get; private set; }
+    public bool IsRegistered => Volatile.Read(ref _registration) is not null;
 
     /// <summary>
     /// Registers the AppBar with the shell. No-op if already registered. No-op (returns silently) if the
@@ -76,6 +76,7 @@ public sealed class AppBarHost : IDisposable
         CompletePendingCleanup();
 
         _hwnd = hwnd;
+        ResetCachedState();
         _shellHwnd = User32.GetShellWindow();
         _callbackMessage = User32.RegisterWindowMessageW("WinMonSidebar_AppBarMessage");
 
@@ -90,8 +91,6 @@ public sealed class AppBarHost : IDisposable
             return;
         }
 
-        IsRegistered = true;
-
         // Hide from Alt+Tab and the taskbar.
         var exStyle = User32.GetWindowLongPtrW(_hwnd, User32.GWL_EXSTYLE);
         var newExStyle = (IntPtr)((long)exStyle | User32.WS_EX_TOOLWINDOW);
@@ -104,7 +103,7 @@ public sealed class AppBarHost : IDisposable
 
     private void AttachRegistration()
     {
-        var registration = new Registration(this, HwndSource.FromHwnd(_hwnd));
+        var registration = new Registration(this, _hwnd, HwndSource.FromHwnd(_hwnd));
         _registration = registration;
         registration.Source?.AddHook(registration.Hook);
 
@@ -123,9 +122,11 @@ public sealed class AppBarHost : IDisposable
     {
         CompletePendingCleanup();
         _hwnd = hwnd;
-        IsRegistered = true;
         AttachRegistration();
     }
+
+    /// <summary>テスト用: 解除が登録の所有権を取った直後（ABM_REMOVE・後始末の前）に呼ぶ。</summary>
+    internal Action? UnregisterTookOwnershipForTest { get; set; }
 
     /// <summary>テスト用: 予約済みで未実行の後始末が持つタイマー。</summary>
     internal DispatcherTimer? PendingCleanupTimerForTest => Volatile.Read(ref _pendingCleanup)?.Timer;
@@ -378,44 +379,55 @@ public sealed class AppBarHost : IDisposable
     /// </summary>
     public void Unregister()
     {
+        // 解除しようとしている登録を指定して比較交換する。別の登録に替わっていたら何もしない。
+        // 所有権を取った 1 回だけが ABM_REMOVE と後始末を行う（重ねて呼んでも、再登録のあとに古い解除が来ても新しい登録に触れない）。
+        Registration? registration = Volatile.Read(ref _registration);
+        if (registration is null || !ReferenceEquals(Interlocked.CompareExchange(ref _registration, null, registration), registration))
+        {
+            return;
+        }
+
+        UnregisterTookOwnershipForTest?.Invoke();
         try
         {
-            if (IsRegistered)
-            {
-                var abd = APPBARDATA.Create(_hwnd);
-                Shell32.SHAppBarMessage(Shell32.ABM_REMOVE, ref abd);
-            }
+            var abd = APPBARDATA.Create(registration.Hwnd);
+            Shell32.SHAppBarMessage(Shell32.ABM_REMOVE, ref abd);
         }
         catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar ABM_REMOVE", ex); }
         finally
         {
-            IsRegistered = false;
             // 登録ごとの後始末を 1 回だけ完了させる。UI スレッド外からは UI スレッドへ予約し、
             // 予約の実行前に再登録されたら Register が先に済ませる（予約の実行は何もしない）。
-            Registration? registration = Interlocked.Exchange(ref _registration, null);
-            if (registration is not null)
+            try
             {
-                try
+                if (registration.Timer.Dispatcher.CheckAccess())
                 {
-                    if (registration.Timer.Dispatcher.CheckAccess())
-                    {
-                        registration.Complete();
-                    }
-                    else
-                    {
-                        Volatile.Write(ref _pendingCleanup, registration);
-                        registration.Timer.Dispatcher.BeginInvoke(new Action(registration.Complete));
-                    }
+                    registration.Complete();
                 }
-                catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar cleanup", ex); }
+                else
+                {
+                    Volatile.Write(ref _pendingCleanup, registration);
+                    registration.Timer.Dispatcher.BeginInvoke(new Action(registration.Complete));
+                }
             }
-            _suppressedForFullscreen = false;
-            _shellHwnd = IntPtr.Zero;
-            _cachedSidebarMonitor = IntPtr.Zero;
-            _cachedSidebarMonitorRect = default;
-            _lastForegroundHwnd = IntPtr.Zero;
-            _lastForegroundIsExcludedClass = false;
+            catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar cleanup", ex); }
+
+            // 再登録が済んでいなければ、キャッシュを初期化する（再登録側は Register で初期化する）。
+            if (Volatile.Read(ref _registration) is null)
+            {
+                ResetCachedState();
+            }
         }
+    }
+
+    private void ResetCachedState()
+    {
+        _suppressedForFullscreen = false;
+        _shellHwnd = IntPtr.Zero;
+        _cachedSidebarMonitor = IntPtr.Zero;
+        _cachedSidebarMonitorRect = default;
+        _lastForegroundHwnd = IntPtr.Zero;
+        _lastForegroundIsExcludedClass = false;
     }
 
     /// <summary>1 回の登録に対応するフックとタイマー。フックは登録ごとに別のデリゲートで、後始末は UI スレッドで 1 回だけ完了する。</summary>
@@ -424,14 +436,16 @@ public sealed class AppBarHost : IDisposable
         private readonly AppBarHost _host;
         private bool _completed; // UI スレッドだけが触る
 
-        public Registration(AppBarHost host, HwndSource? source)
+        public Registration(AppBarHost host, IntPtr hwnd, HwndSource? source)
         {
             _host = host;
+            Hwnd = hwnd;
             Source = source;
             Hook = OnMessage;
             Timer = new DispatcherTimer { Interval = FullscreenPollInterval };
         }
 
+        public IntPtr Hwnd { get; }
         public HwndSource? Source { get; }
         public HwndSourceHook Hook { get; }
         public DispatcherTimer Timer { get; }
