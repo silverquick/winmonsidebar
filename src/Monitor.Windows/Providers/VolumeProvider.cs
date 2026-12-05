@@ -399,6 +399,8 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         }
 
         DateTimeOffset? lastPublish = null;
+        // 更新の途中ではログを書かず溜め、結果の公開（PublishCache）のあとにまとめて書く（B-26）。
+        List<string>? pendingLogs = null;
         bool graceExpired = false;
         Task tick = Task.Delay(PublishIntervalForTest, _time, token);
         Task grace = Task.Delay(UncGraceForTest, _time, token);
@@ -429,6 +431,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                 if (dirty)
                 {
                     PublishCache(OrderedSnapshots(working), refreshSucceeded: false);
+                    FlushLogs(ref pendingLogs);
                     lastPublish = _time.GetUtcNow();
                     dirty = false;
                 }
@@ -479,7 +482,6 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             }
 
             string? mergedLetter = null;
-            string? logMessage = null;
             lock (_cacheGate)
             {
                 // Dispose 後に完了した結果は、取り込まず、ログも出さない。
@@ -503,7 +505,8 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                     // 補ったドライブの取得失敗は、プロバイダ全体の失敗にせず、その行の取得不能と診断ログだけで表す。
                     if (result.Failed) snapshot = UnavailableSnapshot(unc.Letter, unc.Path);
                     state.CachedFrom[snapshot.DriveLetter] = unc.Path;
-                    logMessage = BuildUnavailableLogLocked(state, snapshot, result);
+                    string? logMessage = BuildUnavailableLogLocked(state, snapshot, result);
+                    if (logMessage is not null) (pendingLogs ??= new List<string>(1)).Add(logMessage);
                 }
                 else
                 {
@@ -514,13 +517,11 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                 mergedLetter = snapshot.DriveLetter;
             }
 
-            // ログはロックの外で出す（ログ I/O で Sample / Dispose を止めない）。
-            WriteLog(logMessage);
-
             dirty = true;
             if (lastPublish is null || _time.GetUtcNow() - lastPublish.Value >= PublishIntervalForTest)
             {
                 PublishCache(OrderedSnapshots(working), refreshSucceeded: false);
+                FlushLogs(ref pendingLogs);
                 lastPublish = _time.GetUtcNow();
                 dirty = false;
             }
@@ -530,6 +531,25 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
 
         if (token.IsCancellationRequested) return;
         PublishCache(OrderedSnapshots(working), refreshSucceeded);
+        FlushLogs(ref pendingLogs);
+    }
+
+    /// <summary>溜めたログを書き出す。結果の公開のあとに呼ぶ。ログはロックの外で出し（ログ I/O で Sample / Dispose を止めない）、
+    /// 終了（Dispose）後は出さない。</summary>
+    private void FlushLogs(ref List<string>? pending)
+    {
+        if (pending is null) return;
+        List<string> logs = pending;
+        pending = null;
+        lock (_cacheGate)
+        {
+            if (_disposed) return;
+        }
+
+        for (int i = 0; i < logs.Count; i++)
+        {
+            WriteLog(logs[i]);
+        }
     }
 
     private static VolumeSnapshot[] OrderedSnapshots(Dictionary<string, VolumeSnapshot> working) =>

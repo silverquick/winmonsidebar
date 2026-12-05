@@ -198,7 +198,8 @@
 - 影響: 起動時だけ NVML が失敗すると、温度・ファン・クロックは出るが消費電力・電力上限はアプリ再起動まで null のまま。
 - 対応案: NVML の結果も「未対応（DLL なし・`NVML_ERROR_LIBRARY_NOT_FOUND` / `NVML_ERROR_DRIVER_NOT_LOADED` 等）」と一時失敗に分け、NVAPI のインスタンスを保ったまま NVML だけを低頻度で再初期化する。デバイス数不一致は恒久扱いのままでよいかも確認する。
 
-### B-26 ボリューム更新が同期ログの完了まで結果の公開と次回の更新を遅らせる
+### ~~B-26 ボリューム更新が同期ログの完了まで結果の公開と次回の更新を遅らせる~~ ✅ 対応済み（2026-12-06）
+- 対応: `RefreshCoreAsync` は補ったドライブの取得不能ログを更新の途中では書かず、更新ごとのリストに溜める。結果の公開（途中公開・最後の `PublishCache`）のあとに `FlushLogs` でまとめて書く。書き出しはロックの外で行い、書く直前に `_disposed` を確認して終了後は出さない。ログの発生がない通常の更新ではリストを作らない。公開済みの行がログの時点で `Sample()` から見えることを `Log_IsWrittenAfterTheResultIsPublished_NotDuringTheRefresh` で検証。
 - 種別: 信頼性 / 規模: S
 - 根拠: `src/Monitor.Windows/Providers/VolumeProvider.cs` の `RefreshCoreAsync` は、補ったドライブの取得不能を取り込んだあと `WriteLog()` で `_log` を同期的に呼んでから、結果を公開し次の完了結果を処理する。本番の `AppLog.Write`（`src/Monitor.App/Diagnostics/AppLog.cs`）は共有ロックを取りファイルへ同期で書き込む。B-25 の再レビューで確認した。
 - 影響: ログの書き込みが遅いと、その間は別ドライブの取得済み結果も補完の取得不能の行も公開されず、次の容量更新も現在の更新タスクが戻るまで始まらない。`Sample()` はロックの外でログを出すため止まらない。アプリ全体のハングには当たらない。

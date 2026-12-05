@@ -585,6 +585,24 @@ public sealed class B25ElevatedNetworkDriveTests
     }
 
     [TestMethod]
+    public async Task Log_IsWrittenAfterTheResultIsPublished_NotDuringTheRefresh()
+    {
+        // B-26: ログが遅くても、結果の公開は同期ログの完了を待たない。ログの時点で取得不能の行が公開済みであること。
+        bool publishedAtLogTime = false;
+        VolumeProvider? p = null;
+        p = new VolumeProvider(_ => publishedAtLogTime = p!.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:"), true)
+        {
+            ReadDriveNamesForTest = () => ["C:\\"],
+            ReadPersistentMappingsForTest = () => [("Z", Unc)],
+            QueryUncCapacityForTest = _ => Fail(1326),
+        };
+        using var _ = p;
+        p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
+        await p.RefreshForTest();
+        Assert.IsTrue(publishedAtLogTime, "ログを書く時点で、結果は公開済み（PublishCache のあとにまとめて書く）。");
+    }
+
+    [TestMethod]
     public async Task SupplementFailure_DoesNotFailProvider_AndOtherDrivesStayVisible()
     {
         var logs = new ConcurrentQueue<string>();
