@@ -480,13 +480,12 @@ public sealed class B25ElevatedNetworkDriveTests
         {
             ReadDriveNamesForTest = () => ["C:\\"],
             ReadPersistentMappingsForTest = () => throwRegistry ? throw new InvalidOperationException("registry") : [("Z", target)],
+            UncReadCompletedForTest = _ => aFinished.Set(),   // 照会タスク自体の完了後に呼ばれる
             ReadUncVolumeForTest = (l, path) =>
             {
                 calls.AddOrUpdate(path, 1, (_, n) => n + 1);
                 if (path == A) { aStarted.Set(); gate.Wait(SafetyBound); }
-                var r = UncReady(l, path);
-                if (path == A) aFinished.Set();
-                return r;
+                return UncReady(l, path);
             },
         };
         p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
@@ -506,7 +505,7 @@ public sealed class B25ElevatedNetworkDriveTests
 
         target = B;
         gate.Set();
-        Wait(aFinished);
+        Wait(aFinished);   // タスクが完了してから次の更新を始める
         // A は終わったが現在のパス(B)と一致しないので捨て、次の更新で B の照会を始める。
         for (int i = 0; i < 50 && !p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:"); i++)
         {

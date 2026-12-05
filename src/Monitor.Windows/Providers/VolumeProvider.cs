@@ -63,6 +63,8 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
     internal Action? CachePublishedForTest { get; set; }
     /// <summary>UNC 照会タスクの本体が、終了確認の前に呼ぶ。テストの同期用。</summary>
     internal Action? UncTaskStartingForTest { get; set; }
+    /// <summary>補った UNC の照会タスクが完了した後（Task.IsCompleted が真になってから）に、ドライブ文字を渡して呼ぶ。テストの同期用。</summary>
+    internal Action<string>? UncReadCompletedForTest { get; set; }
     private readonly Action<string>? _log;
     private readonly bool _supplementEnabled;
     private readonly TimeProvider _time;
@@ -369,6 +371,10 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                     {
                         read = new UncRead(letter, remotePath, Task.Run(() => RunUncRead(letter, remotePath)));
                         state.InFlight[letter] = read;
+                        if (UncReadCompletedForTest is { } completedHook)
+                        {
+                            read.Task.ContinueWith(_ => completedHook(letter), TaskScheduler.Default);
+                        }
                     }
 
                     if (SamePath(read.Path, remotePath))
@@ -782,7 +788,8 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                 return new VolumeReadResult(notReady with { IsAuthFailed = true }, false, error);
             }
 
-            // 切断として公開するのは既知の不通・接続障害だけ。不明なエラーは取得失敗とし、既存のキャッシュを保持する。
+            // 切断として公開するのは既知の不通・接続障害だけ。不明なエラーは取得失敗とする。
+            // 見えているドライブでは既存のキャッシュを保持するが、補ったドライブでは呼び出し側が取得不能の行に置き換える。
             return new VolumeReadResult(notReady, !IsExpectedNotReady(VolumeKind.Network, error), error);
         }
         catch (Exception ex)

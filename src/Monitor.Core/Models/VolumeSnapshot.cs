@@ -28,8 +28,9 @@ public sealed record VolumeSnapshot
     public double UsedPercent { get; init; }
     public int? PhysicalDriveNumber { get; init; }       // 紐づく物理ディスク。NW なら null
     public bool IsReady { get; init; }
-    /// <summary>管理者セッションで認証が通らず容量を取得できないだけの状態（アクセス拒否・ログオン失敗など）。
-    /// 切断ではないため、ネットワークドライブ切断の警告の対象にしない。</summary>
+    /// <summary>管理者セッションで補ったネットワークドライブの、容量を取得できない状態（アクセス拒否・ログオン失敗などの
+    /// 認証系エラーのほか、想定外のエラーや照会の例外も含む）。切断と確定したわけではないため、
+    /// ネットワークドライブ切断の警告の対象にしない。名前は認証系エラーに由来する。</summary>
     public bool IsAuthFailed { get; init; }
 
     public static VolumeSnapshot Empty { get; } = new();
