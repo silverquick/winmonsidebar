@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
 using Monitor.Core.Abstractions;
 using Monitor.Core.Models;
 using Monitor.Windows.Native;
@@ -47,6 +48,14 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         new VolumeReadResult(new VolumeSnapshot { DriveLetter = "drive enumeration/refresh", Kind = VolumeKind.Unknown }, true, ExceptionType: exception.GetType()));
     internal Func<string, VolumeReadResult>? ReadVolumeForTest { get; set; }
     internal Func<string[]>? ReadDriveNamesForTest { get; set; }
+    /// <summary>HKCU\Network の (ドライブ文字 "Z:", RemotePath) 一覧の読み取りを差し替える。</summary>
+    internal Func<(string Letter, string? RemotePath)[]>? ReadPersistentMappingsForTest { get; set; }
+    /// <summary>補ったネットワークドライブ (ドライブ文字, UNC パス) の容量取得を差し替える。</summary>
+    internal Func<string, string, VolumeReadResult>? ReadUncVolumeForTest { get; set; }
+    private readonly Action<string>? _log;
+    private readonly HashSet<string> _authFailLogged = new(StringComparer.OrdinalIgnoreCase);
+
+    public VolumeProvider(Action<string>? log = null) => _log = log;
     internal Task RefreshForTest() => RefreshAsync(CancellationToken.None);
     private volatile IReadOnlyList<VolumeSnapshot> _cache = Array.Empty<VolumeSnapshot>();
 
@@ -218,17 +227,30 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         }
 
         if (token.IsCancellationRequested) return;
-        if (driveNames.Length == 0)
-        {
-            PublishCache(Array.Empty<VolumeSnapshot>(), refreshSucceeded: true);
-            return;
-        }
 
         var activeLetters = new HashSet<string>(driveNames.Length, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < driveNames.Length; i++)
         {
             activeLetters.Add(driveNames[i].TrimEnd('\\'));
         }
+
+        // 管理者セッションには、通常権限で割り当てたネットワークドライブが見えない（UAC の分割トークン）。
+        // 再ログオン後も残る割り当て（HKCU\Network）のうち、見えていない文字を UNC で補う。
+        List<(string Letter, string RemotePath)>? supplements = ReadSupplementalMappings(activeLetters);
+        if (supplements is not null)
+        {
+            for (int i = 0; i < supplements.Count; i++)
+            {
+                activeLetters.Add(supplements[i].Letter);
+            }
+        }
+
+        if (activeLetters.Count == 0)
+        {
+            PublishCache(Array.Empty<VolumeSnapshot>(), refreshSucceeded: true);
+            return;
+        }
+        _authFailLogged.RemoveWhere(l => !activeLetters.Contains(l));
 
         var working = new Dictionary<string, VolumeSnapshot>(StringComparer.OrdinalIgnoreCase);
         foreach (VolumeSnapshot existing in _cache)
@@ -240,11 +262,19 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         }
 
         bool refreshSucceeded = true;
-        var pending = new List<Task<VolumeReadResult>>(driveNames.Length);
+        var pending = new List<Task<VolumeReadResult>>(activeLetters.Count);
         DateTime lastPublishUtc = DateTime.MinValue;
         foreach (string driveName in driveNames)
         {
             pending.Add(Task.Run(() => ReadVolumeForTest is { } read ? read(driveName) : ReadVolumeSafe(driveName), token));
+        }
+
+        if (supplements is not null)
+        {
+            foreach ((string letter, string remotePath) in supplements)
+            {
+                pending.Add(Task.Run(() => ReadUncVolumeForTest is { } readUnc ? readUnc(letter, remotePath) : ReadUncVolumeSafe(letter, remotePath), token));
+            }
         }
 
         while (pending.Count > 0)
@@ -268,6 +298,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                 }
                 VolumeSnapshot snapshot = result.Snapshot;
                 working[snapshot.DriveLetter] = snapshot;
+                LogAuthFailureOnce(snapshot, result.ErrorCode);
                 if (DateTime.UtcNow - lastPublishUtc >= TimeSpan.FromMilliseconds(500))
                 {
                     PublishCache(working.Values.OrderBy(v => v.DriveLetter, StringComparer.Ordinal).ToArray(), refreshSucceeded: false);
@@ -283,6 +314,168 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         }
 
         PublishCache(working.Values.OrderBy(v => v.DriveLetter, StringComparer.Ordinal).ToArray(), refreshSucceeded);
+    }
+
+    /// <summary>HKCU\Network から、見えていないドライブ文字の (文字, UNC パス) を集める。
+    /// レジストリの読み取り失敗や不正な値は無視し（他のドライブの更新を止めない）、補う対象が無ければ null。</summary>
+    private List<(string Letter, string RemotePath)>? ReadSupplementalMappings(HashSet<string> activeLetters)
+    {
+        (string Letter, string? RemotePath)[] mappings;
+        try
+        {
+            // ドライブ列挙を差し替えたテストでは、実レジストリを読まない（明示的に差し替えた場合のみ読む）。
+            mappings = ReadPersistentMappingsForTest?.Invoke()
+                ?? (ReadDriveNamesForTest is null ? ReadPersistentMappings() : Array.Empty<(string, string?)>());
+        }
+        catch
+        {
+            return null;
+        }
+
+        List<(string, string)>? result = null;
+        foreach ((string rawLetter, string? remotePath) in mappings)
+        {
+            if (!TryNormalizeMapping(rawLetter, remotePath, out string letter, out string path)
+                || activeLetters.Contains(letter))
+            {
+                continue;
+            }
+
+            result ??= new List<(string, string)>();
+            bool duplicate = false;
+            for (int i = 0; i < result.Count; i++)
+            {
+                if (string.Equals(result[i].Item1, letter, StringComparison.OrdinalIgnoreCase)) { duplicate = true; break; }
+            }
+
+            if (!duplicate) result.Add((letter, path));
+        }
+
+        return result;
+    }
+
+    /// <summary>"Z" / "Z:" と UNC パスを検証して "Z:" 形式へ正規化する。不正なら false（例外は出さない）。</summary>
+    internal static bool TryNormalizeMapping(string? rawLetter, string? remotePath, out string letter, out string path)
+    {
+        letter = "";
+        path = "";
+        if (string.IsNullOrWhiteSpace(rawLetter) || string.IsNullOrWhiteSpace(remotePath))
+        {
+            return false;
+        }
+
+        string l = rawLetter.Trim().TrimEnd(':');
+        if (l.Length != 1 || !char.IsAsciiLetter(l[0]))
+        {
+            return false;
+        }
+
+        string p = remotePath.Trim();
+        if (p.Length < 3 || !p.StartsWith(@"\\", StringComparison.Ordinal) || p[2] == '\\')
+        {
+            return false;
+        }
+
+        letter = char.ToUpperInvariant(l[0]) + ":";
+        path = p;
+        return true;
+    }
+
+    private static (string Letter, string? RemotePath)[] ReadPersistentMappings()
+    {
+        using RegistryKey? root = Registry.CurrentUser.OpenSubKey("Network");
+        if (root is null) return Array.Empty<(string, string?)>();
+
+        string[] names = root.GetSubKeyNames();
+        var list = new List<(string, string?)>(names.Length);
+        foreach (string name in names)
+        {
+            using RegistryKey? sub = root.OpenSubKey(name);
+            list.Add((name, sub?.GetValue("RemotePath") as string));
+        }
+
+        return list.ToArray();
+    }
+
+    /// <summary>補ったドライブが管理者セッションで認証できないだけの失敗か（切断ではない）。値は winerror.h:
+    /// 5 ACCESS_DENIED / 86 INVALID_PASSWORD / 1219 SESSION_CREDENTIAL_CONFLICT / 1244 NOT_AUTHENTICATED /
+    /// 1326 LOGON_FAILURE / 1327 ACCOUNT_RESTRICTION / 1330 PASSWORD_EXPIRED / 1331 ACCOUNT_DISABLED /
+    /// 1385 LOGON_TYPE_NOT_GRANTED / 1909 ACCOUNT_LOCKED_OUT。</summary>
+    internal static bool IsAuthenticationError(int error) =>
+        error is 5 or 86 or 1219 or 1244 or 1326 or 1327 or 1330 or 1331 or 1385 or 1909;
+
+    private void LogAuthFailureOnce(VolumeSnapshot snapshot, int errorCode)
+    {
+        if (!snapshot.IsAuthFailed)
+        {
+            _authFailLogged.Remove(snapshot.DriveLetter);
+            return;
+        }
+
+        if (_authFailLogged.Add(snapshot.DriveLetter))
+        {
+            try
+            {
+                _log?.Invoke($"volume: {snapshot.DriveLetter} ({snapshot.NetworkPath}) は管理者セッションで認証できず容量を取得できません (Win32={errorCode})。切断の警告は出しません");
+            }
+            catch
+            {
+                // ログ失敗でサンプリングを止めない
+            }
+        }
+    }
+
+    /// <summary>UNC ルートへ直接問い合わせて、補ったネットワークドライブの容量を読む。例外は出さない。</summary>
+    private static VolumeReadResult ReadUncVolumeSafe(string letter, string remotePath)
+    {
+        try
+        {
+            string root = remotePath.TrimEnd('\\') + "\\";
+            if (GetDiskFreeSpaceExW(root, out _, out ulong total, out ulong free))
+            {
+                ulong used = total >= free ? total - free : 0;
+                string? fileSystem = null;
+                try
+                {
+                    var fsBuffer = new StringBuilder(261);
+                    if (GetVolumeInformationW(root, new StringBuilder(261), 261, out _, out _, out _, fsBuffer, (uint)fsBuffer.Capacity)
+                        && fsBuffer.Length > 0)
+                    {
+                        fileSystem = fsBuffer.ToString();
+                    }
+                }
+                catch
+                {
+                    // ファイルシステム名は任意
+                }
+
+                return new VolumeReadResult(new VolumeSnapshot
+                {
+                    DriveLetter = letter,
+                    FileSystem = fileSystem,
+                    Kind = VolumeKind.Network,
+                    NetworkPath = remotePath,
+                    TotalBytes = total,
+                    FreeBytes = free,
+                    UsedBytes = used,
+                    UsedPercent = total > 0 ? ClampPercent(100.0 * used / total) : 0.0,
+                    IsReady = true,
+                }, false);
+            }
+
+            int error = Marshal.GetLastPInvokeError();
+            var notReady = new VolumeSnapshot { DriveLetter = letter, Kind = VolumeKind.Network, NetworkPath = remotePath, IsReady = false };
+            if (IsAuthenticationError(error))
+            {
+                return new VolumeReadResult(notReady with { IsAuthFailed = true }, false, error);
+            }
+
+            return new VolumeReadResult(notReady, !IsExpectedNotReady(VolumeKind.Network, error), error);
+        }
+        catch (Exception ex)
+        {
+            return new VolumeReadResult(new VolumeSnapshot { DriveLetter = letter, Kind = VolumeKind.Network, NetworkPath = remotePath }, true, 0, ex.GetType());
+        }
     }
 
     /// <summary>Reads everything for one drive letter. Every failure path returns a non-null snapshot

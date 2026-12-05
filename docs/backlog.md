@@ -119,6 +119,12 @@
 - 影響: ストレージ行の温度や Busy 0% が暗色背景でほぼ黒色になり視認できない。警告解除後も Busy 0% が黄色/赤色のまま残る。バス種別の欠落や数値の重複が生じる。
 - 対応案: `AlertLevelToBrushConverter` で None 時に正常時 Brush（既定 `SidebarForegroundBrush`、または `NormalBrush` / ConverterParameter）を返すよう改修し、サブテキスト用 `AlertLevelToSubTextBrushConverter`（`SidebarSubTextBrush`）を追加。ストレージ見出し行の列幅をバス種別 60px（マージン 4px）、読み書き 34px（マージン 4px）、Busy 34px（マージン 4px）、温度 39px（マージン 2px）に再配分し、モデル名列（*、約 113px）に吸収させてクリップと重なりを解消。回帰テストおよびオフスクリーン描画検証を追加。
 
+### ~~B-25 管理者権限で動かすとネットワークドライブが表示されない~~ ✅ 対応済み（2026-12-05）
+- 対応: `RefreshCoreAsync` が `DriveInfo.GetDrives()` に無い文字を `HKCU\Network\<文字>` の `RemotePath` から補い、UNC ルート（末尾 `\`）へ `GetDiskFreeSpaceExW`（ファイルシステム名だけ `GetVolumeInformationW`）で直接問い合わせる。見えている文字は従来の経路のままで重複しない。補った分も `Task.Run` + `WhenAny` に乗せ、不通でも他を待たせない。レジストリ読み取りと UNC 読み取りは `ReadPersistentMappingsForTest` / `ReadUncVolumeForTest` で差し替え可能（ドライブ列挙を差し替えたテストは実レジストリを読まない）。`VolumeSnapshot.IsAuthFailed` を追加し、認証系の失敗（Win32 5 / 86 / 1219 / 1244 / 1326 / 1327 / 1330 / 1331 / 1385 / 1909、`winerror.h`）は切断の警告にせず容量を `—` 表示、`app.log` に失敗の開始時だけ 1 回記録する（回復後の再失敗でまた 1 回）。53・67・1231 など不通は既存どおり切断（`IsReady=false`）として警告する。レジストリ例外・空や不正な値は無視する。`B25ElevatedNetworkDriveTests` で検証。
+- 種別: 不具合 / 規模: M
+- 根拠: UAC の分割トークンにより、管理者のログオンセッションには通常権限で割り当てたネットワークドライブが見えない。`src/Monitor.Windows/Providers/VolumeProvider.cs:212`（対応前）の `RefreshCoreAsync` は `DriveInfo.GetDrives()` だけでドライブ文字を数えるため、通常権限なら出る Z:（`\\yuzu.local\...`）が管理者だと一覧に出ない。割り当ては再ログオン後も残るものとして `HKCU\Network\Z` に `RemotePath` で登録されている。`EnableLinkedConnections` は未設定で、Windows の設定は変えずにアプリ側で補うことにした。
+- 影響: 常用している管理者起動では、ネットワークドライブの容量表示と切断警告が働かない。
+
 ## P3
 
 ### B-09 SidebarViewModel が 1586 行の巨大クラス

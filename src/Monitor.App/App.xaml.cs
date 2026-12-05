@@ -101,7 +101,7 @@ public partial class App : Application
             new GpuProvider(NvidiaVendorSensors.TryCreate, static message => AppLog.Write(message)),
             new ProcessProvider(options.TopProcessCount),
             thermalProvider,
-            new VolumeProvider());
+            new VolumeProvider(static message => AppLog.Write(message)));
 
         // 温度・ファンは権限とハードウェアに強く依存し、取れないときの原因が画面からは分からない。
         // 「管理者で起動したのに温度が出ない」ときに、権限・プロバイダ・センサーのどこで

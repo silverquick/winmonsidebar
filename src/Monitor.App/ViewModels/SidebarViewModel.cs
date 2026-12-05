@@ -1102,7 +1102,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             if (v.Kind == VolumeKind.Network)
             {
                 if (IsUnavailable(MetricSources.Volumes)) continue;
-                level = MaxLevel(level, AlertEvaluator.NetworkDriveDisconnected(v.IsReady));
+                if (!v.IsAuthFailed) level = MaxLevel(level, AlertEvaluator.NetworkDriveDisconnected(v.IsReady));
             }
             else if (v.IsReady && v.TotalBytes > 0)
             {
@@ -1164,7 +1164,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         string capacityText = hasCapacity ? ByteFormatter.BytesPair(v.UsedBytes, v.TotalBytes) : "—";
         string tooltipText = BuildVolumeTooltip(v);
         AlertLevel alertLevel = kind == StorageRowKind.Network
-            ? AlertEvaluator.NetworkDriveDisconnected(v.IsReady)
+            ? (v.IsAuthFailed ? AlertLevel.None : AlertEvaluator.NetworkDriveDisconnected(v.IsReady))
             : (hasCapacity ? AlertEvaluator.DriveCapacity(usedPercent, v.FreeBytes) : AlertLevel.None);
 
         row.UpdateAsVolume(
