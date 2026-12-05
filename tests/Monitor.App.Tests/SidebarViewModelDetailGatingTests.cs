@@ -1044,7 +1044,7 @@ public sealed class SidebarViewModelDetailGatingTests
 
     private static VolumeSnapshot NetworkZ(bool isReady, bool isAuthFailed) => new()
     {
-        DriveLetter = "Z:", Kind = VolumeKind.Network, NetworkPath = @"\yuzu.local\share",
+        DriveLetter = "Z:", Kind = VolumeKind.Network, NetworkPath = @"\\yuzu.local\share",
         IsReady = isReady, IsAuthFailed = isAuthFailed,
         TotalBytes = isReady ? 1000UL : 0UL, UsedBytes = isReady ? 250UL : 0UL, FreeBytes = isReady ? 750UL : 0UL, UsedPercent = isReady ? 25.0 : 0.0,
     };
