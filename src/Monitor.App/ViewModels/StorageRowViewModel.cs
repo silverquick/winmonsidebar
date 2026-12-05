@@ -45,7 +45,9 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     private bool _isTemperaturePulseSuppressed;
     // 取得不能（MarkDiskUnavailable / MarkVolumeUnavailable）の直後の最初の更新。その更新ではレベルが上がっても
     // 発報とみなさない（復帰を新しい警告として光らせない）。
-    private bool _recoveringFromUnavailable;
+    private bool _recoveringFromUnavailable = true; // 行の最初の更新は、すでにある警告を初めて見るだけなので発報としない
+    // 温度が取れていなかった（個別の欠測）あとの更新。温度の警告が戻っても発報としない。
+    private bool _temperatureWasUnknown = true;
     private bool _isReadZero;
     private bool _isWriteZero;
     private bool _isBusyZero;
@@ -272,15 +274,20 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         AlertLevel alertLevel,
         AlertLevel busyAlertLevel = AlertLevel.None,
         AlertLevel temperatureAlertLevel = AlertLevel.None,
-        bool isBusyAlertHolding = false)
+        bool isBusyAlertHolding = false,
+        bool temperatureKnown = true)
     {
         // パルスの抑止はレベルより先に更新する（同じ更新でレベルが上がるとき、新しい抑止の状態で判断するため）。
         bool recovering = _recoveringFromUnavailable;
         _recoveringFromUnavailable = false;
         bool holding = isBusyAlertHolding && busyAlertLevel != AlertLevel.None;
-        IsMarkerPulseSuppressed = recovering || (holding && temperatureAlertLevel < alertLevel);
+        bool temperatureRecovering = recovering || _temperatureWasUnknown;
+        _temperatureWasUnknown = !temperatureKnown;
+        IsMarkerPulseSuppressed = recovering
+            || (holding && temperatureAlertLevel < alertLevel)
+            || (temperatureRecovering && temperatureAlertLevel == alertLevel && busyAlertLevel < alertLevel);
         IsBusyPulseSuppressed = recovering || holding;
-        IsTemperaturePulseSuppressed = recovering;
+        IsTemperaturePulseSuppressed = temperatureRecovering;
         Kind = StorageRowKind.Disk;
         ModelText = modelText;
         BusTypeText = busTypeText;

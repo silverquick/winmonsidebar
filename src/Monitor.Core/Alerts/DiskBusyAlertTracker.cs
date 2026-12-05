@@ -129,6 +129,16 @@ public sealed class DiskBusyAlertTracker
         }
     }
 
+    private void DropAllDistributions()
+    {
+        foreach ((int driveNumber, BusyDistribution distribution) in _distributions)
+        {
+            QueueDistributionLine(driveNumber, distribution);
+        }
+
+        _distributions.Clear();
+    }
+
     private void QueueDistributionLine(int driveNumber, BusyDistribution distribution)
     {
         if (!distribution.HasData)
@@ -146,7 +156,9 @@ public sealed class DiskBusyAlertTracker
     {
         if (snapshot.Devices.Count == 0)
         {
+            // 正常な空の一覧: すべてのディスクが消えた。集計済みの分を書き出し、状態を捨てる。
             _states.Clear();
+            DropAllDistributions();
             return snapshot;
         }
 
@@ -176,6 +188,22 @@ public sealed class DiskBusyAlertTracker
         foreach (int key in _removedKeysBuffer)
         {
             _states.Remove(key);
+        }
+
+        // 1 サンプルでも一覧から消えたディスクは、状態と分布を捨てる（番号が再利用されたら別の機器として数え直す）。
+        _removedKeysBuffer.Clear();
+        foreach (int key in _distributions.Keys)
+        {
+            if (!_activeDriveNumbersBuffer.Contains(key))
+            {
+                _removedKeysBuffer.Add(key);
+            }
+        }
+
+        foreach (int key in _removedKeysBuffer)
+        {
+            QueueDistributionLine(key, _distributions[key]);
+            _distributions.Remove(key);
         }
 
         DiskDeviceSnapshot[]? updatedDevices = null;
@@ -248,7 +276,13 @@ public sealed class DiskBusyAlertTracker
             elapsed = TimeSpan.Zero;
         }
 
-        if (_distributionLog is not null && device.IsBusyMeasured && !isGap && _measuredInterval > TimeSpan.Zero && _measuredInterval <= _maxSampleGap)
+        if (!device.IsBusyMeasured)
+        {
+            // Busy% が欠測した秒は、解除の時間も分布も延長の回数も進めない（実測のないまま解除や延長を判断しない）。
+            return state.CurrentLevel;
+        }
+
+        if (_distributionLog is not null && !isGap && _measuredInterval > TimeSpan.Zero && _measuredInterval <= _maxSampleGap)
         {
             if (!_distributions.TryGetValue(device.PhysicalDriveNumber, out BusyDistribution? distribution))
             {

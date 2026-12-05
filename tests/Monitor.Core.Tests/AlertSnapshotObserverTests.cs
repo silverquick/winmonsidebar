@@ -9,104 +9,95 @@ public sealed class AlertSnapshotObserverTests
 {
     private static MetricsSnapshot Snapshot(
         double? cpuTemp = 50, MetricSources unavailable = MetricSources.None, ThermalSnapshot? thermal = null,
-        DiskSnapshot? disk = null, IReadOnlyList<VolumeSnapshot>? volumes = null, ulong committed = 10, ulong limit = 100) =>
+        DiskSnapshot? disk = null, IReadOnlyList<VolumeSnapshot>? volumes = null, GpuSnapshot? gpu = null) =>
         MetricsSnapshot.Empty with
         {
             Cpu = CpuSnapshot.Empty with { PackageTemperatureC = cpuTemp },
-            Memory = MemorySnapshot.Empty with { CommittedBytes = committed, CommitLimitBytes = limit },
             Thermal = thermal ?? ThermalSnapshot.Empty,
             Disk = disk ?? DiskSnapshot.Empty,
             Volumes = volumes ?? Array.Empty<VolumeSnapshot>(),
+            Gpu = gpu ?? GpuSnapshot.Empty,
             UnavailableSources = unavailable,
         };
 
-    [TestMethod]
-    public void RecordsEveryPublishedTransition_IndependentOfAnyUiTimer()
+    private static List<string> Run(params MetricsSnapshot[] snapshots)
     {
+        var observer = new AlertSnapshotObserver();
         var lines = new List<string>();
-        var observer = new AlertSnapshotObserver(lines.Add);
-        observer.Observe(Snapshot(cpuTemp: 50));
-        observer.Observe(Snapshot(cpuTemp: 110));
-        observer.Observe(Snapshot(cpuTemp: 111));
-        observer.Observe(Snapshot(cpuTemp: 50));
-        Assert.HasCount(2, lines, "発報と解除の両方を、公開ごとに拾う");
+        foreach (MetricsSnapshot s in snapshots)
+        {
+            lines.AddRange(observer.Observe(s) ?? []);
+        }
+
+        return lines;
+    }
+
+    private static GpuSnapshot Gpu(double? core, double? hotspot) =>
+        GpuSnapshot.Empty with { Adapters = [GpuAdapterSnapshot.Empty with { TemperatureC = core, HotspotTemperatureC = hotspot }] };
+
+    [TestMethod]
+    public void RecordsSectionTransitions_AtPublishGranularity()
+    {
+        List<string> lines = Run(Snapshot(50), Snapshot(110), Snapshot(111), Snapshot(50));
+        Assert.HasCount(2, lines);
         StringAssert.Contains(lines[0], "発報 CPU");
         StringAssert.Contains(lines[1], "解除 CPU");
     }
 
+    /// <summary>指摘 2: マザーボード温度を持たない構成でも、ファンが回れば冷却異常を解除できる。GPU もコアだけで解除できる。</summary>
     [TestMethod]
-    public void UnavailableSources_DoNotProduceFalseClearOrReAlert()
+    public void NonexistentSensors_AreTreatedAsNone_SoSectionsCanClear()
     {
-        var lines = new List<string>();
-        var observer = new AlertSnapshotObserver(lines.Add);
-        // CPU 温度は Thermal 由来（CpuSnapshot 側は null）。
+        var fault = ThermalSnapshot.Empty with { CpuPackageTemperatureC = 90, MotherboardTemperatureC = null, Fans = [new SensorReading("F", 0)] };
+        var spinning = fault with { Fans = [new SensorReading("F", 1000)] };
+        List<string> thermal = Run(Snapshot(thermal: fault), Snapshot(thermal: spinning));
+        Assert.HasCount(2, thermal.Where(l => l.Contains("Thermal", StringComparison.Ordinal)).ToList());
+        StringAssert.Contains(thermal.Last(l => l.Contains("Thermal", StringComparison.Ordinal)), "解除 Thermal");
+
+        List<string> gpu = Run(Snapshot(gpu: Gpu(100, null)), Snapshot(gpu: Gpu(55, null)));
+        Assert.HasCount(2, gpu);
+        StringAssert.Contains(gpu[1], "解除 GPU");
+    }
+
+    [TestMethod]
+    public void UnavailableSources_KeepThePreviousLevel_ButStillAllowAnEscalation()
+    {
         var thermal = ThermalSnapshot.Empty with { CpuPackageTemperatureC = 96 };
-        observer.Observe(Snapshot(cpuTemp: null, thermal: thermal));
-        observer.Observe(Snapshot(cpuTemp: null, thermal: thermal, unavailable: MetricSources.Thermal));
-        observer.Observe(Snapshot(cpuTemp: null, thermal: thermal));
-        Assert.HasCount(1, lines);
+        List<string> lines = Run(
+            Snapshot(cpuTemp: null, thermal: thermal),
+            Snapshot(cpuTemp: null, thermal: thermal, unavailable: MetricSources.Thermal),
+            Snapshot(cpuTemp: null, thermal: thermal));
+        Assert.HasCount(1, lines, "取得不能の間の偽の解除と、復帰での再発報を記録しない");
+
+        var diskCritical = new DiskSnapshot { Devices = [new DiskDeviceSnapshot { PhysicalDriveNumber = 0, Model = "M", TemperatureC = 100 }] };
+        List<string> storage = Run(Snapshot(disk: diskCritical, unavailable: MetricSources.Volumes));
+        Assert.HasCount(1, storage, "ほかの計測が取得不能でも、取れている計測の発報は記録する");
+        StringAssert.Contains(storage[0], "disk #0 temperature (M) 100°C");
     }
 
     [TestMethod]
-    public void ReusedDiskNumber_IsRecordedAsANewDevice()
+    public void Storage_ReportsTheHighestLevelCause_AndNetworkAuthFailureKeepsTheLevel()
     {
-        var lines = new List<string>();
-        var observer = new AlertSnapshotObserver(lines.Add);
-        DiskSnapshot Disk(string model, double temp) => new()
-        {
-            Devices = [new DiskDeviceSnapshot { PhysicalDriveNumber = 2, Model = model, BusType = "USB", CapacityBytes = 1000, TemperatureC = temp }],
-        };
-
-        observer.Observe(Snapshot(disk: Disk("USB A", 100)));
-        observer.Observe(Snapshot(disk: DiskSnapshot.Empty));
-        observer.Observe(Snapshot(disk: Disk("USB B", 100)));
-        Assert.AreEqual(2, lines.Count(l => l.Contains("発報 Storage disk #2 temperature", StringComparison.Ordinal)));
-    }
-
-    [TestMethod]
-    public void NetworkAuthFailure_KeepsThePreviousLevel()
-    {
-        var lines = new List<string>();
-        var observer = new AlertSnapshotObserver(lines.Add);
         VolumeSnapshot[] Volumes(bool ready, bool authFailed) =>
             [new VolumeSnapshot { DriveLetter = "Z:", Kind = VolumeKind.Network, NetworkPath = @"\\nas\share", IsReady = ready, IsAuthFailed = authFailed }];
-
-        observer.Observe(Snapshot(volumes: Volumes(false, false)));
-        observer.Observe(Snapshot(volumes: Volumes(false, true)));
-        observer.Observe(Snapshot(volumes: Volumes(false, false)));
-        Assert.HasCount(1, lines);
-        observer.Observe(Snapshot(volumes: Volumes(true, false)));
-        StringAssert.Contains(lines[1], "解除 Storage network drive Z:");
-    }
-
-    [TestMethod]
-    public void CoolingFault_LogsTheSensorThatCausedIt()
-    {
-        var lines = new List<string>();
-        var observer = new AlertSnapshotObserver(lines.Add);
-        var thermal = ThermalSnapshot.Empty with
-        {
-            CpuPackageTemperatureC = 40,
-            MotherboardTemperatureC = 90,
-            Fans = [new SensorReading("Fan #1", 0)],
-        };
-        observer.Observe(Snapshot(thermal: thermal));
-        Assert.HasCount(1, lines);
-        StringAssert.Contains(lines[0], "value=90°C");
-        StringAssert.Contains(lines[0], "motherboard");
+        // 認証系エラー（切断と確定できない）の間は、警告の対象にならず、レベルは下がらない。
+        List<string> lines = Run(
+            Snapshot(volumes: Volumes(false, false)), Snapshot(volumes: Volumes(false, true)), Snapshot(volumes: Volumes(false, false)),
+            Snapshot(volumes: Volumes(true, false)));
+        Assert.HasCount(2, lines.Where(l => l.Contains("Storage", StringComparison.Ordinal)).ToList());
+        StringAssert.Contains(lines[0], "network drive Z: disconnected");
     }
 
     [TestMethod]
     public void SteadyState_DoesNotAllocate()
     {
-        var observer = new AlertSnapshotObserver(static _ => { });
+        var observer = new AlertSnapshotObserver();
         MetricsSnapshot snapshot = Snapshot(
             disk: new DiskSnapshot { Devices = [new DiskDeviceSnapshot { PhysicalDriveNumber = 0, Model = "M", TemperatureC = 40 }] },
             volumes: [new VolumeSnapshot { DriveLetter = "C:", IsReady = true, TotalBytes = 100, FreeBytes = 90, UsedPercent = 10 }]);
         for (int i = 0; i < 100; i++) observer.Observe(snapshot);
         long before = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < 10_000; i++) observer.Observe(snapshot);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        Assert.AreEqual(0, allocated, "警告が変わらない間は確保しない");
+        Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before, "警告が変わらない間は確保しない");
     }
 }

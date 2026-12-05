@@ -62,13 +62,21 @@ public sealed class SidebarViewModelDetailGatingTests
 
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(2), UnavailableSources = MetricSources.Disk });
         vm.ApplyLatestSnapshot();
-        Assert.IsTrue(vm.StoragePulseSuppressed, "取得不能の間");
+        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel, "ディスクが取得不能の間は警告がない");
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(3) });
         vm.ApplyLatestSnapshot();
         Assert.IsTrue(vm.StoragePulseSuppressed, "復帰の最初の更新");
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(4) });
         vm.ApplyLatestSnapshot();
         Assert.IsFalse(vm.StoragePulseSuppressed);
+
+        // 指摘 5: 別の計測（Thermal）が取得不能でも、正常な Busy の発報でパルスできる。
+        hub.PublishSnapshotForTest(CreateSampleSnapshot(diskBusy: 10) with { Timestamp = busyActive.Timestamp.AddSeconds(5), UnavailableSources = MetricSources.Thermal });
+        vm.ApplyLatestSnapshot();
+        hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(6), UnavailableSources = MetricSources.Thermal });
+        vm.ApplyLatestSnapshot();
+        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
+        Assert.IsFalse(vm.StoragePulseSuppressed, "Thermal の取得不能は Busy の発報の抑止にならない");
     }
 
     [STATestMethod]

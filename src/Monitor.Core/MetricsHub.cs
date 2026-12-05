@@ -64,6 +64,7 @@ public sealed class MetricsHub : IAsyncDisposable
     private readonly object _snapshotLock = new();
     private readonly DiskBusyAlertTracker _diskAlertTracker;
     private readonly AlertSnapshotObserver? _alertObserver;
+    private readonly object _alertWriteGate = new();
     private readonly FailureTracker _alertObserverFailures;
     private TimeSpan _diskElapsedSinceSuccess;
     private DiskSnapshot _lastSuccessfulDisk = DiskSnapshot.Empty;
@@ -112,7 +113,7 @@ public sealed class MetricsHub : IAsyncDisposable
         // B-28: Busy% の分布（1 時間ごと・終了時）を診断ログへ出す。出力先が無ければ採取しない。
         _diskAlertTracker = new DiskBusyAlertTracker(
             distributionLog: options.Log is null ? null : message => LogSafe(message, null));
-        _alertObserver = options.AlertLog is null ? null : new AlertSnapshotObserver(options.AlertLog);
+        _alertObserver = options.AlertLog is null ? null : new AlertSnapshotObserver();
         _cpu = cpu;
         _memory = memory;
         _disk = disk;
@@ -200,35 +201,45 @@ public sealed class MetricsHub : IAsyncDisposable
         var stopwatch = Stopwatch.StartNew();
         using var timer = new PeriodicTimer(_options.FastInterval);
 
-        while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+        try
         {
-            // ループ本体の例外でレーンが静かに止まらないよう、待機以外はすべて try の内側で行う。
-            try
+            while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
             {
-                LaneIterationHookForTest?.Invoke("fast");
+                // ループ本体の例外でレーンが静かに止まらないよう、待機以外はすべて try の内側で行う。
+                try
+                {
+                    LaneIterationHookForTest?.Invoke("fast");
 
-                TimeSpan elapsed = stopwatch.Elapsed;
-                stopwatch.Restart();
+                    TimeSpan elapsed = stopwatch.Elapsed;
+                    stopwatch.Restart();
 
-                CpuSnapshot cpu = SampleSafe(_cpu, _cpuFailures, elapsed, _lastCpu);
-                MemorySnapshot memory = SampleSafe(_memory, _memoryFailures, elapsed, _lastMemory);
-                DiskSnapshot disk = SampleDisk(elapsed);
-                NetworkSnapshot network = SampleSafe(_network, _networkFailures, elapsed, _lastNetwork);
-                GpuSnapshot gpu = SampleSafe(_gpu, _gpuFailures, elapsed, _lastGpu);
+                    CpuSnapshot cpu = SampleSafe(_cpu, _cpuFailures, elapsed, _lastCpu);
+                    MemorySnapshot memory = SampleSafe(_memory, _memoryFailures, elapsed, _lastMemory);
+                    DiskSnapshot disk = SampleDisk(elapsed);
+                    NetworkSnapshot network = SampleSafe(_network, _networkFailures, elapsed, _lastNetwork);
+                    GpuSnapshot gpu = SampleSafe(_gpu, _gpuFailures, elapsed, _lastGpu);
 
-                Publish(cpu: cpu, memory: memory, disk: disk, network: network, gpu: gpu, appendHistory: true,
-                    updatedSources: MetricSources.Fast,
-                    unavailableSources: Unavailable(_cpuFailures, MetricSources.Cpu)
-                        | Unavailable(_memoryFailures, MetricSources.Memory)
-                        | Unavailable(_diskFailures, MetricSources.Disk)
-                        | Unavailable(_networkFailures, MetricSources.Network)
-                        | Unavailable(_gpuFailures, MetricSources.Gpu));
-                _fastLaneFailures.RecordSuccess();
+                    Publish(cpu: cpu, memory: memory, disk: disk, network: network, gpu: gpu, appendHistory: true,
+                        updatedSources: MetricSources.Fast,
+                        unavailableSources: Unavailable(_cpuFailures, MetricSources.Cpu)
+                            | Unavailable(_memoryFailures, MetricSources.Memory)
+                            | Unavailable(_diskFailures, MetricSources.Disk)
+                            | Unavailable(_networkFailures, MetricSources.Network)
+                            | Unavailable(_gpuFailures, MetricSources.Gpu));
+                    _fastLaneFailures.RecordSuccess();
+                }
+                catch (Exception ex) when (!IsCancellation(ex, token))
+                {
+                    _fastLaneFailures.RecordFailure(ex);
+                }
             }
-            catch (Exception ex) when (!IsCancellation(ex, token))
-            {
-                _fastLaneFailures.RecordFailure(ex);
-            }
+        }
+        finally
+        {
+            // 終了時: このレーンの最後のサンプルを取り込んだあとで、Busy% の分布を書き出す（B-28）。
+            // 他のレーンの終了は待たない。
+            try { _diskAlertTracker.FlushDistribution(); }
+            catch (Exception ex) { LogSafe("MetricsHub: Busy の分布の書き出しに失敗しました", ex); }
         }
     }
 
@@ -359,6 +370,8 @@ public sealed class MetricsHub : IAsyncDisposable
         MetricSources unavailableSources = MetricSources.None)
     {
         MetricsSnapshot snapshot;
+        string[]? alertLines = null;
+        bool alertGateTaken = false;
         lock (_snapshotLock)
         {
             _unavailableSources = (_unavailableSources & ~updatedSources) | unavailableSources;
@@ -387,19 +400,42 @@ public sealed class MetricsHub : IAsyncDisposable
             {
                 History.Append(snapshot);
             }
+
+            if (_alertObserver is not null)
+            {
+                // 警告の遷移は、公開を確定するこのロックの中で、合成した結果から判定する（B-13）。複数のレーンが
+                // 並行して公開しても、判定は公開の順に 1 つずつ行われる。ログの書き込み（I/O）はロックの外で行うが、
+                // 書き込みの順も判定の順に揃えるため、書き込み用のロックはここで先に取ってから受け渡す。
+                try
+                {
+                    alertLines = _alertObserver.Observe(snapshot);
+                    _alertObserverFailures.RecordSuccess();
+                }
+                catch (Exception ex)
+                {
+                    _alertObserverFailures.RecordFailure(ex);
+                }
+
+                if (alertLines is not null)
+                {
+                    System.Threading.Monitor.Enter(_alertWriteGate, ref alertGateTaken);
+                }
+            }
         }
 
-        if (_alertObserver is not null)
+        if (alertGateTaken)
         {
-            // 画面の更新（遅れ得る）ではなく、サンプルの公開ごとに警告の遷移を記録する（B-13）。
             try
             {
-                _alertObserver.Observe(snapshot);
-                _alertObserverFailures.RecordSuccess();
+                foreach (string line in alertLines!)
+                {
+                    try { _options.AlertLog!(line); }
+                    catch { /* ログの失敗でサンプリングを止めない。 */ }
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                _alertObserverFailures.RecordFailure(ex);
+                System.Threading.Monitor.Exit(_alertWriteGate);
             }
         }
 

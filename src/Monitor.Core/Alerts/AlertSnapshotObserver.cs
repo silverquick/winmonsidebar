@@ -3,38 +3,42 @@ using Monitor.Core.Models;
 namespace Monitor.Core.Alerts;
 
 /// <summary>
-/// 公開されたスナップショットごとに全警告を評価し、遷移（発報・昇格・降格・解除）を <see cref="AlertTransitionLog"/> へ
-/// 記録する（B-13）。UI の更新（遅れ得る）ではなくサンプルの経路から呼ぶので、UI の更新の間の発報・解除を取りこぼさない。
-/// 同じレベルの間は何も確保しない（添字で走査し、キーは struct）。個別の計測が取得不能の間は、その対象の前のレベルを
-/// 保ち、取得不能そのものを解除や再発報として記録しない。複数のレーンから呼ばれるので内部で排他する。
+/// 公開されたスナップショット（各レーンの最新の値を合成した結果）から、セクション単位の警告レベルを評価し、遷移を
+/// <see cref="AlertTransitionLog"/> で 1 行にする（B-13）。評価と記録は 1 か所で、ロック 1 つの下で行う。
+/// 呼び出し側（<see cref="MetricsHub"/>）は、スナップショットを確定するロックの中から呼ぶので、公開の順と観測の順は
+/// 一致する。取得不能（<see cref="MetricSources"/>）のあいだは、そのセクションの前のレベルを保つ。
+/// 同じレベルの間は何も確保しない（添字で走査し、原因は値型）。
 /// </summary>
 public sealed class AlertSnapshotObserver
 {
-    private readonly AlertTransitionLog _log;
+    private readonly AlertTransitionLog _log = new();
+    private readonly List<string> _lines = new();
     private readonly object _gate = new();
 
-    public AlertSnapshotObserver(Action<string> write)
-    {
-        _log = new AlertTransitionLog(write);
-    }
-
-    public void Observe(MetricsSnapshot snapshot)
+    /// <summary>スナップショットを評価し、遷移があれば記録する 1 行ずつの文字列を返す（無ければ null）。</summary>
+    public string[]? Observe(MetricsSnapshot snapshot)
     {
         lock (_gate)
         {
+            _lines.Clear();
             ObserveCpu(snapshot);
             ObserveGpu(snapshot);
             ObserveMemory(snapshot);
             ObserveThermal(snapshot);
-            ObserveDisks(snapshot);
-            ObserveVolumes(snapshot);
+            ObserveStorage(snapshot);
+            return _lines.Count == 0 ? null : _lines.ToArray();
+        }
+    }
+
+    private void Add(string? line)
+    {
+        if (line is not null)
+        {
+            _lines.Add(line);
         }
     }
 
     private static bool IsUnavailable(MetricsSnapshot s, MetricSources source) => (s.UnavailableSources & source) != 0;
-
-    private static ThermalSnapshot ThermalOf(MetricsSnapshot s) =>
-        IsUnavailable(s, MetricSources.Thermal) ? ThermalSnapshot.Empty : s.Thermal;
 
     private void ObserveCpu(MetricsSnapshot s)
     {
@@ -43,11 +47,12 @@ public sealed class AlertSnapshotObserver
             return;
         }
 
-        double? temperature = s.Cpu.PackageTemperatureC ?? ThermalOf(s).CpuPackageTemperatureC;
-        if (temperature is double value)
-        {
-            _log.Observe(AlertSource.Cpu, 0, null, default, AlertEvaluator.CpuTemperature(value), true, value, "°C");
-        }
+        // CPU 温度は Thermal（LHM）由来のことが多い。Thermal が取得不能で CPU 側にも値が無いときは判定できない。
+        bool thermalUnavailable = IsUnavailable(s, MetricSources.Thermal);
+        double? temperature = s.Cpu.PackageTemperatureC ?? (thermalUnavailable ? null : s.Thermal.CpuPackageTemperatureC);
+        Add(_log.Update(
+            AlertSection.Cpu, AlertEvaluator.CpuTemperature(temperature), s.Cpu.PackageTemperatureC is not null || !thermalUnavailable,
+            new AlertCause(AlertCauseKind.CpuTemperature, 0, null, temperature ?? double.NaN)));
     }
 
     private void ObserveGpu(MetricsSnapshot s)
@@ -58,20 +63,15 @@ public sealed class AlertSnapshotObserver
         }
 
         GpuAdapterSnapshot adapter = s.Gpu.Adapters.Count > 0 ? s.Gpu.Adapters[0] : GpuAdapterSnapshot.Empty;
-        double? core = adapter.TemperatureC;
-        double? hotspot = adapter.HotspotTemperatureC;
-        if (core is null && hotspot is null)
-        {
-            return;
-        }
-
-        AlertLevel coreLevel = AlertEvaluator.GpuCoreTemperature(core);
-        AlertLevel hotspotLevel = AlertEvaluator.GpuHotspotTemperature(hotspot);
-        bool useHotspot = hotspot is not null && (core is null || hotspotLevel > coreLevel);
-        _log.Observe(
-            AlertSource.Gpu, 0, null, default, coreLevel >= hotspotLevel ? coreLevel : hotspotLevel,
-            core is not null && hotspot is not null,
-            (useHotspot ? hotspot : core) ?? double.NaN, "°C", useHotspot ? "hotspot" : "core");
+        AlertLevel core = AlertEvaluator.GpuCoreTemperature(adapter.TemperatureC);
+        AlertLevel hotspot = AlertEvaluator.GpuHotspotTemperature(adapter.HotspotTemperatureC);
+        // 機種によって持たない温度（ホットスポットなど）は None として扱う。取得できている値だけで判定する。
+        bool useHotspot = hotspot > core;
+        Add(_log.Update(
+            AlertSection.Gpu, useHotspot ? hotspot : core, true,
+            useHotspot
+                ? new AlertCause(AlertCauseKind.GpuHotspotTemperature, 0, null, adapter.HotspotTemperatureC ?? double.NaN)
+                : new AlertCause(AlertCauseKind.GpuCoreTemperature, 0, null, adapter.TemperatureC ?? double.NaN)));
     }
 
     private void ObserveMemory(MetricsSnapshot s)
@@ -81,10 +81,9 @@ public sealed class AlertSnapshotObserver
             return;
         }
 
-        _log.Observe(
-            AlertSource.Memory, 0, null, default,
-            AlertEvaluator.MemoryCommit(s.Memory.CommittedBytes, s.Memory.CommitLimitBytes), true,
-            (double)s.Memory.CommittedBytes / s.Memory.CommitLimitBytes * 100.0, "%");
+        Add(_log.Update(
+            AlertSection.Memory, AlertEvaluator.MemoryCommit(s.Memory.CommittedBytes, s.Memory.CommitLimitBytes), true,
+            new AlertCause(AlertCauseKind.MemoryCommit, 0, null, (double)s.Memory.CommittedBytes / s.Memory.CommitLimitBytes * 100.0)));
     }
 
     private void ObserveThermal(MetricsSnapshot s)
@@ -97,66 +96,78 @@ public sealed class AlertSnapshotObserver
         ThermalSnapshot t = s.Thermal;
         double? cpu = t.CpuPackageTemperatureC;
         double? board = t.MotherboardTemperatureC;
+        // マザーボード温度を持たない構成は None として扱い、ファンの回転など現在の値だけで解除を確定できる。
+        AlertLevel level = AlertEvaluator.CoolingFault(cpu, board, t.Fans);
         bool cpuHot = cpu is double c && c >= AlertThresholds.CpuTempCautionC;
-        bool boardHot = board is double b && b >= AlertThresholds.MotherboardTempCautionC;
-        // 発報の理由になったセンサーの値を出す（どちらも高温でなければ、取れている方）。
-        double value = cpuHot ? cpu!.Value : boardHot ? board!.Value : cpu ?? board ?? double.NaN;
-        string detail = cpuHot ? "cooling fault: CPU" : boardHot ? "cooling fault: motherboard" : "cooling fault";
-        _log.Observe(
-            AlertSource.Thermal, 0, null, default, AlertEvaluator.CoolingFault(cpu, board, t.Fans),
-            t.Fans.Count > 0 && cpu is not null && board is not null, value, "°C", detail);
+        Add(_log.Update(
+            AlertSection.Thermal, level, true,
+            cpuHot
+                ? new AlertCause(AlertCauseKind.CoolingFaultCpu, 0, null, cpu!.Value)
+                : new AlertCause(AlertCauseKind.CoolingFaultMotherboard, 0, null, board ?? double.NaN)));
     }
 
-    private void ObserveDisks(MetricsSnapshot s)
+    private void ObserveStorage(MetricsSnapshot s)
     {
-        if (IsUnavailable(s, MetricSources.Disk))
-        {
-            return;
-        }
+        bool diskUnavailable = IsUnavailable(s, MetricSources.Disk);
+        bool volumesUnavailable = IsUnavailable(s, MetricSources.Volumes);
+        bool thermalUnavailable = IsUnavailable(s, MetricSources.Thermal);
+        ThermalSnapshot thermal = thermalUnavailable ? ThermalSnapshot.Empty : s.Thermal;
+        AlertLevel best = AlertLevel.None;
+        AlertCause cause = default;
+        bool networkUnknown = false;
 
-        ThermalSnapshot thermal = ThermalOf(s);
-        IReadOnlyList<DiskDeviceSnapshot> devices = s.Disk.Devices;
-        for (int i = 0; i < devices.Count; i++)
+        if (!diskUnavailable)
         {
-            DiskDeviceSnapshot d = devices[i];
-            var identity = new AlertIdentity(d.Model, d.BusType, d.CapacityBytes);
-            double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
-            _log.Observe(
-                AlertSource.DiskTemperature, d.PhysicalDriveNumber, null, identity,
-                AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd),
-                temperature is not null, temperature ?? double.NaN, "°C", d.Model);
-            _log.Observe(
-                AlertSource.DiskBusy, d.PhysicalDriveNumber, null, identity, d.BusyAlertLevel, true,
-                d.BusyPercent, "%", d.Model);
-        }
-    }
-
-    private void ObserveVolumes(MetricsSnapshot s)
-    {
-        if (IsUnavailable(s, MetricSources.Volumes))
-        {
-            return;
-        }
-
-        IReadOnlyList<VolumeSnapshot> volumes = s.Volumes;
-        for (int i = 0; i < volumes.Count; i++)
-        {
-            VolumeSnapshot v = volumes[i];
-            if (v.Kind == VolumeKind.Network)
+            IReadOnlyList<DiskDeviceSnapshot> devices = s.Disk.Devices;
+            for (int i = 0; i < devices.Count; i++)
             {
-                // 認証系エラー・容量取得不能は切断と確定できない。取得不能の間は前のレベルを保つ。
-                bool known = !v.IsAuthFailed;
-                _log.Observe(
-                    AlertSource.NetworkDrive, 0, v.DriveLetter, new AlertIdentity(v.NetworkPath, null, 0),
-                    known ? AlertEvaluator.NetworkDriveDisconnected(v.IsReady) : AlertLevel.None, known,
-                    double.NaN, "", v.IsReady ? "connected" : "disconnected");
-            }
-            else if (v.IsReady && v.TotalBytes > 0)
-            {
-                _log.Observe(
-                    AlertSource.VolumeCapacity, 0, v.DriveLetter, new AlertIdentity(v.Label, v.FileSystem, v.TotalBytes),
-                    AlertEvaluator.DriveCapacity(v.UsedPercent, v.FreeBytes), true, v.UsedPercent, "%");
+                DiskDeviceSnapshot d = devices[i];
+                double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
+                AlertLevel temperatureLevel = AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd);
+                if (temperatureLevel > best)
+                {
+                    best = temperatureLevel;
+                    cause = new AlertCause(AlertCauseKind.DiskTemperature, d.PhysicalDriveNumber, d.Model, temperature ?? double.NaN);
+                }
+
+                if (d.BusyAlertLevel > best)
+                {
+                    best = d.BusyAlertLevel;
+                    cause = new AlertCause(AlertCauseKind.DiskBusy, d.PhysicalDriveNumber, d.Model, d.BusyPercent);
+                }
             }
         }
+
+        if (!volumesUnavailable)
+        {
+            IReadOnlyList<VolumeSnapshot> volumes = s.Volumes;
+            for (int i = 0; i < volumes.Count; i++)
+            {
+                VolumeSnapshot v = volumes[i];
+                if (v.Kind == VolumeKind.Network)
+                {
+                    // 認証系エラー・容量取得不能は切断と確定できないので、警告の対象にしない。
+                    networkUnknown |= v.IsAuthFailed;
+                    AlertLevel level = v.IsAuthFailed ? AlertLevel.None : AlertEvaluator.NetworkDriveDisconnected(v.IsReady);
+                    if (level > best)
+                    {
+                        best = level;
+                        cause = new AlertCause(AlertCauseKind.NetworkDrive, 0, v.DriveLetter, double.NaN);
+                    }
+                }
+                else if (v.IsReady && v.TotalBytes > 0)
+                {
+                    AlertLevel level = AlertEvaluator.DriveCapacity(v.UsedPercent, v.FreeBytes);
+                    if (level > best)
+                    {
+                        best = level;
+                        cause = new AlertCause(AlertCauseKind.VolumeCapacity, 0, v.DriveLetter, v.UsedPercent);
+                    }
+                }
+            }
+        }
+
+        // 一部の計測が取得不能のあいだは、取れている値でレベルが上がる場合だけ確定し、下がる場合は前のレベルを保つ。
+        Add(_log.Update(AlertSection.Storage, best, !diskUnavailable && !volumesUnavailable && !thermalUnavailable && !networkUnknown, cause));
     }
 }

@@ -499,6 +499,37 @@ public sealed class StorageDiskRowAlertStyleTests
         Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CautionStoryboard, busyBadge));
     }
 
+    /// <summary>指摘 7: 個別の温度だけが欠測（—）して戻っても、発報としてパルスしない。行の最初の更新（初回実測）もパルスしない。</summary>
+    [STATestMethod]
+    public void Pulse_TemperatureDropoutAndFirstMeasurement_AreNotAlerts()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        var row = new StorageRowViewModel("#0");
+        Border temperatureBadge = Styled<Border>(resources, "StorageTemperatureBadgeStyle", row);
+        Rectangle marker = Styled<Rectangle>(resources, "StorageRowMarkerStyle", row);
+
+        void Update(AlertLevel level, bool known)
+        {
+            row.UpdateAsDisk("Test Disk", "SATA HDD", "·", "1.2M", "10%", known ? "100°C" : "—", 0, "",
+                alertLevel: level, busyAlertLevel: AlertLevel.None, temperatureAlertLevel: level, temperatureKnown: known);
+            AlertPulseTestSupport.PumpBindings();
+            AlertPulseTestSupport.PumpFrame();
+        }
+
+        Update(AlertLevel.Critical, known: true); // 初回実測（アプリの起動直後など）
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, temperatureBadge), "初回実測は発報ではない");
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, marker));
+        Update(AlertLevel.None, known: false);
+        Update(AlertLevel.Critical, known: true);
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, temperatureBadge), "個別の欠測からの復帰は発報ではない");
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, marker));
+
+        Update(AlertLevel.None, known: true);
+        Update(AlertLevel.Caution, known: true);
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CautionStoryboard, temperatureBadge), "実際の発報はパルスする");
+    }
+
     [STATestMethod]
     public void Pulse_TemperatureBadge_StartsOnTemperatureAlertOnly()
     {

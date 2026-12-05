@@ -2,111 +2,115 @@ using System.Globalization;
 
 namespace Monitor.Core.Alerts;
 
-/// <summary>警告の遷移を記録する対象の種別（ログの 1 行に出すセクション名に対応する）。</summary>
-public enum AlertSource
+/// <summary>警告の遷移を記録する単位。セクション見出しの警告レベル（<c>AlertLevel</c>）と同じ単位にする。
+/// 個別のディスクやセンサーごとには追跡しない（B-13 は最小限）。</summary>
+public enum AlertSection
 {
     Cpu,
     Gpu,
     Memory,
+    Storage,
     Thermal,
+}
+
+/// <summary>セクションのレベルを決めている項目の種別。</summary>
+public enum AlertCauseKind
+{
+    None,
+    CpuTemperature,
+    GpuCoreTemperature,
+    GpuHotspotTemperature,
+    MemoryCommit,
+    CoolingFaultCpu,
+    CoolingFaultMotherboard,
     DiskTemperature,
     DiskBusy,
     VolumeCapacity,
     NetworkDrive,
 }
 
-/// <summary>対象の同一性（機器の型番・種別・容量など）。番号やドライブ文字が別の機器に再利用されたときに、
-/// 前のレベルを持ち越さないために使う。比較は確保しない。</summary>
-public readonly record struct AlertIdentity(string? A, string? B, ulong N);
+/// <summary>セクションの最高レベルを出している項目。確保しない値型で、名前は既存の文字列（型番・ドライブ文字）を指すだけ。
+/// 文字列にするのは遷移を記録するときだけ。</summary>
+public readonly record struct AlertCause(AlertCauseKind Kind, int Number, string? Name, double Value);
 
 /// <summary>
-/// 警告の発報・昇格・降格・解除を 1 行ずつ記録する（B-13）。対象ごとに前のレベルを覚え、レベルが変わった
-/// ときだけ文字列を作って出力先へ渡す。変わらないサンプルでは何も確保しない（毎秒の経路から呼ぶため）。
-/// 通知（トースト）は行わない。呼び出し側が排他すること（<see cref="AlertSnapshotObserver"/> が行う）。
+/// セクション単位の警告の遷移（発報・昇格・降格・解除）を判定して 1 行にする（B-13）。セクションごとに前のレベルと
+/// 最後の原因だけを覚え、レベルが変わったときだけ文字列を作る。通知（トースト）は行わない。
+/// スレッドセーフではない。呼び出し側（<see cref="AlertSnapshotObserver"/>）が排他する。
 /// </summary>
 public sealed class AlertTransitionLog
 {
-    private readonly Action<string> _write;
-    private readonly Dictionary<(AlertSource Source, int Number, string? Name), (AlertLevel Level, AlertIdentity Identity)> _levels = new();
+    private readonly AlertLevel[] _levels = new AlertLevel[5];
+    private readonly AlertCause[] _lastCauses = new AlertCause[5];
 
-    public AlertTransitionLog(Action<string> write)
+    public AlertLevel LevelOf(AlertSection section) => _levels[(int)section];
+
+    /// <summary>セクションの現在のレベルと原因を渡す。前のレベルと違うときだけ 1 行を返す（変わらなければ null）。</summary>
+    /// <param name="isComplete">判定に必要な計測がすべて取れている。false（一部が取得不能）のときは、レベルが上がる
+    /// 場合だけ確定し、下がる場合（降格・解除）は取得不能が終わるまで前のレベルを保つ。</param>
+    /// <param name="cause">いちばん高いレベルを出している項目。解除のときは、最後に警告だった項目を出す。</param>
+    public string? Update(AlertSection section, AlertLevel level, bool isComplete, AlertCause cause)
     {
-        _write = write;
+        int index = (int)section;
+        AlertLevel previous = _levels[index];
+        if (level == previous)
+        {
+            if (level != AlertLevel.None)
+            {
+                _lastCauses[index] = cause;
+            }
+
+            return null;
+        }
+
+        if (!isComplete && level < previous)
+        {
+            return null;
+        }
+
+        if (level != AlertLevel.None)
+        {
+            _lastCauses[index] = cause;
+        }
+
+        _levels[index] = level;
+        return Format(section, previous, level, _lastCauses[index]);
     }
 
-    /// <summary>
-    /// 対象の現在のレベルを渡す。前のレベルと違うときだけ 1 行を出力する。
-    /// </summary>
-    /// <param name="source">対象の種別（セクション）。</param>
-    /// <param name="number">物理ディスク番号。対象がディスク以外なら 0。</param>
-    /// <param name="name">ボリュームのドライブ文字など。対象が名前を持たなければ null。</param>
-    /// <param name="identity">対象の同一性。前回と違えば別の機器とみなし、前の状態を捨てる（解除は記録しない）。</param>
-    /// <param name="level">現在のレベル。</param>
-    /// <param name="isComplete">判定に必要な値がすべて取れている。false（一部の計測が取得不能）のときは、レベルが上がる
-    /// 場合だけ記録し、下がる場合（降格・解除）は確定できないので前のレベルを保つ。</param>
-    /// <param name="value">そのときの値。取得できないときは NaN。</param>
-    /// <param name="unit">値の単位（"°C"、"%" など。単位なしは空文字）。</param>
-    /// <param name="detail">ディスクの型番など、行に添える補足。null なら省略する。変化したときだけ参照される。</param>
-    public void Observe(
-        AlertSource source, int number, string? name, AlertIdentity identity, AlertLevel level, bool isComplete,
-        double value, string unit, string? detail = null)
-    {
-        (AlertSource, int, string?) key = (source, number, name);
-        AlertLevel previous = AlertLevel.None;
-        if (_levels.TryGetValue(key, out (AlertLevel Level, AlertIdentity Identity) state))
-        {
-            if (state.Identity == identity)
-            {
-                previous = state.Level;
-            }
-            else if (level == AlertLevel.None)
-            {
-                // 別の機器に番号が再利用された。前の状態は捨てる（解除は記録しない）。
-                _levels[key] = (AlertLevel.None, identity);
-                return;
-            }
-        }
-        else if (level == AlertLevel.None)
-        {
-            return;
-        }
-
-        if (previous == level || (!isComplete && level < previous))
-        {
-            return;
-        }
-
-        _levels[key] = (level, identity);
-        try
-        {
-            _write(Format(source, number, name, previous, level, value, unit, detail));
-        }
-        catch
-        {
-            // ログの失敗で警告の更新を止めない。
-        }
-    }
-
-    internal static string Format(
-        AlertSource source, int number, string? name, AlertLevel previous, AlertLevel level, double value, string unit, string? detail)
+    internal static string Format(AlertSection section, AlertLevel previous, AlertLevel level, AlertCause cause)
     {
         string kind = level == AlertLevel.None
             ? "解除"
             : previous == AlertLevel.None ? "発報" : level > previous ? "昇格" : "降格";
-        string target = source switch
+        string name = section switch
         {
-            AlertSource.Cpu => "CPU",
-            AlertSource.Gpu => "GPU",
-            AlertSource.Memory => "Memory commit",
-            AlertSource.Thermal => "Thermal",
-            AlertSource.DiskTemperature => string.Create(CultureInfo.InvariantCulture, $"Storage disk #{number} temperature"),
-            AlertSource.DiskBusy => string.Create(CultureInfo.InvariantCulture, $"Storage disk #{number} busy"),
-            AlertSource.VolumeCapacity => $"Storage volume {name} capacity",
-            AlertSource.NetworkDrive => $"Storage network drive {name}",
-            _ => source.ToString(),
+            AlertSection.Cpu => "CPU",
+            AlertSection.Gpu => "GPU",
+            AlertSection.Memory => "Memory",
+            AlertSection.Storage => "Storage",
+            _ => "Thermal",
         };
-        string valueText = double.IsNaN(value) ? "n/a" : string.Create(CultureInfo.InvariantCulture, $"{value:0.#}{unit}");
-        string detailText = string.IsNullOrEmpty(detail) ? "" : " (" + detail + ")";
-        return $"alert: {kind} {target}{detailText} {previous}→{level} value={valueText}";
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"alert: {kind} {name} {previous}→{level} cause={Describe(cause)}");
+    }
+
+    private static string Describe(AlertCause cause)
+    {
+        string value = double.IsNaN(cause.Value) ? "n/a" : string.Create(CultureInfo.InvariantCulture, $"{cause.Value:0.#}");
+        return cause.Kind switch
+        {
+            AlertCauseKind.CpuTemperature => $"CPU temperature {value}°C",
+            AlertCauseKind.GpuCoreTemperature => $"GPU core temperature {value}°C",
+            AlertCauseKind.GpuHotspotTemperature => $"GPU hotspot temperature {value}°C",
+            AlertCauseKind.MemoryCommit => $"memory commit {value}%",
+            AlertCauseKind.CoolingFaultCpu => $"cooling fault (CPU {value}°C, all fans stopped)",
+            AlertCauseKind.CoolingFaultMotherboard => $"cooling fault (motherboard {value}°C, all fans stopped)",
+            AlertCauseKind.DiskTemperature => string.Create(CultureInfo.InvariantCulture, $"disk #{cause.Number} temperature ({cause.Name}) {value}°C"),
+            AlertCauseKind.DiskBusy => string.Create(CultureInfo.InvariantCulture, $"disk #{cause.Number} busy ({cause.Name}) {value}%"),
+            AlertCauseKind.VolumeCapacity => $"volume {cause.Name} capacity {value}%",
+            AlertCauseKind.NetworkDrive => $"network drive {cause.Name} disconnected",
+            _ => "n/a",
+        };
     }
 }
