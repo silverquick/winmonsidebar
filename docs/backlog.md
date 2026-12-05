@@ -190,7 +190,8 @@
 - 種別: 信頼性 / 規模: S / 確信度: 低
 - 根拠: `App.xaml.cs:164` `DisposeAsync().GetAwaiter().GetResult()`。`VolumeProvider.cs:65` `_refreshTask?.Wait(2s)`。ネットワークドライブが応答しないと終了が遅れる。
 
-### B-24 NVML（電力値）の一時的な初期化失敗から復旧しない
+### ~~B-24 NVML（電力値）の一時的な初期化失敗から復旧しない~~ ✅ 対応済み（2026-12-06）
+- 対応: NVML の初期化結果を「未対応」（`nvml.dll` / 入口なし、`LIBRARY_NOT_FOUND` / `DRIVER_NOT_LOADED` / `NOT_SUPPORTED` / `FUNCTION_NOT_FOUND`、NVAPI とのデバイス数不一致）と「一時的な失敗」に分けた。一時的な失敗では NVAPI のインスタンスを保ち、NVML だけを 30 秒→60 秒→最大 120 秒で `Read()` 経由のバックグラウンドタスクが再初期化する（サンプルは待たない・通常のサンプルでは確保しない）。成功した `nvmlInit` ごとに `nvmlShutdown` を 1 回呼び、Dispose は `_nvmlGate` で実行中の再初期化を待ってから解放する。`INvmlApi` を注入して `NvidiaGpuSensorsNvmlTests` で間隔・恒久扱い・Init/Shutdown と NVAPI の参照の釣り合い・Read が待たされないこと・Dispose 待ちを検証。
 - 種別: 信頼性 / 規模: S
 - 根拠: `src/Monitor.Vendors.Nvidia/NvidiaGpuSensors.cs:292-328` の `TryCreateNvml` は `nvmlInit` / `nvmlDeviceGetCount` / `nvmlDeviceGetHandleByIndex` の失敗と例外をすべて `(null, false)` にし、NVAPI 側の初期化が成功すると追加センサー全体は「使える」になるため、B-22 の再試行対象にもならない（B-22 再レビュー対応後の行番号、2026-11-29）。
 - 影響: 起動時だけ NVML が失敗すると、温度・ファン・クロックは出るが消費電力・電力上限はアプリ再起動まで null のまま。

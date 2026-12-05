@@ -59,25 +59,54 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// first successful read and reused afterwards. -1 until discovered.</summary>
     private int _clockVersion = -1;
 
-    /// <summary>NVML device handles, indexed to line up 1:1 with <see cref="_handles"/> by enumeration
-    /// order. NVML and NVAPI are separate driver components with independently-ordered device lists;
-    /// this project only trusts the pairing when both APIs report the same device count (the common
-    /// case), and otherwise treats NVML as unavailable rather than risk pairing the wrong GPU's power
-    /// numbers with another GPU's temperature/clock readings. Null if NVML failed to initialize.</summary>
-    private readonly nint[]? _nvmlHandles;
+    /// <summary>NVML のデバイスハンドル（NVAPI の列挙順と 1:1）。NVML と NVAPI はデバイス列挙順が独立
+    /// なので、両方のデバイス数が一致するときだけ対応付けを信頼する（不一致は恒久的に NVML 未使用）。
+    /// 初期化に成功して参照を 1 つ持っている間だけ非 null。バックグラウンドの再初期化が公開する。</summary>
+    private volatile NvmlState? _nvml;
 
-    private bool _nvmlInitialized;
+    private sealed class NvmlState(nint[] handles)
+    {
+        public readonly nint[] Handles = handles;
+    }
+
+    private readonly INvmlApi? _nvmlApi;
+    private readonly TimeProvider _time;
+    /// <summary>NVML の初期化・再初期化・解放を直列化する。Read() は取らない（サンプルを待たせない）。</summary>
+    private readonly object _nvmlGate = new();
+    private volatile bool _nvmlPending;
+    private int _nvmlQueued;
+    private long _nvmlFailedAt;
+    private int _nvmlDelaySeconds = NvmlRetryInitialSeconds;
     private int _disposed;
 
-    private NvidiaGpuSensors(NvApi.NvAPI_UnloadDelegate unload, NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion, nint[]? nvmlHandles, bool nvmlInitialized)
+    internal const int NvmlRetryInitialSeconds = 30;
+    internal const int NvmlRetryMaxSeconds = 120;
+
+    /// <summary>テスト用: 実行中または直近の NVML 再初期化タスク。</summary>
+    internal Task? NvmlRetryWorker { get; private set; }
+
+    /// <summary>テスト用: NVML の再初期化待ちか。</summary>
+    internal bool NvmlRetryPending => _nvmlPending;
+
+    /// <summary>テスト用: NVML が初期化済みか。</summary>
+    internal bool NvmlReady => _nvml is not null;
+
+    private NvidiaGpuSensors(NvApi.NvAPI_UnloadDelegate unload, NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion,
+        INvmlApi? nvmlApi, NvmlState? nvml, bool nvmlPending, TimeProvider time)
     {
         _unload = unload;
         _handles = handles;
         _names = names;
         _dedicatedTotalBytes = dedicatedTotalBytes;
         DriverVersion = driverVersion;
-        _nvmlHandles = nvmlHandles;
-        _nvmlInitialized = nvmlInitialized;
+        _nvmlApi = nvmlApi;
+        _nvml = nvml;
+        _time = time;
+        _nvmlPending = nvmlPending;
+        if (nvmlPending)
+        {
+            _nvmlFailedAt = time.GetTimestamp();
+        }
     }
 
     /// <summary>The NvAPI_Unload entry resolved when this instance's reference was taken. Kept per
@@ -92,7 +121,7 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// <paramref name="failure"/> then tells "unsupported" (never retry) apart from a transient
     /// failure (retry later). See <see cref="ClassifyNvApiStatus"/> for the rules.</summary>
     public static NvidiaGpuSensors? TryCreate(out GpuVendorSensorsResult failure) =>
-        TryCreate(NativeNvApiSession.Instance, queryDeviceDetails: true, out failure);
+        TryCreate(NativeNvApiSession.Instance, queryDeviceDetails: true, NativeNvmlApi.Instance, time: null, out failure);
 
     /// <summary>
     /// One attempt. NvAPI_Initialize is called only when the DLL is present and loadable and both
@@ -107,7 +136,16 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// out of scope for B-22.
     /// <paramref name="queryDeviceDetails"/> = false skips names / VRAM / driver version / NVML (tests).
     /// </summary>
-    internal static NvidiaGpuSensors? TryCreate(INvApiSession session, bool queryDeviceDetails, out GpuVendorSensorsResult failure)
+    internal static NvidiaGpuSensors? TryCreate(INvApiSession session, bool queryDeviceDetails, out GpuVendorSensorsResult failure) =>
+        TryCreate(session, queryDeviceDetails, nvmlApi: null, time: null, out failure);
+
+    /// <summary>
+    /// B-24: <paramref name="nvmlApi"/> が非 null のときだけ NVML を初期化する（null なら NVML なし）。
+    /// NVML が一時的に失敗しても NVAPI のインスタンスは保ち、NVML だけを 30 秒→60 秒→最大 120 秒で
+    /// バックグラウンド再初期化する。未対応（DLL なし・LIBRARY_NOT_FOUND・DRIVER_NOT_LOADED 等）と
+    /// デバイス数の不一致は恒久的で再試行しない。
+    /// </summary>
+    internal static NvidiaGpuSensors? TryCreate(INvApiSession session, bool queryDeviceDetails, INvmlApi? nvmlApi, TimeProvider? time, out GpuVendorSensorsResult failure)
     {
         NvApi.NvAPI_UnloadDelegate? unload;
         NvApi.NvStatus initStatus;
@@ -174,8 +212,6 @@ public sealed class NvidiaGpuSensors : IDisposable
             var names = new string?[count];
             var dedicatedTotalBytes = new ulong?[count];
             string? driverVersion = null;
-            nint[]? nvmlHandles = null;
-            bool nvmlInitialized = false;
             if (queryDeviceDetails)
             {
                 for (int i = 0; i < count; i++)
@@ -185,10 +221,18 @@ public sealed class NvidiaGpuSensors : IDisposable
                 }
 
                 driverVersion = TryGetDriverVersion();
-                (nvmlHandles, nvmlInitialized) = TryCreateNvml(count);
             }
 
-            var sensors = new NvidiaGpuSensors(unload!, handles, names, dedicatedTotalBytes, driverVersion, nvmlHandles, nvmlInitialized);
+            NvmlState? nvmlState = null;
+            bool nvmlPending = false;
+            if (nvmlApi is not null)
+            {
+                NvmlOutcome outcome = TryInitNvml(nvmlApi, count, out nint[]? nvmlHandles);
+                nvmlState = outcome == NvmlOutcome.Ready ? new NvmlState(nvmlHandles!) : null;
+                nvmlPending = outcome == NvmlOutcome.Transient;
+            }
+
+            var sensors = new NvidiaGpuSensors(unload!, handles, names, dedicatedTotalBytes, driverVersion, nvmlApi, nvmlState, nvmlPending, time ?? TimeProvider.System);
             ownsReference = false;
             failure = default;
             return sensors;
@@ -289,43 +333,131 @@ public sealed class NvidiaGpuSensors : IDisposable
             ? GpuVendorSensorsResult.Unsupported(stage, (int)status)
             : GpuVendorSensorsResult.TransientFailure(stage, (int)status);
 
-    /// <summary>Best-effort NVML init. Never throws and never fails GPU sensor creation as a whole -
-    /// NVML only feeds absolute power watts, everything else keeps working via NVAPI regardless.</summary>
-    private static (nint[]? Handles, bool Initialized) TryCreateNvml(int nvApiGpuCount)
+    internal enum NvmlOutcome { Ready, Unsupported, Transient }
+
+    /// <summary>nvml.dll / ドライバ / 機能が無いことを示すステータス（恒久）。それ以外の失敗は一時的として扱う。</summary>
+    internal static bool IsNvmlUnsupported(Nvml.NvmlReturn status) =>
+        status is Nvml.NvmlReturn.LibraryNotFound or Nvml.NvmlReturn.DriverNotLoaded
+            or Nvml.NvmlReturn.NotSupported or Nvml.NvmlReturn.FunctionNotFound;
+
+    private static NvmlOutcome FromNvmlStatus(Nvml.NvmlReturn status) =>
+        IsNvmlUnsupported(status) ? NvmlOutcome.Unsupported : NvmlOutcome.Transient;
+
+    /// <summary>One NVML attempt. Never throws. Ready: handles filled and one nvmlInit reference is owned
+    /// (released by Dispose). Every other exit has released the reference it took (exactly one
+    /// nvmlShutdown per successful nvmlInit). Missing nvml.dll / entry point is unsupported; a device-count
+    /// mismatch with NVAPI is permanent (pairing cannot be trusted); other failures are transient.</summary>
+    private static NvmlOutcome TryInitNvml(INvmlApi api, int nvApiGpuCount, out nint[]? handles)
     {
+        handles = null;
+        bool initialized = false;
         try
         {
-            if (Native.Nvml.NvmlInit() != Native.Nvml.NvmlReturn.Success)
+            Nvml.NvmlReturn status = api.Init();
+            if (status != Nvml.NvmlReturn.Success)
             {
-                return (null, false);
+                return FromNvmlStatus(status);
             }
 
-            if (Native.Nvml.NvmlDeviceGetCount(out uint nvmlCount) != Native.Nvml.NvmlReturn.Success
-                || nvmlCount != (uint)nvApiGpuCount)
+            initialized = true;
+            status = api.GetCount(out uint nvmlCount);
+            if (status != Nvml.NvmlReturn.Success)
             {
-                // Device count mismatch: enumeration order between the two APIs cannot be trusted
-                // to line up. Leave NVML shut down rather than risk pairing the wrong GPU.
-                Native.Nvml.NvmlShutdown();
-                return (null, false);
+                return FromNvmlStatus(status);
             }
 
-            var handles = new nint[nvmlCount];
+            if (nvmlCount != (uint)nvApiGpuCount)
+            {
+                return NvmlOutcome.Unsupported;
+            }
+
+            var result = new nint[nvmlCount];
             for (uint i = 0; i < nvmlCount; i++)
             {
-                if (Native.Nvml.NvmlDeviceGetHandleByIndex(i, out nint handle) != Native.Nvml.NvmlReturn.Success)
+                status = api.GetHandleByIndex(i, out result[i]);
+                if (status != Nvml.NvmlReturn.Success)
                 {
-                    Native.Nvml.NvmlShutdown();
-                    return (null, false);
+                    return FromNvmlStatus(status);
                 }
-
-                handles[i] = handle;
             }
 
-            return (handles, true);
+            handles = result;
+            initialized = false; // ownership handed to the caller
+            return NvmlOutcome.Ready;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return NvmlOutcome.Unsupported;
         }
         catch
         {
-            return (null, false);
+            return NvmlOutcome.Transient;
+        }
+        finally
+        {
+            if (initialized)
+            {
+                try
+                {
+                    api.Shutdown();
+                }
+                catch
+                {
+                    // Best-effort cleanup only.
+                }
+            }
+        }
+    }
+
+    /// <summary>Called from Read(): starts the background NVML re-initialization when it is due. No
+    /// allocation unless a retry actually starts, and never waits for one.</summary>
+    private void TickNvmlRetry()
+    {
+        if (!_nvmlPending || Volatile.Read(ref _disposed) != 0
+            || _time.GetElapsedTime(Volatile.Read(ref _nvmlFailedAt)) < TimeSpan.FromSeconds(Volatile.Read(ref _nvmlDelaySeconds))
+            || Interlocked.CompareExchange(ref _nvmlQueued, 1, 0) != 0)
+        {
+            return;
+        }
+
+        NvmlRetryWorker = Task.Run(RetryNvml);
+    }
+
+    private void RetryNvml()
+    {
+        try
+        {
+            lock (_nvmlGate)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _nvmlApi is null || !_nvmlPending)
+                {
+                    return;
+                }
+
+                NvmlOutcome outcome = TryInitNvml(_nvmlApi, _handles.Length, out nint[]? handles);
+                if (outcome == NvmlOutcome.Ready)
+                {
+                    _nvml = new NvmlState(handles!);
+                    _nvmlPending = false;
+                }
+                else if (outcome == NvmlOutcome.Unsupported)
+                {
+                    _nvmlPending = false;
+                }
+                else
+                {
+                    _nvmlDelaySeconds = Math.Min(_nvmlDelaySeconds * 2, NvmlRetryMaxSeconds);
+                    Volatile.Write(ref _nvmlFailedAt, _time.GetTimestamp());
+                }
+            }
+        }
+        catch
+        {
+            // TryInitNvml does not throw; nothing may escape the worker.
+        }
+        finally
+        {
+            Volatile.Write(ref _nvmlQueued, 0);
         }
     }
 
@@ -338,6 +470,8 @@ public sealed class NvidiaGpuSensors : IDisposable
         {
             return Array.Empty<NvidiaGpuReading>();
         }
+
+        TickNvmlRetry();
 
         var results = new List<NvidiaGpuReading>(_handles.Length);
         for (int i = 0; i < _handles.Length; i++)
@@ -365,19 +499,22 @@ public sealed class NvidiaGpuSensors : IDisposable
 
         UnloadQuietly(_unload);
 
-        if (_nvmlInitialized)
+        // Waits for an in-flight NVML re-initialization, so its reference is released here.
+        lock (_nvmlGate)
         {
-            try
+            NvmlState? state = _nvml;
+            _nvml = null;
+            _nvmlPending = false;
+            if (state is not null && _nvmlApi is not null)
             {
-                Native.Nvml.NvmlShutdown();
-            }
-            catch
-            {
-                // Best-effort cleanup only.
-            }
-            finally
-            {
-                _nvmlInitialized = false;
+                try
+                {
+                    _nvmlApi.Shutdown();
+                }
+                catch
+                {
+                    // Best-effort cleanup only.
+                }
             }
         }
     }
@@ -646,27 +783,28 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// return milliwatts directly - the same quantities nvidia-smi's power.draw/power.limit report -
     /// so this project uses NVML for this one metric instead of guessing at NVAPI's baseline. Null
     /// (both values) if NVML failed to initialize, the device-count pairing with NVAPI didn't line
-    /// up (see <see cref="TryCreateNvml"/>), or the call itself fails.
+    /// up (see <see cref="TryInitNvml"/>), or the call itself fails.
     /// </summary>
     private (double? Watts, double? LimitWatts) TryGetPowerWatts(int index)
     {
-        if (_nvmlHandles is null || !_nvmlInitialized || index < 0 || index >= _nvmlHandles.Length)
+        NvmlState? state = _nvml;
+        if (state is null || _nvmlApi is null || index < 0 || index >= state.Handles.Length)
         {
             return (null, null);
         }
 
         try
         {
-            nint device = _nvmlHandles[index];
+            nint device = state.Handles[index];
 
             double? watts = null;
-            if (Native.Nvml.NvmlDeviceGetPowerUsage(device, out uint usageMw) == Native.Nvml.NvmlReturn.Success)
+            if (_nvmlApi.GetPowerUsage(device, out uint usageMw) == Native.Nvml.NvmlReturn.Success)
             {
                 watts = usageMw / 1000.0;
             }
 
             double? limitWatts = null;
-            if (Native.Nvml.NvmlDeviceGetPowerManagementLimit(device, out uint limitMw) == Native.Nvml.NvmlReturn.Success)
+            if (_nvmlApi.GetPowerManagementLimit(device, out uint limitMw) == Native.Nvml.NvmlReturn.Success)
             {
                 limitWatts = limitMw / 1000.0;
             }

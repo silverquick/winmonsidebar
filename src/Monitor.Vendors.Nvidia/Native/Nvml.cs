@@ -22,9 +22,15 @@ internal static partial class Nvml
 {
     private const string Dll = "nvml.dll";
 
+    /// <summary>nvml.h の nvmlReturn_t のうち、初期化結果の分類に使うものだけを名前付きにする。</summary>
     public enum NvmlReturn : int
     {
         Success = 0,
+        Uninitialized = 1,
+        NotSupported = 3,
+        DriverNotLoaded = 9,
+        LibraryNotFound = 12,
+        FunctionNotFound = 13,
     }
 
     [LibraryImport(Dll, EntryPoint = "nvmlInit_v2")]
@@ -44,4 +50,29 @@ internal static partial class Nvml
 
     [LibraryImport(Dll, EntryPoint = "nvmlDeviceGetPowerManagementLimit")]
     public static partial NvmlReturn NvmlDeviceGetPowerManagementLimit(nint device, out uint milliwatts);
+}
+
+/// <summary>NVML 呼び出しの差し替え口。<see cref="NvidiaGpuSensors"/> の初期化・再初期化・解放の対応を
+/// ドライバなしでテストするために使う。</summary>
+internal interface INvmlApi
+{
+    Nvml.NvmlReturn Init();
+    Nvml.NvmlReturn Shutdown();
+    Nvml.NvmlReturn GetCount(out uint count);
+    Nvml.NvmlReturn GetHandleByIndex(uint index, out nint device);
+    Nvml.NvmlReturn GetPowerUsage(nint device, out uint milliwatts);
+    Nvml.NvmlReturn GetPowerManagementLimit(nint device, out uint milliwatts);
+}
+
+/// <summary>nvml.dll を直接呼ぶ実装。</summary>
+internal sealed class NativeNvmlApi : INvmlApi
+{
+    public static NativeNvmlApi Instance { get; } = new();
+
+    public Nvml.NvmlReturn Init() => Nvml.NvmlInit();
+    public Nvml.NvmlReturn Shutdown() => Nvml.NvmlShutdown();
+    public Nvml.NvmlReturn GetCount(out uint count) => Nvml.NvmlDeviceGetCount(out count);
+    public Nvml.NvmlReturn GetHandleByIndex(uint index, out nint device) => Nvml.NvmlDeviceGetHandleByIndex(index, out device);
+    public Nvml.NvmlReturn GetPowerUsage(nint device, out uint milliwatts) => Nvml.NvmlDeviceGetPowerUsage(device, out milliwatts);
+    public Nvml.NvmlReturn GetPowerManagementLimit(nint device, out uint milliwatts) => Nvml.NvmlDeviceGetPowerManagementLimit(device, out milliwatts);
 }
