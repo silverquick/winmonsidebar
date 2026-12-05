@@ -262,6 +262,9 @@ public partial class App : Application
             Task flush = SettingsStore.FlushPendingSavesAsync();
             if (await Task.WhenAny(flush, Task.Delay(SettingsFlushTimeout)).ConfigureAwait(true) != flush)
             {
+                // 保存を破棄の扱いにする（ミューテックスの解放後に、遅れた書き込みが新しいプロセスの設定を上書きしない）。
+                // OnExit では再び待たない。
+                SettingsStore.AbandonPendingSaves();
                 AppLog.Write($"exit: 設定の保存が {SettingsFlushTimeout.TotalSeconds:0} 秒以内に終わらないため、待たずに終了する");
             }
         }
@@ -315,6 +318,7 @@ public partial class App : Application
         {
             if (!SettingsStore.FlushPendingSaves(SettingsFlushTimeout))
             {
+                SettingsStore.AbandonPendingSaves();
                 AppLog.Write($"exit: 設定の保存が {SettingsFlushTimeout.TotalSeconds:0} 秒以内に終わらないため、待たずに終了する");
             }
         }

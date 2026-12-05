@@ -29,6 +29,7 @@ public static class TestAssemblySetup
     {
         // 保留中の保存を一時フォルダへ書き出してから片付ける（既定パスへ戻した後に書かれないように）。
         SettingsStore.FlushPendingSaves();
+        AppLog.Flush(TimeSpan.FromSeconds(5));
 
         try
         {

@@ -30,6 +30,10 @@ public sealed class AppBarHost : IDisposable
 
     private IntPtr _hwnd;
     private uint _callbackMessage;
+    // シェルへの登録（ABM_NEW）と解除（ABM_REMOVE）を直列化する。解除が終わる前に同じ HWND の再登録が
+    // ABM_NEW を呼ぶと失敗して登録できないまま、解除だけが進むため。
+    private readonly object _shellGate = new();
+
     // 登録ごとの後始末の状態（フック・タイマー）。UI スレッドで 1 回だけ完了させる（B-20）。
     private Registration? _registration;
     private Registration? _pendingCleanup;
@@ -61,15 +65,28 @@ public sealed class AppBarHost : IDisposable
     /// </summary>
     public void Register()
     {
+        lock (_shellGate)
+        {
+            if (!RegisterCore())
+            {
+                return;
+            }
+        }
+
+        UpdatePosition();
+    }
+
+    private bool RegisterCore()
+    {
         if (IsRegistered || _disposed)
         {
-            return;
+            return false;
         }
 
         var hwnd = new WindowInteropHelper(_window).Handle;
         if (hwnd == IntPtr.Zero)
         {
-            return;
+            return false;
         }
 
         // UI スレッド外の Unregister が予約した前回の後始末が未実行なら、新しい登録の前に済ませる。
@@ -83,12 +100,12 @@ public sealed class AppBarHost : IDisposable
         var abd = APPBARDATA.Create(_hwnd);
         abd.uCallbackMessage = _callbackMessage;
 
-        var result = Shell32.SHAppBarMessage(Shell32.ABM_NEW, ref abd);
+        var result = ShellMessage(Shell32.ABM_NEW, ref abd);
         if (result == UIntPtr.Zero)
         {
             // ABM_NEW failed (e.g. shell not ready). Nothing was registered, so there is nothing to
             // undo; leave IsRegistered false so callers/Dispose don't attempt ABM_REMOVE.
-            return;
+            return false;
         }
 
         // Hide from Alt+Tab and the taskbar.
@@ -97,9 +114,14 @@ public sealed class AppBarHost : IDisposable
         User32.SetWindowLongPtrW(_hwnd, User32.GWL_EXSTYLE, newExStyle);
 
         AttachRegistration();
-
-        UpdatePosition();
+        return true;
     }
+
+    private UIntPtr ShellMessage(uint message, ref APPBARDATA abd) =>
+        ShellMessageForTest is { } fake ? fake(message, abd.hWnd) : Shell32.SHAppBarMessage(message, ref abd);
+
+    /// <summary>テスト用: シェルへのメッセージ（ABM_*）を差し替える。引数はメッセージと HWND、戻り値は 0 で失敗。</summary>
+    internal Func<uint, IntPtr, UIntPtr>? ShellMessageForTest { get; set; }
 
     private void AttachRegistration()
     {
@@ -186,7 +208,7 @@ public sealed class AppBarHost : IDisposable
         // ABM_QUERYPOS lets the shell push our rectangle inward to avoid overlapping other AppBars
         // (e.g. the taskbar). It only adjusts to avoid collisions; it does not resize our thickness,
         // so we must re-apply our own thickness against the (possibly moved) edge it gave back.
-        Shell32.SHAppBarMessage(Shell32.ABM_QUERYPOS, ref abd);
+        ShellMessage(Shell32.ABM_QUERYPOS, ref abd);
 
         switch (Edge)
         {
@@ -204,14 +226,14 @@ public sealed class AppBarHost : IDisposable
                 break;
         }
 
-        Shell32.SHAppBarMessage(Shell32.ABM_SETPOS, ref abd);
+        ShellMessage(Shell32.ABM_SETPOS, ref abd);
 
         // The shell may have adjusted the rectangle further; abd.rc as returned by ABM_SETPOS is final.
         var final = abd.rc;
         User32.SetWindowPos(_hwnd, IntPtr.Zero, final.Left, final.Top, final.Width, final.Height,
             User32.SWP_NOZORDER | User32.SWP_NOACTIVATE);
 
-        Shell32.SHAppBarMessage(Shell32.ABM_WINDOWPOSCHANGED, ref abd);
+        ShellMessage(Shell32.ABM_WINDOWPOSCHANGED, ref abd);
     }
 
     /// <summary>
@@ -354,7 +376,7 @@ public sealed class AppBarHost : IDisposable
                 if (IsRegistered)
                 {
                     var abd = APPBARDATA.Create(_hwnd);
-                    Shell32.SHAppBarMessage(Shell32.ABM_WINDOWPOSCHANGED, ref abd);
+                    ShellMessage(Shell32.ABM_WINDOWPOSCHANGED, ref abd);
                 }
                 break;
             case WM_DISPLAYCHANGE:
@@ -381,20 +403,24 @@ public sealed class AppBarHost : IDisposable
     {
         // 解除しようとしている登録を指定して比較交換する。別の登録に替わっていたら何もしない。
         // 所有権を取った 1 回だけが ABM_REMOVE と後始末を行う（重ねて呼んでも、再登録のあとに古い解除が来ても新しい登録に触れない）。
-        Registration? registration = Volatile.Read(ref _registration);
-        if (registration is null || !ReferenceEquals(Interlocked.CompareExchange(ref _registration, null, registration), registration))
+        Registration? registration;
+        lock (_shellGate)
         {
-            return;
+            registration = Volatile.Read(ref _registration);
+            if (registration is null || !ReferenceEquals(Interlocked.CompareExchange(ref _registration, null, registration), registration))
+            {
+                return;
+            }
+
+            UnregisterTookOwnershipForTest?.Invoke();
+            try
+            {
+                var abd = APPBARDATA.Create(registration.Hwnd);
+                ShellMessage(Shell32.ABM_REMOVE, ref abd);
+            }
+            catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar ABM_REMOVE", ex); }
         }
 
-        UnregisterTookOwnershipForTest?.Invoke();
-        try
-        {
-            var abd = APPBARDATA.Create(registration.Hwnd);
-            Shell32.SHAppBarMessage(Shell32.ABM_REMOVE, ref abd);
-        }
-        catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar ABM_REMOVE", ex); }
-        finally
         {
             // 登録ごとの後始末を 1 回だけ完了させる。UI スレッド外からは UI スレッドへ予約し、
             // 予約の実行前に再登録されたら Register が先に済ませる（予約の実行は何もしない）。

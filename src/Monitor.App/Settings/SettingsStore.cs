@@ -25,6 +25,18 @@ public static class SettingsStore
 
     private static volatile string? s_filePathOverride;
 
+    // 終了時の待機が時間切れになった保存を「破棄」にする。以降（遅れて進んだ書き込みを含む）はファイルへ書かない
+    // （ミューテックスを手放したあとの旧プロセスが、新しいプロセスの設定を古い内容で上書きしないように）。
+    private static volatile bool s_abandoned;
+
+    /// <summary>保存を破棄の扱いにする。終了時の待機が時間切れになったら、ミューテックスを解放する前に呼ぶ。</summary>
+    public static void AbandonPendingSaves() => s_abandoned = true;
+
+    internal static bool IsAbandoned => s_abandoned;
+
+    /// <summary>テスト用: 破棄の状態を戻す。</summary>
+    internal static void ResetAbandonedForTest() => s_abandoned = false;
+
     public static string FilePath => s_filePathOverride ?? DefaultFilePath;
 
     /// <summary>
@@ -109,7 +121,7 @@ public static class SettingsStore
 
     /// <summary>保留中の保存の書き出しを、上限付きで待つ。上限を超えたら false（書き込みは背景で続き、
     /// 一時ファイル→置き換えのため途中で壊れない）。UI スレッドを無期限に待たせないための入口。</summary>
-    public static bool FlushPendingSaves(TimeSpan timeout) => FlushPendingSavesAsync().Wait(timeout);
+    public static bool FlushPendingSaves(TimeSpan timeout) => s_abandoned || FlushPendingSavesAsync().Wait(timeout);
 
     /// <summary>保留中の保存をバックグラウンドで書き出す Task。呼び出し側が上限を付けて待つ。</summary>
     public static Task FlushPendingSavesAsync() => Task.Run(Debouncer.Flush);
@@ -135,6 +147,11 @@ public static class SettingsStore
     {
         lock (SyncRoot)
         {
+            if (s_abandoned)
+            {
+                return;
+            }
+
             string tempPath = filePath + ".tmp";
             try
             {
@@ -159,6 +176,13 @@ public static class SettingsStore
                 }
 
                 File.WriteAllText(tempPath, json);
+                if (s_abandoned)
+                {
+                    // 書き込みが遅れている間に破棄された。置き換えず、一時ファイルを片付ける。
+                    File.Delete(tempPath);
+                    return;
+                }
+
                 File.Move(tempPath, filePath, overwrite: true);
             }
             catch
