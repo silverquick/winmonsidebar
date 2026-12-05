@@ -43,7 +43,8 @@
 
 ## P2
 
-### B-04 Core の基盤ロジックにテストがない（Core 基盤・警告の境界テストは対応済み、MemoryProvider / NvidiaGpuSensors の直接テストは残る）
+### ~~B-04 Core の基盤ロジックにテストがない~~ ✅ 対応済み（2026-12-06）
+- 対応（2026-12-06）: 残っていた MemoryProvider と NvidiaGpuSensors の直接テストを `MemoryProviderDirectTests`（物理メモリ・GetPerformanceInfo・ページファイルの取得を既存の注入口で差し替え、PDH なしのフォールバック経路で値・失敗と復帰・例外の握りつぶし・2 秒ごとの slow refresh・未対応/一時失敗の Initialize・Dispose を検証）と `NvidiaGpuSensorsNvmlTests`（`INvApiSession` / B-24 で足した `INvmlApi` を注入し、NVAPI/NVML の取得・分類・参照の釣り合いを検証）で追加した。本番の挙動は変えていない。
 - 種別: テスト / 規模: M
 - 対応（2026-11-20）: `net10.0` の `Monitor.Core.Tests` を新設し、既存と同じ MSTest でリングバッファの容量・周回・順序、履歴全9系列の値・取得不能時のスキップと復帰・温度保持、単位境界と丸め、容量・コミット・温度・冷却・ネットワークドライブ警告の境界を検証する。既存 App.Tests のテストは移動・複製しない。
 - 根拠（着手前に再確認）: `src/Monitor.Core/Collections/RingBuffer.cs:15-89`、`MetricsHistory.cs:64-92`、`Formatting/ByteFormatter.cs:15-110`、`Alerts/AlertEvaluator.cs:87-230` は直接の境界テストが未整備だった。一方、App.Tests の `MetricsAvailabilityTests.cs:74` に履歴の一部、`DiskBusyAlertTrackerTests.cs:50,95` に Busy 警告、`MetricsHubResilienceTests.cs:29,65,184,212` に例外・キャンセル・停止期限、`SettingsDebounceTests.cs:95,157,203` に設定、`ProviderAvailabilityTests.cs:23,123,148` に Volume / Network、`LhmAvailabilityTests.cs:19-105` に LHM のテストが既にある。MemoryProvider と NvidiaGpuSensors を直接検証するテストは引き続き無い（GPU の factory テストは `GpuProviderTests.cs:12-97` にある）。
