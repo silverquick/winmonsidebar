@@ -1,6 +1,53 @@
-# ストレージ高 Busy 継続警告 設計提案
+# ストレージ高 Busy 継続警告 設計書
 
-## 1. 結論
+この文書は、冒頭の §0 が現行の仕様（2026-12-05、B-27 時点）である。§0 の後ろの「履歴」は、2026-09-05 の設計提案とその後の改訂の記録で、閾値（2 分／10 分）やグローなど現行ではない案を含む。実装の参照は §0 と README.md を優先する。
+
+## 0. 現行の仕様（2026-12-05、B-27 時点）
+
+### 0.1 検知
+
+- 物理ディスクごとの Busy%（PDH `\PhysicalDisk(*)\% Disk Time`）を、`Monitor.Core.Alerts.DiskBusyAlertTracker` が `MetricsHub` の高速レーンの新しいディスクサンプルでだけ更新する（他レーンの再公開では継続時間を進めない）。レベルの決定は `AlertEvaluator.DiskSustainedBusy` の純粋関数に置く。
+- 閾値は `AlertThresholds` と README の「閾値」表のとおり。**注意: 95% 以上が 5 秒継続、危険: 99% 以上が 15 秒継続、解除: 85% 未満が 15 秒継続**（2026-09-05 に実機フィードバックで当初案の 2 分／10 分から短縮した）。
+- 解除まではレベルを保つ（ヒステリシス）。危険から注意へは下がらず、解除で一気に None になる。85〜95% の帯では解除の時間を 0 に戻す（HDD のスパイクで解除が延びやすい論点は backlog B-28）。
+- 3 秒を超える間隔、欠測、ディスク消失で状態を破棄する。
+- 警告は「障害」の断定ではなく、「高負荷が継続」という観測事実として表す。
+
+### 0.2 判定の受け渡し（`SidebarViewModel` → `StorageRowViewModel`）
+
+- 行の総合レベル `AlertLevel` = `MaxLevel(TemperatureAlertLevel, BusyAlertLevel)`。左端のマーカーとセクション見出しの集約に使う。
+- `BusyAlertLevel` と `TemperatureAlertLevel` は別々に渡し、それぞれのバッジだけを動かす。
+- 解除待ち `IsBusyAlertHolding` = 「Busy 継続警告が発報中」かつ「今の Busy% が 95% 未満」。
+- ゼロ値を沈める色は bool の `IsReadZero` / `IsWriteZero` / `IsBusyZero` で切り替える（表示文字列をトリガーで購読すると、非ゼロの値同士の変化でもバインドが毎秒動いて確保が増えるため）。
+- ツールチップは、表示に使う値（型番・番号・容量・Busy% の表示・発報の有無・解除待ち）が変わったときだけ組み直す。発報中は「高 Busy が継続」、解除待ちは「高 Busy が継続（解除待ち）」。
+- 新しいプロパティはすべて bool で、値が変わったときだけ通知する。
+
+### 0.3 表示（`Themes/Dark.xaml` と `Views/SidebarWindow.xaml`）
+
+`StorageDiskRowTemplate` のルートは `Grid` で、背景だけの `Border`（`StorageDiskHeaderStyle`、常に `#0DFFFFFF`）、左端 3px のマーカー（`Rectangle`、`StorageRowMarkerStyle`）、情報行の `Grid` を重ねる。行全体の枠とグローは使わない。
+
+| 要素 | 通常 | 警告中 | 解除待ち |
+|---|---|---|---|
+| 左端 3px のマーカー | 暗い灰（常に置く） | `AlertLevel` の色。発報時にパルス | 警告色のまま（パルスも続く） |
+| Busy バッジ（`StorageBusyBadgeStyle`） | 暗い枠＋灰の数字（0% は沈める） | `BusyAlertLevel` の色の実線枠と数字。発報時にパルス | 実線を消し、同じ色の**破線**枠（`StorageBusyHoldBadgeStyle`）＋**通常色**の数字。入ったときに Busy のパルスを止め、出ただけでは始めない |
+| 温度バッジ（`StorageTemperatureBadgeStyle`） | 暗い枠＋灰の数字 | `TemperatureAlertLevel` の色の実線枠と数字。発報時にパルス | 影響しない |
+
+- パルスは共通の凍結済み Storyboard（`AlertPulse.CautionStoryboard` / `CriticalStoryboard`）を使う。対象はスタイル適用先の `Opacity` だけ（文字とは別の要素なので文字は暗くならない）。注意は `1.0 → 0.45 → 1.0` を 2 回、危険は `1.0 → 0.25 → 1.0` を 3 回、1 周期 1.2 秒、`FillBehavior=Stop`。
+- 開始はレベルの遷移（None→注意、None/注意→危険）のとき。レベルが変わると `ExitActions` の `StopStoryboard` で止める。温度が危険から注意へ下がったときに注意のパルスが出る挙動は旧仕様から引き継いでおり、backlog B-29 で扱う。
+- OS のアニメーション表示設定は `{Binding Path=(SystemParameters.ClientAreaAnimation)}`（`SectionExpander` のコードでは同じ静的プロパティの `PropertyPath`）で参照し、`SystemParameters.StaticPropertyChanged` で常駐中の設定変更に追従する。無効にするとパルスは止まり、無効の間は始まらない。有効に戻したときに警告中なら、そのレベルのパルスが 1 回分始まる。
+- 枠の太さは常に 1px で色だけを差し替える。行の高さ（ディスク行 18.63px、ボリューム行 15px）と欄の高さ（346px）は変えない。
+- 警告用のグローや、警告状態で切り替える半透明の背景は使わない（実機で見えにくかった）。常に表示している見出しの背景は、この禁止の対象外。
+
+### 0.4 テスト
+
+- Core: 閾値の境界、注意→危険、短い低下、15 秒解除、消失・欠測・長時間停止、複数ディスクの独立、他レーンでの非加算（`DiskBusyAlertTrackerTests`）。
+- App: スタイルの色と破線（`StorageDiskRowAlertStyleTests`）、実際の要素に発報→昇格→解除待ちに入る→出る→解除を流したパルスのクロックと `Opacity`、アニメーション設定の切り替えへの追従（`ClientAreaAnimationOverride` で設定変更の通知を模擬）、オフスクリーン描画での行と欄の高さ、ViewModel の bool とツールチップ（`StorageRowTreeAndHoldingTests`）、見出しのパルス（`SectionExpanderAlertPulseTests`）。
+
+## 履歴: 2026-09-05 の設計提案とその後の改訂
+
+以下は当時の提案と改訂の記録である。閾値（2 分／10 分）、グロー、行全体の枠線、`x:Static` による設定の参照など、現行の仕様（§0）と異なる記述を含む。
+
+
+### 1. 結論（2026-09-05 の提案。閾値・グローとも現行ではない）
 
 推奨案は、物理ディスクごとの高 Busy 継続状態を追跡する小さなステートフル部品を `Monitor.Core.Alerts` に追加し、`MetricsHub` の高速レーンで新しいディスクサンプルを得た時だけ更新する方式である。警告レベルの決定自体は `AlertEvaluator` の純粋関数に残す。初期値は **Caution: Busy 95%以上が2分継続、Critical: Busy 99%以上が10分継続**、解除は **85%未満が15秒継続**を提案する。
 
@@ -8,7 +55,7 @@ UI は行を増やさず、警告中の物理ディスク見出し行全体（`S
 
 この警告は「長時間高 Busy」という観測事実を知らせるものであり、コピーが正常か、I/O 詰まりが異常かを Busy% だけで断定するものではない。したがって文言・ツールチップ上も「障害」ではなく「高負荷が継続」と表現するべきである。
 
-## 2. 現状確認
+### 2. 現状確認
 
 依頼時の前提は、次の補足を除いて正しい。
 
@@ -25,9 +72,9 @@ UI は行を増やさず、警告中の物理ディスク見出し行全体（`S
 
 また、折りたたみ中も `ApplyStorage` は `EvaluateStorageAlertLevel` を実行して見出し警告を更新するため、行を生成しなくてもセクション警告を保てる既存構造になっている。
 
-## 3. 検知方式の比較
+### 3. 検知方式の比較
 
-### 案A: 連続経過時間 + 解除ヒステリシス（推奨）
+#### 案A: 連続経過時間 + 解除ヒステリシス（推奨）
 
 物理ディスクごとに「高 Busy 域に入ってからの実経過時間」を保持する。Busy が閾値を下回れば継続時間をリセットする。ただし一瞬の揺れで表示が点滅しないよう、発報後は解除閾値未満が一定時間続くまで維持する。
 
@@ -52,7 +99,7 @@ UI は行を増やさず、警告中の物理ディスク見出し行全体（`S
 
 実装コスト: **低～中**。トラッカー1クラス、モデルへの評価結果追加、既存集約への合流、XAMLバインド、単体テストが中心。
 
-### 案B: 固定時間窓の占有率（sliding window）
+#### 案B: 固定時間窓の占有率（sliding window）
 
 直近の一定窓について、Busy が閾値以上だったサンプル割合を評価する。例として Caution は「直近3分のうち95%以上が80%以上」、Critical は「直近10分のうち99%以上が90%以上」とする。
 
@@ -71,7 +118,7 @@ UI は行を増やさず、警告中の物理ディスク見出し行全体（`S
 
 実装コスト: **中**。リングバッファ、時間窓の刈り込み、時間加重または不規則サンプル処理のテストが必要。
 
-### 案C: EWMA（指数移動平均）+ 継続時間
+#### 案C: EWMA（指数移動平均）+ 継続時間
 
 Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が続いたら発報する。例として時定数30秒、Caution は EWMA 90%以上を2分、Critical は EWMA 97%以上を10分とする。
 
@@ -88,7 +135,7 @@ Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が
 
 実装コスト: **中**。保存状態は小さいが、数式・時刻処理・テストケースが案Aより増える。
 
-## 4. 閾値の提案と根拠
+### 4. 閾値の提案と根拠
 
 初版は案Aの次の値を採用する。
 
@@ -100,7 +147,7 @@ Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が
 
 この初期値は医学的・ベンダー規格のような絶対基準ではなく、誤検知抑制を優先したプロダクト初期値である。実機ログを収集できるなら、「発報したが正常だった割合」「発報まで遅すぎた事例」を見て調整する。特に HDD と SSD/NVMe では Busy の意味と体感が異なるため、将来は媒体種別別の既定値や設定可能化を検討できるが、初版から分岐を増やさない。
 
-## 5. 推奨アーキテクチャと状態保持
+### 5. 推奨アーキテクチャと状態保持
 
 `AlertEvaluator` 自体はステートレスな純粋関数のまま維持する。継続時間は入力履歴なしには求められないため、別クラス `DiskBusyAlertTracker`（仮称）に明示的に隔離する。
 
@@ -118,9 +165,9 @@ Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が
 
 時間はサンプル件数ではなく `elapsed` または単調増加時計で測る。`DateTimeOffset.UtcNow` の時刻変更影響を避けるため、`MetricsHub` が既に計測している `Stopwatch` 由来の `elapsed` を加算するのがよい。異常に長い停止・サスペンド復帰を「連続高負荷」と数えないよう、許容可能なサンプル間隔（例: FastIntervalの3倍）を超えた場合はリセットする。
 
-## 6. ファイル単位の変更方針
+### 6. ファイル単位の変更方針
 
-### `src/Monitor.Core/Alerts/AlertThresholds.cs`
+#### `src/Monitor.Core/Alerts/AlertThresholds.cs`
 
 - `DiskBusyCautionPercent = 95.0`
 - `DiskBusyCautionDuration = TimeSpan.FromMinutes(2)` 相当
@@ -132,32 +179,32 @@ Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が
 
 `const TimeSpan` は使えないため、秒数を `const double/int` にするか `static readonly TimeSpan` に統一する。
 
-### `src/Monitor.Core/Alerts/AlertEvaluator.cs`
+#### `src/Monitor.Core/Alerts/AlertEvaluator.cs`
 
 - 継続時間と前状態を受けて `AlertLevel` を返す純粋な `DiskSustainedBusy` を追加する。
 - NaN/Infinity、範囲外値、負の時間の扱いを明示する。
 - クラス全体の説明を「3カテゴリ」に固定せず、高負荷継続という観測警告を含む記述へ更新する。
 
-### `src/Monitor.Core/Alerts/DiskBusyAlertTracker.cs`（新規）
+#### `src/Monitor.Core/Alerts/DiskBusyAlertTracker.cs`（新規）
 
 - `PhysicalDriveNumber` ごとの状態辞書を保持する。
 - `Update(DiskSnapshot, TimeSpan elapsed)` で各ディスクを1回更新し、消えたディスクの状態を削除する。
 - 長すぎる間隔、空スナップショット、測定不能値では連続性をリセットする。
 - 時計・サンプリング周期に依存しない単体テスト可能なAPIにする。
 
-### `src/Monitor.Core/MetricsHub.cs`
+#### `src/Monitor.Core/MetricsHub.cs`
 
 - トラッカーをハブのインスタンス状態として保持する。
 - `RunFastLaneAsync` で `DiskProvider.Sample` 直後に一度だけ更新する。他レーンの `Publish` では再評価しない。
 - 評価済みのディスクスナップショットを公開する。
 - テスト用 `PublishSnapshotForTest` の経路が警告追跡を通すか否かを明示し、必要なら専用フックを用意する。
 
-### `src/Monitor.Core/Models/DiskSnapshot.cs`
+#### `src/Monitor.Core/Models/DiskSnapshot.cs`
 
 - 推奨する低コスト案では `DiskDeviceSnapshot` に `BusyAlertLevel`（既定 `None`）を追加する。
 - 代替の厳密分離案ではこのファイルを変更せず、新しい `DiskAlertSnapshot` モデルを用いる。
 
-### `src/Monitor.App/ViewModels/SidebarViewModel.cs`
+#### `src/Monitor.App/ViewModels/SidebarViewModel.cs`
 
 - `BuildDiskRowAction` で `busyLevel = d.BusyAlertLevel` を取得する。
 - 行全体の `AlertLevel` は `MaxLevel(temperatureLevel, busyLevel)` とし、既存のセクション最大値集約へ自然に合流させる。
@@ -165,7 +212,7 @@ Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が
 - 温度色とBusy色を個別に表示するため、行の総合レベルとは別に温度レベル・Busyレベルを `StorageRowViewModel` へ渡す。
 - ツールチップに発報中のみ「高 Busy が継続」の説明を追加することを検討する。新規行は不要。
 
-### `src/Monitor.App/ViewModels/StorageRowViewModel.cs`
+#### `src/Monitor.App/ViewModels/StorageRowViewModel.cs`
 
 - `BusyAlertLevel` と `TemperatureAlertLevel` を追加する。
 - `UpdateAsDisk` の引数を拡張する。
@@ -173,33 +220,33 @@ Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が
 
 この `AlertLevel` の束ね方は、物理ディスク見出し行のグロートリガーにも利用する。すなわち `AlertLevel = MaxLevel(TemperatureAlertLevel, BusyAlertLevel)` とし、Caution/Critical の高い方を行全体の表示へ反映する。これにより Busy 継続警告だけでなく、既存の温度警告でも同じ「この物理ディスク行が警告中」という視覚表現になる。Busy のときだけグローさせる要件へ後から絞る場合は、スタイルのトリガー元を `BusyAlertLevel` に差し替えればよいが、初版は原因別の色とは別に行の総合状態を示す既存 `AlertLevel` を使う方が一貫している。
 
-### `src/Monitor.App/Views/SidebarWindow.xaml`
+#### `src/Monitor.App/Views/SidebarWindow.xaml`
 
-- （B-27 で変更: 見出し行は背景だけの `StorageDiskHeaderStyle` に、左端のマーカーと Busy/温度のバッジを重ねる形になった。§7.2 参照）`StorageDiskRowTemplate` のルート `Border` は、引き続き `StorageDiskHeaderStyle` を適用する。グローの実体はテーマ側のスタイルへ集約し、このテンプレートには別の枠要素や余白を追加しない。
+- （2026-09-05 時点の方針。現行のテンプレートでは、ルートは `Grid` で、その中に背景だけの `StorageDiskHeaderStyle` の `Border`、左端のマーカーの `Rectangle`、情報行の `Grid`（Busy/温度のバッジを含む）を重ねる。グローは使わない。§0.3 参照）当時は、`StorageDiskRowTemplate` のルート `Border` に `StorageDiskHeaderStyle` を適用し、グローの実体をテーマ側のスタイルへ集約する方針だった。
 - Busy%文字だけを着色する案も併用可能であり、その場合は `BusyPercentText.Foreground` を `BusyAlertLevel` + `AlertLevelToBrushConverter` にバインドする。ただし行全体グローだけで対象ディスクと警告レベルを十分識別できるため、初版ではグロー単独を推奨する。併用するならグローを弱めにし、強調過多にならないか実機表示で確認する。
 - 温度文字は行全体の `AlertLevel` ではなく `TemperatureAlertLevel` に変更する。これを行わないと Busy 警告だけで温度文字まで黄色/赤になり、原因を誤認させる。
 - 新しい行・ゲージ・マージンは追加しない。
 
-### `src/Monitor.App/Themes/Dark.xaml`
+#### `src/Monitor.App/Themes/Dark.xaml`
 
 - `StorageDiskHeaderStyle` に `DataContext.AlertLevel` を見る Caution/Critical の `DataTrigger` を追加し、対象 `Border.Effect` に警告色の `DropShadowEffect` を設定する。
 - 通常時（`None`）は `Effect` を設定しない。Caution/Critical のときだけグローを生成し、解除時には既存の通常表示へ戻す。
 - 色は既存テーマと揃え、Caution は `#F0C23C`、Critical は `#F04A4A` を基準にする。テーマ色の変更と追従させる必要があるため、実装時は既存警告色リソースとの二重定義を避ける構成を検討する。
 - `Effect` をスタイル内で共有すると `Freezable` の共有・変更可否が問題になり得るため、トリガーごとに不変の効果インスタンスを与え、実行時に個別変更しない。
 
-### `README.md` と `src/Monitor.Core/Alerts/AlertLevel.cs`
+#### `README.md` と `src/Monitor.Core/Alerts/AlertLevel.cs`
 
 - 「Busy 100% は警告しない」という絶対的記述を、「瞬間的な高Busyは警告しないが、異常に長く継続した場合は観測警告にする」へ更新する。
 - 枯渇・温度・障害の3カテゴリだけ、という記述も新方針と整合させる。
 
-### テスト
+#### テスト
 
 - `tests/Monitor.Core.Tests` 相当の警告テストへ、閾値直前/一致、Caution→Critical、短い低下、15秒解除、ディスク消失、欠測、長時間停止、複数ディスク独立性を追加する。
 - `tests/Monitor.App.Tests/SidebarViewModelDetailGatingTests.cs` に、折りたたみ中も Busy 警告が見出しへ反映・解除されるケースを追加する。
 - XAMLテストに、Busy文字が `BusyAlertLevel`、温度文字が `TemperatureAlertLevel` へバインドされていることを追加する。
 - `MetricsHub` テストに、他レーンの再公開では継続時間が増えないことを追加する。
 
-## 7. UI 表現
+### 7. UI 表現（2026-09-05 の提案。グローは実機評価で不採用）
 
 正式な推奨表示は、**警告中の物理ディスク見出し行全体を警告色でグローさせる方式**とする。対象は `StorageDiskRowTemplate` のルートであり、既存 `StorageDiskHeaderStyle` が適用されている `Border` である。Busy%の数字だけを見る必要がなく、視線移動を抑えながら、どの物理ディスクが警告中かを一目で識別できる。また、既存スタイルへのトリガー追加を中心に実現できるため、テンプレート構造や行高への波及が少ない。
 
@@ -217,11 +264,11 @@ Busy%を指数移動平均で平滑化し、平滑値が閾値以上の状態が
 
 Critical でも通知トーストや音は初版に含めない。ユーザー要望は「気づける」ことであり、まず既存サイドバー内の一貫した色表現で十分かを検証する。将来通知を加える場合は、同一エピソードで一度だけ通知するラッチと設定による無効化が必要になる。
 
-## 7.1 実機評価後の再検討: 発報時だけの枠線パルスを条件付きで採用する
+### 7.1 （2026-09-05）実機評価後の再検討: 発報時だけの枠線パルスを条件付きで採用する
 
 > **2026-12-05 更新（B-27）:** 行全体の枠線はやめ、警告は「左端のマーカー」と「原因の値のバッジ」で示す形に変えた（§7.2）。本節のパルスの仕様（周期・振幅・回数・`ClientAreaAnimation` の尊重・遷移時だけ開始）はそのまま引き継ぎ、対象だけを枠線からマーカーとバッジの枠へ移した。下の表と実装案は、その対象の読み替えを反映している。
 
-### 結論と判断変更
+#### 結論と判断変更
 
 当初の「アニメーション・点滅は使わない」という判断は、**常時点滅を避ける判断としては維持するが、発報直後だけの短いパルスまで一律に禁止する判断は変更する**。推奨は、現在の静的な警告色枠線を基礎表示として残し、`None` から `Caution` / `Critical` へ入った時、および `Caution` から `Critical` へ上がった時だけ、枠線をゆっくり数回明滅させる条件付き採用である。
 
@@ -229,7 +276,7 @@ Critical でも通知トーストや音は初版に含めない。ユーザー�
 
 なお本節でいう「パルス」は、要素を完全に表示/非表示へ切り替える強い点滅ではない。警告枠の不透明度だけを滑らかに上下させ、終了後は静的な警告色で表示し続ける。
 
-### 具体的な表示仕様
+#### 具体的な表示仕様
 
 | 項目 | Caution | Critical |
 |---|---|---|
@@ -244,7 +291,7 @@ Critical でも通知トーストや音は初版に含めない。ユーザー�
 
 パルスは警告状態の間ずっと繰り返さない。`AlertLevel` はヒステリシスにより発報後も維持されるため、毎秒のメトリクス更新では再始動せず、次のレベル遷移だけを開始条件にする。`Caution → Critical` は新たな注意喚起としてCriticalパルスを開始する。`Critical → Caution` は現在の評価器では通常発生せず、解除時はアニメーションせず通常表示へ戻す。折りたたみ中に発報した場合はストレージセクションの既存アクセント色が警告を保持し、後から展開された行についてパルスを再生するかは実装時に一貫性を確認する。推奨は、展開を「新規発報」と扱わず静的警告だけを表示することである。
 
-### WPFでの実装案と性能
+#### WPFでの実装案と性能
 
 （B-27 で実装済み: マーカーとバッジ枠の各スタイルに、レベルと `ClientAreaAnimation` を条件にした `MultiDataTrigger` を置き、共通の凍結済み Storyboard `AlertPulse.CautionStoryboard` / `CriticalStoryboard` を `BeginStoryboard` で開始し、`ExitActions` の `StopStoryboard` で止める。マーカーとバッジ枠は文字と別の要素なので、`Opacity` を動かしても文字は暗くならない。以下は当初の実装案である。）
 
@@ -254,7 +301,7 @@ Critical でも通知トーストや音は初版に含めない。ユーザー�
 
 Opacityの短い有限アニメーションは、ぼかし付き `DropShadowEffect` や背景全面の連続アニメーションより描画範囲と継続時間が小さい。物理ディスク数も通常は少なく、毎秒の値更新で再始動しないため、性能影響は限定的と見込む。ただしWPFではアニメーション中の領域を再描画するので、RDP、ソフトウェアレンダリング、複数ディスク同時発報でUIスレッド負荷とフレーム落ちを実機確認する。アニメーション対象に `Effect`、レイアウトプロパティ、行全体を選ばない。
 
-### アクセシビリティ条件
+#### アクセシビリティ条件
 
 WCAG 2.2 SC 2.3.1（Level A）は、1秒間に3回を超える閃光を含めないか、一般閃光・赤色閃光の閾値以下にすることを求める。本案の1.2秒/周期は約0.83周期/秒で、上限より十分遅い。ただし「3回以下なら誰にでも安全」という意味ではないため、刺激面積を1px枠へ限定し、完全なオン/オフ、高コントラストの背景反転、速い赤色点滅を避ける。参考: [WCAG 2.2 SC 2.3.1](https://www.w3.org/TR/WCAG22/#three-flashes-or-below-threshold)、[Understanding SC 2.3.1](https://www.w3.org/WAI/WCAG22/Understanding/three-flashes-or-below-threshold.html)。
 
@@ -262,7 +309,7 @@ WCAG 2.2 SC 2.3.1（Level A）は、1秒間に3回を超える閃光を含めな
 
 警告の意味を色と動きだけに依存させない。現在のBusy%文字色に加え、ツールチップまたはアクセシブル名へ「高 Busy 継続: 注意/危険」を含める。スクリーンリーダーへの毎秒通知は避け、レベル遷移時だけ通知する場合も、設定で抑止できるようにする。
 
-### パルスが無効な場合の静的フォールバック
+#### パルスが無効な場合の静的フォールバック
 
 OS設定またはアプリ設定でアニメーションが無効でも、警告色のマーカーと原因のバッジ（B-27 以前は1px警告色枠）＋値の文字色は維持する。案Cの最終実機評価でも視認性が不足する場合は、点滅を強める前に次を順に検討する。
 
@@ -273,7 +320,7 @@ OS設定またはアプリ設定でアニメーションが無効でも、警告
 
 この順序は、警告の意味を形・文言でも伝える案を優先し、刺激の強い全面明滅や常時点滅を最終手段にも採らないためのものである。
 
-## 7.2 B-27: 原因のバッジと左端のマーカーへの変更（2026-12-05）
+### 7.2 （2026-12-05）B-27: 原因のバッジと左端のマーカーへの変更
 
 行全体の枠線は「どの行か」は示すが、「どの値が原因か」（Busy か温度か）を示さなかった。また、Busy 継続警告は解除（85% 未満が 15 秒）まで発報時のレベルを保つため、解除待ちの間は「Busy 0% なのに赤枠と赤字」という、値と色が矛盾した表示になっていた（仕様どおりの動作で、不具合ではない）。そこで次の形に変えた。
 
@@ -288,7 +335,7 @@ OS設定またはアプリ設定でアニメーションが無効でも、警告
 - Busy と温度は別々に判定する。温度だけの警告で Busy バッジが色付くことはなく、解除待ちの破線は温度バッジに及ばない。
 - 枠の太さは常に 1px で色だけを差し替えるため、行の高さ・幅は変わらない（ディスク行 18.63px、ボリューム行 15px、欄 346px のまま）。
 
-## 8. 導入時の判断事項
+### 8. 導入時の判断事項
 
 - 長時間の正当なコピーも発報することを受け入れ、「異常断定」ではなく「高負荷継続」と位置づける。
 - 初版は固定閾値とし、既存どおり `settings.json` 対応は別課題にする。

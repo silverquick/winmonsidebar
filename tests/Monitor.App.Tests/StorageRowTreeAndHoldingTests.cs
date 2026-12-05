@@ -229,4 +229,146 @@ public sealed class StorageRowTreeAndHoldingTests
         Assert.IsFalse(disk.IsBusyAlertHolding);
         Assert.IsFalse(disk.TooltipText.Contains("高 Busy"));
     }
+
+    // ----- ゼロ値の bool（レビュー指摘 must-fix 1） -----
+
+    [TestMethod]
+    public void ZeroFlags_NotifyOnlyWhenCrossingZero()
+    {
+        var row = new StorageRowViewModel("#0");
+        row.UpdateAsDisk("Disk", "SATA HDD", "·", "·", "0%", "34°C", 0, "", AlertLevel.None);
+        Assert.IsTrue(row.IsReadZero && row.IsWriteZero && row.IsBusyZero);
+        List<string> changes = TrackChanges(row);
+
+        row.UpdateAsDisk("Disk", "SATA HDD", "12M", "3.4M", "5%", "34°C", 0, "", AlertLevel.None);
+        Assert.IsFalse(row.IsReadZero || row.IsWriteZero || row.IsBusyZero);
+        Assert.AreEqual(1, changes.Count(n => n == nameof(StorageRowViewModel.IsReadZero)));
+        Assert.AreEqual(1, changes.Count(n => n == nameof(StorageRowViewModel.IsWriteZero)));
+        Assert.AreEqual(1, changes.Count(n => n == nameof(StorageRowViewModel.IsBusyZero)));
+
+        // 非ゼロの値同士の変化（"12M"→"13M"）では、表示文字列だけが通知され、ゼロの bool は通知しない。
+        changes.Clear();
+        row.UpdateAsDisk("Disk", "SATA HDD", "13M", "3.5M", "6%", "34°C", 0, "", AlertLevel.None);
+        CollectionAssert.IsSubsetOf(
+            new[] { nameof(StorageRowViewModel.ReadText), nameof(StorageRowViewModel.WriteText), nameof(StorageRowViewModel.BusyPercentText) },
+            changes);
+        Assert.IsFalse(changes.Contains(nameof(StorageRowViewModel.IsReadZero)));
+        Assert.IsFalse(changes.Contains(nameof(StorageRowViewModel.IsWriteZero)));
+        Assert.IsFalse(changes.Contains(nameof(StorageRowViewModel.IsBusyZero)));
+
+        row.MarkDiskUnavailable();
+        Assert.IsFalse(row.IsReadZero || row.IsWriteZero || row.IsBusyZero, "取得不能の「—」は沈めない");
+    }
+
+    // ----- ツールチップ（レビュー指摘 must-fix 2） -----
+
+    [TestMethod]
+    public void BuildDiskTooltip_KeepsTheSameText()
+    {
+        DiskDeviceSnapshot normal = Disk(3, 10) with { Model = "WDC WD40EZAX" };
+        Assert.AreEqual("WDC WD40EZAX · 物理ディスク 3 · 総容量 1000 GB · Busy 10%",
+            SidebarViewModel.BuildDiskTooltip(normal, "10%", false));
+        DiskDeviceSnapshot alert = normal with { BusyAlertLevel = AlertLevel.Critical };
+        Assert.AreEqual("WDC WD40EZAX · 物理ディスク 3 · 総容量 1000 GB · Busy 100% · 高 Busy が継続",
+            SidebarViewModel.BuildDiskTooltip(alert, "100%", false));
+        Assert.AreEqual("WDC WD40EZAX · 物理ディスク 3 · 総容量 1000 GB · Busy 0% · 高 Busy が継続（解除待ち）",
+            SidebarViewModel.BuildDiskTooltip(alert, "0%", true));
+        Assert.AreEqual("物理ディスク 3 · Busy 0%",
+            SidebarViewModel.BuildDiskTooltip(normal with { Model = " ", CapacityBytes = 0 }, "0%", false));
+    }
+
+    /// <summary>解除待ちの文言を足した組み立てでも、変更前（List と Join で組み立て、解除待ちの文言なし）より
+    /// 1 回あたりの確保が少ないことを確かめる。変更前の実装は比較用にこのテストに写してある。</summary>
+    [TestMethod]
+    public void BuildDiskTooltip_AllocatesLessThanTheParentImplementation()
+    {
+        DiskDeviceSnapshot device = Disk(3, 0, AlertLevel.Critical) with { Model = "WDC WD40EZAX-00C8UB0" };
+        const int iterations = 2_000;
+        for (int i = 0; i < 100; i++)
+        {
+            _ = SidebarViewModel.BuildDiskTooltip(device, "0%", true);
+            _ = ParentBuildDiskTooltip(device);
+        }
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++)
+        {
+            _ = ParentBuildDiskTooltip(device);
+        }
+
+        long parent = GC.GetAllocatedBytesForCurrentThread() - before;
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++)
+        {
+            _ = SidebarViewModel.BuildDiskTooltip(device, ByteFormatterPercentZero, true);
+        }
+
+        long current = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.IsTrue(current < parent, $"current={current / iterations} B/回, parent={parent / iterations} B/回");
+    }
+
+    private const string ByteFormatterPercentZero = "0%";
+
+    /// <summary>親コミット（f79ab7f）の BuildDiskTooltip の写し。</summary>
+    private static string ParentBuildDiskTooltip(DiskDeviceSnapshot device)
+    {
+        var parts = new List<string>(5);
+        if (!string.IsNullOrWhiteSpace(device.Model))
+        {
+            parts.Add(device.Model);
+        }
+
+        parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"物理ディスク {device.PhysicalDriveNumber}"));
+        if (device.CapacityBytes > 0)
+        {
+            parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"総容量 {Monitor.Core.Formatting.ByteFormatter.Bytes(device.CapacityBytes)}"));
+        }
+
+        parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Busy {Monitor.Core.Formatting.ByteFormatter.Percent(device.BusyPercent)}"));
+        if (device.BusyAlertLevel != AlertLevel.None)
+        {
+            parts.Add("高 Busy が継続");
+        }
+
+        return string.Join(" · ", parts);
+    }
+
+    /// <summary>解除待ちで表示に使う値が変わらない間は、ツールチップを組み直さない（同じ文字列のインスタンスを使い続ける）。
+    /// 値が変わったとき、取得不能から戻ったときは組み直す。</summary>
+    [STATestMethod]
+    public void SidebarViewModel_ReusesTooltipWhileDisplayedValuesAreUnchanged()
+    {
+        var hub = MetricsHub.CreateForTest();
+        DateTimeOffset t0 = DateTimeOffset.UtcNow;
+        hub.PublishSnapshotForTest(Snapshot(t0, [Disk(0, 0, AlertLevel.Critical)], [Volume("C:", 0)]));
+        using SidebarViewModel vm = CreateViewModel(hub);
+        vm.ApplyLatestSnapshot();
+        StorageRowViewModel disk = vm.StorageRows.Single(r => r.Kind == StorageRowKind.Disk);
+        string first = disk.TooltipText;
+        StringAssert.Contains(first, "（解除待ち）");
+
+        for (int i = 1; i <= 3; i++)
+        {
+            hub.PublishSnapshotForTest(Snapshot(t0.AddSeconds(i), [Disk(0, 0.2, AlertLevel.Critical)], [Volume("C:", 0)]));
+            vm.ApplyLatestSnapshot();
+            Assert.AreSame(first, disk.TooltipText, $"tick {i}: 表示が同じ（0%）なら組み直さない");
+        }
+
+        hub.PublishSnapshotForTest(Snapshot(t0.AddSeconds(4), [Disk(0, 40, AlertLevel.Critical)], [Volume("C:", 0)]));
+        vm.ApplyLatestSnapshot();
+        Assert.AreNotSame(first, disk.TooltipText);
+        StringAssert.Contains(disk.TooltipText, "Busy 40% · 高 Busy が継続（解除待ち）");
+
+        hub.PublishSnapshotForTest(Snapshot(t0.AddSeconds(5), [Disk(0, 100, AlertLevel.Critical)], [Volume("C:", 0)]));
+        vm.ApplyLatestSnapshot();
+        Assert.IsTrue(disk.TooltipText.EndsWith("Busy 100% · 高 Busy が継続", StringComparison.Ordinal), disk.TooltipText);
+
+        hub.PublishSnapshotForTest(Snapshot(t0.AddSeconds(6), [Disk(0, 100, AlertLevel.Critical)], [Volume("C:", 0)]) with { UnavailableSources = MetricSources.Disk });
+        vm.ApplyLatestSnapshot();
+        Assert.AreEqual("—", disk.TooltipText);
+
+        hub.PublishSnapshotForTest(Snapshot(t0.AddSeconds(7), [Disk(0, 100, AlertLevel.Critical)], [Volume("C:", 0)]));
+        vm.ApplyLatestSnapshot();
+        Assert.IsTrue(disk.TooltipText.EndsWith("Busy 100% · 高 Busy が継続", StringComparison.Ordinal), "取得不能から戻ったら組み直す");
+    }
 }

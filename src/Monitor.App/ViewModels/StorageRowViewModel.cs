@@ -40,6 +40,18 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     private AlertLevel _busyAlertLevel;
     private AlertLevel _temperatureAlertLevel;
     private bool _isBusyAlertHolding;
+    private bool _isReadZero;
+    private bool _isWriteZero;
+    private bool _isBusyZero;
+
+    // ディスク見出し行のツールチップを組み立てた入力。同じなら組み直さない（毎秒の文字列確保を避ける）。
+    private bool _diskTooltipInputsValid;
+    private string? _diskTooltipModel;
+    private int _diskTooltipDriveNumber;
+    private ulong _diskTooltipCapacity;
+    private string? _diskTooltipBusyText;
+    private bool _diskTooltipHasBusyAlert;
+    private bool _diskTooltipHolding;
 
     // ----- ディスク見出し行 (Kind = Disk) -----
     private string _modelText = string.Empty;
@@ -100,6 +112,17 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     /// bool なので、解除待ちに入るとき・出るときだけ通知する。</summary>
     public bool IsBusyAlertHolding { get => _isBusyAlertHolding; private set => SetProperty(ref _isBusyAlertHolding, value); }
 
+    /// <summary>読み込みがゼロ（<see cref="ReadText"/> が "·"）。XAML 側で文字を沈める色の切り替えに使う。
+    /// 色のトリガーが <see cref="ReadText"/> を直接購読すると、非ゼロの値同士の変化（"12M"→"13M"）でも
+    /// トリガー側のバインドが毎回動いて確保が増えるため、ゼロかどうかの変化だけを bool で伝える。</summary>
+    public bool IsReadZero { get => _isReadZero; private set => SetProperty(ref _isReadZero, value); }
+
+    /// <summary>書き込みがゼロ（<see cref="WriteText"/> が "·"）。<see cref="IsReadZero"/> と同じ理由で bool にしている。</summary>
+    public bool IsWriteZero { get => _isWriteZero; private set => SetProperty(ref _isWriteZero, value); }
+
+    /// <summary>Busy% がゼロ（<see cref="BusyPercentText"/> が "0%"）。<see cref="IsReadZero"/> と同じ理由で bool にしている。</summary>
+    public bool IsBusyZero { get => _isBusyZero; private set => SetProperty(ref _isBusyZero, value); }
+
     // ----- ディスク見出し行用プロパティ -----
 
     /// <summary>モデル名。空なら "Disk {番号}"。</summary>
@@ -151,6 +174,38 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     /// 行の構成が変わったときだけ値が変わる。</summary>
     public bool IsLastInGroup { get => _isLastInGroup; private set => SetProperty(ref _isLastInGroup, value); }
 
+    /// <summary>R/W のゼロ表示（<c>SidebarViewModel.ShortRate</c> が 1 B/s 未満で返す文字）。</summary>
+    internal const string ZeroRateText = "·";
+
+    /// <summary>Busy% のゼロ表示（<see cref="Monitor.Core.Formatting.ByteFormatter.Percent"/> の 0 の結果）。</summary>
+    internal const string ZeroPercentText = "0%";
+
+    /// <summary>ディスク見出し行のツールチップの入力を前回と比べ、変わっていれば記憶して true を返す。
+    /// false なら現在の <see cref="TooltipText"/> をそのまま使えばよい（文字列を組み直さない）。
+    /// 比較は値の等値比較だけで、確保しない。</summary>
+    internal bool UpdateDiskTooltipInputs(string? model, int driveNumber, ulong capacity, string busyPercentText, bool hasBusyAlert, bool holding)
+    {
+        if (_diskTooltipInputsValid &&
+            string.Equals(_diskTooltipModel, model, StringComparison.Ordinal) &&
+            _diskTooltipDriveNumber == driveNumber &&
+            _diskTooltipCapacity == capacity &&
+            string.Equals(_diskTooltipBusyText, busyPercentText, StringComparison.Ordinal) &&
+            _diskTooltipHasBusyAlert == hasBusyAlert &&
+            _diskTooltipHolding == holding)
+        {
+            return false;
+        }
+
+        _diskTooltipInputsValid = true;
+        _diskTooltipModel = model;
+        _diskTooltipDriveNumber = driveNumber;
+        _diskTooltipCapacity = capacity;
+        _diskTooltipBusyText = busyPercentText;
+        _diskTooltipHasBusyAlert = hasBusyAlert;
+        _diskTooltipHolding = holding;
+        return true;
+    }
+
     /// <summary>ツリー線の位置を設定する。<c>SidebarViewModel</c> が行の並びを組み立てるときに呼ぶ。
     /// 見出し行・未解決ボリューム・ネットワーク行は (false, false)。</summary>
     public void SetTreePosition(bool isInDiskGroup, bool isLastInGroup)
@@ -164,7 +219,8 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         Kind = StorageRowKind.Disk;
         ModelText = BusTypeText = ReadText = WriteText = BusyPercentText = TemperatureText = TooltipText = "—";
         AlertLevel = BusyAlertLevel = TemperatureAlertLevel = AlertLevel.None;
-        IsBusyAlertHolding = false;
+        IsBusyAlertHolding = IsReadZero = IsWriteZero = IsBusyZero = false;
+        _diskTooltipInputsValid = false;
         WriteHistory = Array.Empty<float>();
     }
 
@@ -206,6 +262,9 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         BusyAlertLevel = busyAlertLevel;
         TemperatureAlertLevel = temperatureAlertLevel;
         IsBusyAlertHolding = isBusyAlertHolding && busyAlertLevel != AlertLevel.None;
+        IsReadZero = string.Equals(readText, ZeroRateText, StringComparison.Ordinal);
+        IsWriteZero = string.Equals(writeText, ZeroRateText, StringComparison.Ordinal);
+        IsBusyZero = string.Equals(busyPercentText, ZeroPercentText, StringComparison.Ordinal);
 
         PushWriteHistory(writeBytesPerSec);
     }

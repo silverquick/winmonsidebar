@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -238,8 +239,7 @@ public sealed class StorageDiskRowAlertStyleTests
 
         Assert.AreEqual(2, trigger.Conditions.Count);
         Condition animation = trigger.Conditions.Single(c => !Equals(c.Value, level));
-        var animationBinding = (Binding)animation.Binding;
-        Assert.IsInstanceOfType<bool>(animationBinding.Source, "ClientAreaAnimation（x:Static の bool）を条件にする");
+        AssertClientAreaAnimationBinding((Binding)animation.Binding);
         Assert.AreEqual("True", animation.Value?.ToString());
 
         var begin = (BeginStoryboard)trigger.EnterActions.Single();
@@ -247,6 +247,194 @@ public sealed class StorageDiskRowAlertStyleTests
         Assert.IsFalse(string.IsNullOrEmpty(begin.Name));
         Assert.AreEqual(begin.Name, ((StopStoryboard)trigger.ExitActions.Single()).BeginStoryboardName,
             "レベルが変わったら進行中のパルスを止める");
+    }
+
+    /// <summary>OS のアニメーション設定は、読み込み時の bool を固定する x:Static ではなく、静的プロパティへの
+    /// バインド（StaticPropertyChanged で追従する）で参照する。</summary>
+    internal static void AssertClientAreaAnimationBinding(Binding binding)
+    {
+        Assert.IsNull(binding.Source, "x:Static の値を Source に固定しない");
+        PropertyInfo property = binding.Path.PathParameters.OfType<PropertyInfo>().Single();
+        Assert.AreEqual(typeof(SystemParameters), property.DeclaringType);
+        Assert.AreEqual(nameof(SystemParameters.ClientAreaAnimation), property.Name);
+    }
+
+    [TestMethod]
+    [DataRow(AlertLevel.Caution, 0.45, 2)]
+    [DataRow(AlertLevel.Critical, 0.25, 3)]
+    public void SharedPulseStoryboard_AnimatesOnlyTheStyledElementsOpacity(AlertLevel level, double to, int repeats)
+    {
+        Storyboard storyboard = level == AlertLevel.Caution ? AlertPulse.CautionStoryboard : AlertPulse.CriticalStoryboard;
+        Assert.IsTrue(storyboard.IsFrozen, "共通の Storyboard は凍結して共有する");
+        var animation = (DoubleAnimation)storyboard.Children.Single();
+        Assert.IsNull(Storyboard.GetTargetName(animation), "スタイル適用先そのもの（マーカー・バッジ枠）を動かす");
+        Assert.AreEqual(nameof(UIElement.Opacity), Storyboard.GetTargetProperty(animation).Path);
+        Assert.AreEqual(1.0, animation.From);
+        Assert.AreEqual(to, animation.To);
+        Assert.AreEqual(TimeSpan.FromSeconds(0.6), animation.Duration.TimeSpan, "1 周期 1.2 秒（下げ 0.6 秒、戻し 0.6 秒）");
+        Assert.IsTrue(animation.AutoReverse);
+        Assert.AreEqual(new RepeatBehavior(repeats), animation.RepeatBehavior);
+        Assert.AreEqual(FillBehavior.Stop, animation.FillBehavior, "終了後は静的な表示（不透明度 1.0）に戻す");
+    }
+
+    /// <summary>実際の要素に、発報 → 昇格 → 解除待ちに入る → 解除待ちから出る → 解除 の順に状態を流し、
+    /// マーカーと Busy バッジの枠の Opacity とクロックの状態を確かめる。</summary>
+    [STATestMethod]
+    public void Pulse_RuntimeSequence_StartsOnAlertAndPromotion_StopsOnHoldingAndClear()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        var row = new StorageRowViewModel("#0");
+        UpdateBusy(row, AlertLevel.None, holding: false, "10%");
+        Rectangle marker = Styled<Rectangle>(resources, "StorageRowMarkerStyle", row);
+        Border busyBadge = Styled<Border>(resources, "StorageBusyBadgeStyle", row);
+        Border temperatureBadge = Styled<Border>(resources, "StorageTemperatureBadgeStyle", row);
+        Storyboard caution = AlertPulse.CautionStoryboard;
+        Storyboard critical = AlertPulse.CriticalStoryboard;
+
+        Assert.AreEqual(ClockState.Stopped, StateOf(caution, busyBadge));
+        Assert.AreEqual(1.0, busyBadge.Opacity);
+
+        // 発報（注意）: マーカーと Busy バッジがパルスする。温度バッジは動かない。
+        UpdateBusy(row, AlertLevel.Caution, holding: false, "97%");
+        Assert.AreEqual(ClockState.Active, StateOf(caution, marker));
+        Assert.AreEqual(ClockState.Active, StateOf(caution, busyBadge));
+        Assert.AreEqual(ClockState.Stopped, StateOf(caution, temperatureBadge));
+        AssertTrough(caution, busyBadge, 0.45);
+        AssertTrough(caution, marker, 0.45);
+        Assert.AreEqual(1.0, temperatureBadge.Opacity);
+
+        // 昇格（危険）: 注意のパルスを止め、危険のパルスを始める。
+        UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(caution, busyBadge));
+        Assert.AreEqual(ClockState.Stopped, StateOf(caution, marker));
+        Assert.AreEqual(ClockState.Active, StateOf(critical, busyBadge));
+        Assert.AreEqual(ClockState.Active, StateOf(critical, marker));
+        AssertTrough(critical, busyBadge, 0.25);
+        AssertTrough(critical, marker, 0.25);
+
+        // 解除待ちに入る: Busy バッジのパルスだけを止める（実線枠は透明、破線に切り替わる）。マーカーは続ける。
+        UpdateBusy(row, AlertLevel.Critical, holding: true, "0%");
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(critical, busyBadge));
+        Assert.AreEqual(1.0, busyBadge.Opacity);
+        Assert.AreEqual(ClockState.Active, StateOf(critical, marker));
+
+        // 解除待ちから出る: パルスを新しく始めない。実線枠は不透明度 1.0 の静的な警告色で戻る。
+        UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(critical, busyBadge));
+        Assert.AreEqual(ClockState.Stopped, StateOf(caution, busyBadge));
+        Assert.AreEqual(1.0, busyBadge.Opacity);
+        Assert.AreEqual(CriticalColor, ColorOf(busyBadge.BorderBrush));
+
+        // 解除: すべて止まり、不透明度 1.0 に戻る。
+        UpdateBusy(row, AlertLevel.None, holding: false, "10%");
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(critical, marker));
+        Assert.AreEqual(1.0, marker.Opacity);
+        Assert.AreEqual(1.0, busyBadge.Opacity);
+    }
+
+    [STATestMethod]
+    public void Pulse_TemperatureBadge_StartsOnTemperatureAlertOnly()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        StorageRowViewModel row = CreateDiskRow(AlertLevel.None, AlertLevel.None, busyText: "10%");
+        Border busyBadge = Styled<Border>(resources, "StorageBusyBadgeStyle", row);
+        Border temperatureBadge = Styled<Border>(resources, "StorageTemperatureBadgeStyle", row);
+
+        row.UpdateAsDisk("Test Disk", "SATA HDD", "·", "1.2M", "10%", "60°C", 0, "",
+            AlertLevel.Caution, AlertLevel.None, AlertLevel.Caution);
+        AlertPulseTestSupport.PumpBindings();
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CautionStoryboard, temperatureBadge));
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CautionStoryboard, busyBadge));
+        AssertTrough(AlertPulse.CautionStoryboard, temperatureBadge, 0.45);
+        Assert.AreEqual(1.0, busyBadge.Opacity);
+    }
+
+    /// <summary>常駐中に OS のアニメーション設定を切り替えたときに、パルスの停止と開始が追従する。</summary>
+    [STATestMethod]
+    public void Pulse_FollowsClientAreaAnimationChangesWhileRunning()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        var row = new StorageRowViewModel("#0");
+        UpdateBusy(row, AlertLevel.None, holding: false, "10%");
+        Rectangle marker = Styled<Rectangle>(resources, "StorageRowMarkerStyle", row);
+        Border busyBadge = Styled<Border>(resources, "StorageBusyBadgeStyle", row);
+
+        UpdateBusy(row, AlertLevel.Caution, holding: false, "97%");
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CautionStoryboard, marker));
+        AssertTrough(AlertPulse.CautionStoryboard, marker, 0.45);
+
+        // パルス中に無効にする: ExitActions で止まり、不透明度 1.0 に戻る。
+        animation.Set(false);
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CautionStoryboard, marker));
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CautionStoryboard, busyBadge));
+        Assert.AreEqual(1.0, marker.Opacity);
+        Assert.AreEqual(1.0, busyBadge.Opacity);
+
+        // 無効の間に昇格しても、パルスは出ない（色だけ変わる）。
+        UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, marker));
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, busyBadge));
+        Assert.AreEqual(CriticalColor, ColorOf(marker.Fill));
+
+        // 有効に戻すと、条件が成立したことで現在のレベルのパルスが始まる（読み込み時の値に固定されていない）。
+        animation.Set(true);
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, marker));
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, busyBadge));
+    }
+
+    private static void UpdateBusy(StorageRowViewModel row, AlertLevel busy, bool holding, string busyText)
+    {
+        row.UpdateAsDisk("Test Disk", "SATA HDD", "·", "1.2M", busyText, "40°C", 0, "",
+            alertLevel: busy, busyAlertLevel: busy, temperatureAlertLevel: AlertLevel.None, isBusyAlertHolding: holding);
+        AlertPulseTestSupport.PumpBindings();
+        AlertPulseTestSupport.PumpFrame();
+    }
+
+    /// <summary>クロックの状態。開始・停止はクロックの次のティックで状態に反映されるため、呼び出し側で
+    /// <see cref="AlertPulseTestSupport.PumpFrame"/> してから読む。一度も適用していない Storyboard は Stopped とみなす
+    /// （WPF の GetCurrentState は未適用だと InvalidOperationException を投げる）。</summary>
+    private static ClockState StateOf(Storyboard storyboard, FrameworkElement element)
+    {
+        try
+        {
+            return storyboard.GetCurrentState(element);
+        }
+        catch (InvalidOperationException)
+        {
+            return ClockState.Stopped;
+        }
+    }
+
+    /// <summary>パルスの谷（0.6 秒）へ移動し、対象の不透明度が振幅どおりになることを確かめる。</summary>
+    private static void AssertTrough(Storyboard storyboard, FrameworkElement element, double expected)
+    {
+        storyboard.SeekAlignedToLastTick(element, TimeSpan.FromMilliseconds(600), TimeSeekOrigin.BeginTime);
+        Assert.AreEqual(expected, element.Opacity, 1e-8);
+    }
+
+    // ----- ゼロ値の判定（文字列を購読しない） -----
+
+    [TestMethod]
+    public void ZeroValueTriggers_BindToBoolsInsteadOfTheDisplayedText()
+    {
+        var document = XDocument.Load(System.IO.Path.Combine(AppContext.BaseDirectory, "TestData", "Dark.xaml"));
+        string[] textBindings = ["{Binding ReadText}", "{Binding WriteText}", "{Binding BusyPercentText}"];
+        foreach (string key in new[] { "StorageReadStyle", "StorageWriteStyle", "StorageBusyStyle" })
+        {
+            XElement style = document.Descendants(Presentation + "Style").Single(e => (string?)e.Attribute(Xaml + "Key") == key);
+            string?[] bindings = style.Descendants(Presentation + "DataTrigger").Select(t => (string?)t.Attribute("Binding")).ToArray();
+            Assert.IsFalse(bindings.Any(b => textBindings.Contains(b)), $"{key} のトリガーが表示文字列を購読している");
+        }
     }
 
     [STATestMethod]

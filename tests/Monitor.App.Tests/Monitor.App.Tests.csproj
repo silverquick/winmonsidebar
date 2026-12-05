@@ -19,6 +19,9 @@
     <None Include="..\..\src\Monitor.App\Views\SidebarWindow.xaml"
           Link="TestData\SidebarWindow.xaml"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\src\Monitor.App\Themes\Dark.xaml"
+          Link="TestData\Dark.xaml"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

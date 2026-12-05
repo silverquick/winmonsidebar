@@ -253,12 +253,18 @@
            パルスさせる（Busy は BusyAlertLevel、温度は TemperatureAlertLevel を別々に見る）。
          - Busy 継続警告の解除待ち（IsBusyAlertHolding）は、Busy バッジを破線にし、数字を通常色に戻す。
            マーカーは警告色のまま（行としてはまだ警告中）。
-         行全体を囲む枠はやめた。DropShadowEffect のグローや半透明の背景は、環境（GPU/RDP 等）によっては
-         ほぼ見えない・かえって視認しづらいとの実機フィードバックがあり使わない。
+         行全体を囲む枠はやめた。警告を示すための DropShadowEffect のグローや半透明の背景（警告状態で切り替える
+         背景）は、環境（GPU/RDP 等）によってはほぼ見えない・かえって視認しづらいとの実機フィードバックがあり
+         使わない。警告の有無にかかわらず常に表示している見出し行の背景（StorageDiskHeaderStyle の #0D）は
+         グループの頭を示すためのもので、この禁止の対象外。
          パルスはいずれも共通の凍結済み Storyboard（AlertPulse）を使い、OS のアニメーション表示設定
-         （ClientAreaAnimation）が有効なときだけ走らせる。ExitActions で StopStoryboard するのは、パルス中に
-         レベルが変わった（解除、または Caution/Critical 間の遷移）ときに、中途半端な不透明度のまま固まる・
-         解除後も点滅し続けるのを防ぐため。 -->
+         （ClientAreaAnimation）が有効なときだけ走らせる。設定は x:Static（読み込み時の値の固定）ではなく
+         静的プロパティへのバインド {Binding Path=(SystemParameters.ClientAreaAnimation)} で参照し、
+         SystemParameters.StaticPropertyChanged により常駐中の設定変更にも追従する。ExitActions で
+         StopStoryboard するのは、パルス中にレベルが変わった（解除、または Caution/Critical 間の遷移）ときや
+         アニメーション設定が無効になったときに、中途半端な不透明度のまま固まる・点滅し続けるのを防ぐため。
+         ゼロ値を沈める色は、文字列（ReadText 等）ではなく bool（IsReadZero 等）を見る。文字列を購読すると
+         非ゼロの値同士の変化でもトリガーのバインドが毎秒動き、確保が増えるため。 -->
 
     <!-- ゼロ値（R/W の "·"、Busy の "0%"）を沈める色。SidebarSubTextBrush(#9AA0A6) よりかなり暗い。 -->
     <SolidColorBrush x:Key="StorageIdleBrush" Color="#565B62" />
@@ -271,7 +277,7 @@
     <!-- ボリュームのドライブ文字。通常の太さにし、見出し行の型番（白の SemiBold）との強弱を付ける。 -->
     <SolidColorBrush x:Key="StorageDriveLetterBrush" Color="#C9CDD2" />
 
-    <!-- 見出し行の背景だけ。枠は持たない。上に 1px マージンを空けてグループ間の区切りにする
+    <!-- 見出し行の背景だけ（常に同じ色。警告状態では変えない）。枠は持たない。上に 1px マージンを空けてグループ間の区切りにする
          （最初のグループの上に空いても実害は無いため先頭だけ特別扱いはしていない）。 -->
     <Style x:Key="StorageDiskHeaderStyle" TargetType="Border">
         <Setter Property="Background" Value="#0DFFFFFF" />
@@ -294,7 +300,7 @@
             <MultiDataTrigger>
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
-                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                    <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="MarkerCautionPulse"
@@ -307,7 +313,7 @@
             <MultiDataTrigger>
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
-                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                    <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="MarkerCriticalPulse"
@@ -339,7 +345,7 @@
             <MultiDataTrigger>
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
-                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                    <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="BusyBadgeCautionPulse"
@@ -352,7 +358,7 @@
             <MultiDataTrigger>
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
-                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                    <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="BusyBadgeCriticalPulse"
@@ -362,6 +368,16 @@
                     <StopStoryboard BeginStoryboardName="BusyBadgeCriticalPulse" />
                 </MultiDataTrigger.ExitActions>
             </MultiDataTrigger>
+            <!-- 解除待ちに入ったら、進行中の Busy のパルスを止める（実線枠は透明になり破線に切り替わるので、
+                 隠れたまま進んだパルスが解除待ちから出たときに途中の不透明度で見えるのを防ぐ）。解除待ちから
+                 出ただけではパルスを新しく始めない（ExitActions を持たない）。BeginStoryboard の名前を参照するため、
+                 パルスの MultiDataTrigger より後に置く。 -->
+            <DataTrigger Binding="{Binding IsBusyAlertHolding}" Value="True">
+                <DataTrigger.EnterActions>
+                    <StopStoryboard BeginStoryboardName="BusyBadgeCautionPulse" />
+                    <StopStoryboard BeginStoryboardName="BusyBadgeCriticalPulse" />
+                </DataTrigger.EnterActions>
+            </DataTrigger>
         </Style.Triggers>
     </Style>
 
@@ -401,7 +417,7 @@
             <MultiDataTrigger>
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
-                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                    <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="TemperatureBadgeCautionPulse"
@@ -414,7 +430,7 @@
             <MultiDataTrigger>
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
-                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                    <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="TemperatureBadgeCriticalPulse"
@@ -431,7 +447,7 @@
     <Style x:Key="StorageReadStyle" TargetType="TextBlock" BasedOn="{StaticResource ProcessValueStyle}">
         <Setter Property="Foreground" Value="{StaticResource DiskAccentBrush}" />
         <Style.Triggers>
-            <DataTrigger Binding="{Binding ReadText}" Value="·">
+            <DataTrigger Binding="{Binding IsReadZero}" Value="True">
                 <Setter Property="Foreground" Value="{StaticResource StorageIdleBrush}" />
             </DataTrigger>
         </Style.Triggers>
@@ -439,7 +455,7 @@
     <Style x:Key="StorageWriteStyle" TargetType="TextBlock" BasedOn="{StaticResource ProcessValueStyle}">
         <Setter Property="Foreground" Value="{StaticResource DiskWriteAccentBrush}" />
         <Style.Triggers>
-            <DataTrigger Binding="{Binding WriteText}" Value="·">
+            <DataTrigger Binding="{Binding IsWriteZero}" Value="True">
                 <Setter Property="Foreground" Value="{StaticResource StorageIdleBrush}" />
             </DataTrigger>
         </Style.Triggers>
@@ -449,7 +465,7 @@
          Foreground へ直接バインドしないため、通常色はスタイルの既定（SidebarSubTextBrush）になる。 -->
     <Style x:Key="StorageBusyStyle" TargetType="TextBlock" BasedOn="{StaticResource ProcessValueStyle}">
         <Style.Triggers>
-            <DataTrigger Binding="{Binding BusyPercentText}" Value="0%">
+            <DataTrigger Binding="{Binding IsBusyZero}" Value="True">
                 <Setter Property="Foreground" Value="{StaticResource StorageIdleBrush}" />
             </DataTrigger>
             <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">

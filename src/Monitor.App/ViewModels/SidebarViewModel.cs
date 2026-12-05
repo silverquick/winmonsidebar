@@ -1140,13 +1140,17 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         string busyPercentText = ByteFormatter.Percent(d.BusyPercent);
         double? temperature = d.TemperatureC ?? FindStorageTemperature(thermal.StorageTemperatures, d.Model);
         string temperatureText = ByteFormatter.Temperature(temperature);
-        string tooltipText = BuildDiskTooltip(d);
         double writeBytesPerSec = d.WriteBytesPerSec;
         AlertLevel temperatureAlertLevel = AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd);
         AlertLevel busyAlertLevel = d.BusyAlertLevel;
         // 行の総合レベル（左端マーカー）は温度と Busy の高い方。Busy と温度のバッジはそれぞれのレベルだけを見る。
         AlertLevel alertLevel = MaxLevel(temperatureAlertLevel, busyAlertLevel);
         bool isBusyAlertHolding = IsBusyAlertHolding(d);
+        // ツールチップは表示に使う値が変わったときだけ組み直す（解除待ちで値が止まっている間は毎秒作らない）。
+        string tooltipText = row.UpdateDiskTooltipInputs(
+            d.Model, d.PhysicalDriveNumber, d.CapacityBytes, busyPercentText, busyAlertLevel != AlertLevel.None, isBusyAlertHolding)
+            ? BuildDiskTooltip(d, busyPercentText, isBusyAlertHolding)
+            : row.TooltipText;
 
         row.UpdateAsDisk(
             modelText, busTypeText, readText, writeText, busyPercentText, temperatureText, writeBytesPerSec, tooltipText,
@@ -1224,34 +1228,39 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    /// <summary>物理ディスク見出し行のツールチップ。バス種別・Busy% は行本体に表示されるためここでは出さず、
-    /// 行に出ていない情報（物理ディスク番号・総容量）を出す。モデル名は行側が TextTrimming で省略され得るため、
-    /// 確認用にフルの値をここにも残す。</summary>
-    private static string BuildDiskTooltip(DiskDeviceSnapshot device)
+    /// <summary>物理ディスク見出し行のツールチップ。バス種別・Busy% は行本体に表示されるが、行に出ていない情報
+    /// （物理ディスク番号・総容量）と、見出しの無い Busy% 列が何の百分率かを補う。モデル名は行側が TextTrimming で
+    /// 省略され得るため、確認用にフルの値をここにも残す。
+    /// 呼び出し側（<see cref="ApplyDiskRow"/>）は入力が変わったときだけ呼ぶ。組み立ては
+    /// <see cref="DefaultInterpolatedStringHandler"/>（プールしたバッファ）で行い、確保は結果の文字列と総容量の整形だけにする
+    /// （中間の List・部分文字列・Join は作らない）。解除待ちのあり／なしは末尾のリテラルを切り替えるだけ。</summary>
+    internal static string BuildDiskTooltip(DiskDeviceSnapshot device, string busyPercentText, bool isBusyAlertHolding)
     {
-        var parts = new List<string>(5);
+        var builder = new DefaultInterpolatedStringHandler(0, 0, CultureInfo.InvariantCulture);
         if (!string.IsNullOrWhiteSpace(device.Model))
         {
-            parts.Add(device.Model);
+            builder.AppendLiteral(device.Model);
+            builder.AppendLiteral(" · ");
         }
 
-        parts.Add(string.Create(CultureInfo.InvariantCulture, $"物理ディスク {device.PhysicalDriveNumber}"));
+        builder.AppendLiteral("物理ディスク ");
+        builder.AppendFormatted(device.PhysicalDriveNumber);
 
         if (device.CapacityBytes > 0)
         {
-            parts.Add(string.Create(CultureInfo.InvariantCulture, $"総容量 {ByteFormatter.Bytes(device.CapacityBytes)}"));
+            builder.AppendLiteral(" · 総容量 ");
+            builder.AppendLiteral(ByteFormatter.Bytes(device.CapacityBytes));
         }
 
-        // 行の Busy% 列には見出しラベルを置く幅が無い（付けるとモデル名列を削ることになる）ため、
-        // 何の百分率かはここで補う。
-        parts.Add(string.Create(CultureInfo.InvariantCulture, $"Busy {ByteFormatter.Percent(device.BusyPercent)}"));
+        builder.AppendLiteral(" · Busy ");
+        builder.AppendLiteral(busyPercentText);
 
         if (device.BusyAlertLevel != AlertLevel.None)
         {
-            parts.Add(IsBusyAlertHolding(device) ? "高 Busy が継続（解除待ち）" : "高 Busy が継続");
+            builder.AppendLiteral(isBusyAlertHolding ? " · 高 Busy が継続（解除待ち）" : " · 高 Busy が継続");
         }
 
-        return string.Join(" · ", parts);
+        return builder.ToStringAndClear();
     }
 
     /// <summary>ボリューム行/ネットワーク行のツールチップ。ファイルシステムとボリューム総容量は行本体に

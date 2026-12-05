@@ -406,13 +406,23 @@ public sealed class SectionExpander : HeaderedContentControl
             Conditions =
             {
                 new Condition(new Binding(nameof(AlertLevel)) { RelativeSource = RelativeSource.Self }, level),
-                new Condition(new Binding { Source = SystemParameters.ClientAreaAnimation }, true),
+                new Condition(CreateClientAreaAnimationBinding(), true),
             },
         };
         trigger.EnterActions.Add(begin);
         trigger.ExitActions.Add(new StopStoryboard { BeginStoryboardName = begin.Name });
         template.Triggers.Add(trigger);
     }
+
+    /// <summary>OS のアニメーション表示設定（<see cref="SystemParameters.ClientAreaAnimation"/>）への静的プロパティの
+    /// バインド。<c>Source = SystemParameters.ClientAreaAnimation</c> は組み立て時の bool を固定してしまうため、
+    /// XAML の <c>{Binding Path=(SystemParameters.ClientAreaAnimation)}</c> と同じく静的プロパティを Path に指定し、
+    /// <see cref="SystemParameters.StaticPropertyChanged"/> で常駐中の設定変更に追従させる（無効化で ExitActions が走る）。</summary>
+    internal static Binding CreateClientAreaAnimationBinding() =>
+        new()
+        {
+            Path = new PropertyPath("(0)", typeof(SystemParameters).GetProperty(nameof(SystemParameters.ClientAreaAnimation))!),
+        };
 
     private static Geometry CreateFrozenGeometry(string pathData)
     {

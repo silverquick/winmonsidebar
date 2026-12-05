@@ -31,7 +31,7 @@ public sealed class SectionExpanderAlertPulseTests
         Assert.AreEqual(RelativeSourceMode.Self, alertBinding.RelativeSource.Mode);
 
         var animationCondition = pulseTrigger.Conditions.Single(condition => Equals(condition.Value, true));
-        Assert.AreEqual(SystemParameters.ClientAreaAnimation, ((Binding)animationCondition.Binding).Source);
+        StorageDiskRowAlertStyleTests.AssertClientAreaAnimationBinding((Binding)animationCondition.Binding);
 
         var begin = (BeginStoryboard)pulseTrigger.EnterActions.Single();
         var stop = (StopStoryboard)pulseTrigger.ExitActions.Single();
@@ -114,6 +114,54 @@ public sealed class SectionExpanderAlertPulseTests
 
         Assert.AreEqual(1.0, accent.Opacity);
         Assert.AreEqual(1.0, summary.Opacity);
+    }
+
+    /// <summary>常駐中に OS のアニメーション設定を切り替えたときに、見出しのパルスの停止と開始が追従する（B-27 のレビュー対応）。</summary>
+    [STATestMethod]
+    public void Template_PulseFollowsClientAreaAnimationChanges()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        var section = new SectionExpander { IsExpanded = false };
+        section.ApplyTemplate();
+        var accent = (UIElement)section.Template.FindName("PART_AccentBar", section);
+        Storyboard caution = ((BeginStoryboard)FindPulseTrigger(section.Template, AlertLevel.Caution).EnterActions.Single()).Storyboard;
+        Storyboard critical = ((BeginStoryboard)FindPulseTrigger(section.Template, AlertLevel.Critical).EnterActions.Single()).Storyboard;
+
+        section.AlertLevel = AlertLevel.Caution;
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Active, caution.GetCurrentState(section));
+        caution.SeekAlignedToLastTick(section, TimeSpan.FromMilliseconds(600), TimeSeekOrigin.BeginTime);
+        Assert.AreEqual(0.45, accent.Opacity, 1e-8);
+
+        // パルス中に無効にすると止まる。
+        animation.Set(false);
+        AssertStopsOnNextFrame(caution, section);
+        Assert.AreEqual(1.0, accent.Opacity);
+
+        // 無効の間の昇格ではパルスしない。
+        section.AlertLevel = AlertLevel.Critical;
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOrStopped(critical, section));
+
+        // 有効に戻すと、現在のレベルのパルスが始まる。
+        animation.Set(true);
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Active, critical.GetCurrentState(section));
+
+        section.AlertLevel = AlertLevel.None;
+        AssertStopsOnNextFrame(critical, section);
+    }
+
+    private static ClockState StateOrStopped(Storyboard storyboard, FrameworkElement element)
+    {
+        try
+        {
+            return storyboard.GetCurrentState(element);
+        }
+        catch (InvalidOperationException)
+        {
+            return ClockState.Stopped; // 一度も開始していない
+        }
     }
 
     private static MultiDataTrigger FindPulseTrigger(ControlTemplate template, AlertLevel level)
