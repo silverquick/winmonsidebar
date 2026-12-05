@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using Monitor.App.Diagnostics;
 using Monitor.App.Settings;
 using Monitor.App.Shell;
 using Monitor.App.ViewModels;
@@ -17,12 +18,16 @@ public partial class SidebarWindow : AppBarWindow
 
     private readonly SidebarViewModel _viewModel;
     private readonly AppSettings _settings;
+    private readonly bool _isElevated;
 
-    public SidebarWindow(MetricsHub hub, AppSettings settings)
+    /// <param name="isElevated">管理者として昇格して動いているか。昇格しているときは「管理者で再起動」を出さない。</param>
+    public SidebarWindow(MetricsHub hub, AppSettings settings, bool isElevated)
     {
         InitializeComponent();
 
         _settings = settings;
+        _isElevated = isElevated;
+        ApplyRestartAsAdminAvailability(isElevated, RestartAsAdminMenuItem, RestartAsAdminButton);
 
         Edge = Enum.TryParse(settings.Edge, ignoreCase: true, out AppBarEdge edge) ? edge : AppBarEdge.Right;
 
@@ -41,7 +46,28 @@ public partial class SidebarWindow : AppBarWindow
 
     private void OnExitMenuItemClick(object sender, RoutedEventArgs e)
     {
+        ShutdownTrace.Current.Log("menu: 「終了」を選択");
+        ShutdownTrace.Current.TrySetReason(ShutdownReason.ExitMenu);
         System.Windows.Application.Current.Shutdown();
+    }
+
+    /// <summary>
+    /// 昇格しているときは「管理者で再起動」の入口（右クリックメニューと温度欄のボタン）を隠して押せなくする。
+    /// 昇格した状態で選ぶと UAC を出さずに新しいプロセスを起動し、旧プロセスの終了が新プロセスのミューテックス待ち（5 秒）を
+    /// 超えると新旧どちらも消えるため、そもそも選べないようにする。
+    /// </summary>
+    internal static void ApplyRestartAsAdminAvailability(bool isElevated, params UIElement?[] entryPoints)
+    {
+        foreach (UIElement? element in entryPoints)
+        {
+            if (element is null)
+            {
+                continue;
+            }
+
+            element.Visibility = isElevated ? Visibility.Collapsed : Visibility.Visible;
+            element.IsEnabled = !isElevated;
+        }
     }
 
     private void OnResetWidthMenuItemClick(object sender, RoutedEventArgs e)
@@ -54,12 +80,12 @@ public partial class SidebarWindow : AppBarWindow
 
     private void OnRestartAsAdminMenuItemClick(object sender, RoutedEventArgs e)
     {
-        RestartAsAdmin();
+        RestartAsAdmin("menu");
     }
 
     private void OnRestartAsAdminButtonClick(object sender, RoutedEventArgs e)
     {
-        RestartAsAdmin();
+        RestartAsAdmin("button");
     }
 
     /// <summary>
@@ -67,8 +93,15 @@ public partial class SidebarWindow : AppBarWindow
     /// 経由で AppBar の解除処理が走ってから終了するよう、Shutdown() を使う（プロセスを直接殺さない）。
     /// 新プロセスの起動自体に失敗した場合（UAC 拒否含む）は現在のインスタンスを終了させない。
     /// </summary>
-    private void RestartAsAdmin()
+    private void RestartAsAdmin(string source)
     {
+        ShutdownTrace.Current.Log($"menu: 「管理者で再起動」を選択 source={source} elevated={_isElevated}");
+        if (_isElevated)
+        {
+            // 入口は隠しているが、念のため昇格済みなら何もしない。
+            return;
+        }
+
         try
         {
             string? exePath = Process.GetCurrentProcess().MainModule?.FileName;
@@ -85,17 +118,22 @@ public partial class SidebarWindow : AppBarWindow
 
             Process.Start(startInfo);
         }
-        catch
+        catch (Exception ex)
         {
             // UAC のキャンセルや起動失敗はここで握りつぶし、現在のインスタンスは動作を継続する。
+            ShutdownTrace.Current.Log($"restart: 管理者での起動に失敗したため継続する exception={ex.GetType().Name}");
             return;
         }
 
+        ShutdownTrace.Current.TrySetReason(ShutdownReason.RestartAsAdmin);
         System.Windows.Application.Current.Shutdown();
     }
 
     protected override void OnClosed(EventArgs e)
     {
+        // Shutdown を呼ぶ経路（メニューなど）が先に記録されていなければ、最後のウィンドウが閉じたことによる終了になる
+        // （ShutdownMode.OnLastWindowClose）。記録済みなら上書きしない。
+        ShutdownTrace.Current.TrySetReason(ShutdownReason.LastWindowClosed);
         _viewModel.Dispose();
         base.OnClosed(e);
     }

@@ -420,7 +420,26 @@ VRM の欄に入る。
 
 `TopProcessCount` は `1`〜`16` の範囲にクランプされ、`Edge` に不正値が指定された場合は `"Right"` になる。`settings.json` の JSON が破損していた場合は `settings.json.bak` へ移動（古い `.bak` は上書き）してから既定値へフォールバックする。設定・ログの親ディレクトリからユーザープロファイル直下までの全パス成分（`WinMonSidebar`、`%LOCALAPPDATA%` とその祖先）と、最終ファイル・設定の `.tmp`・`.bak` がリパースポイント（ジャンクション／シンボリックリンク）なら読み書き・退避を拒否する。検証後から使用までの差し替え競合（TOCTOU）は防げない（B-19）。
 
-サイドバーを右クリックすると「最前面表示」「管理者で再起動」「幅をリセット」「終了」が出る。
+サイドバーを右クリックすると「最前面表示」「管理者で再起動」「幅をリセット」「終了」が出る。管理者として昇格しているときは「管理者で再起動」を出さない（温度欄の同じボタンも隠す）。
+
+### 終了経路のログ
+
+アプリが終了するときの経路を `app.log` に残す（B-30）。どれも終了時に 1 回だけ通る処理で書き、サンプリングの経路では書かない。再起動では新旧のプロセスのログが混ざるので、どの行にも `pid=` を付ける。
+
+| 行 | 出るとき |
+| --- | --- |
+| `menu: 「終了」を選択` / `menu: 「管理者で再起動」を選択 source=menu\|button elevated=...` | 右クリックメニューやボタンを選んだとき |
+| `restart: 管理者での起動に失敗したため継続する exception=...` | UAC のキャンセルなどで新しいプロセスを起動できなかったとき（アプリは動き続ける） |
+| `startup: 既に起動中のインスタンスがミューテックスを保持しているため終了する（5 秒待機後）` | 多重起動の判定で抜けるとき（`startup: begin` より前） |
+| `exit: SessionEnding reason=Logoff\|Shutdown` | ログオフやシャットダウンでセッションが終わるとき |
+| `window: <メッセージ> received wParam=... lParam=... origin=... shutdownReason=...` | ウィンドウが `WM_CLOSE` / `WM_SYSCOMMAND(SC_CLOSE)` / `WM_QUERYENDSESSION` / `WM_ENDSESSION` / `WM_DESTROY` を受け取ったとき。セッションの終了では `flags=shutdown\|logoff\|closeapp\|critical` も出す |
+| `window: SidebarWindow OnClosing cancel=... shutdownReason=...` / `window: SidebarWindow OnClosed shutdownReason=...` | ウィンドウを閉じる処理の開始と完了 |
+| `exit: OnExit pid=... code=<終了コード> reason=<経路>` | `Application.OnExit`（正常な終了処理） |
+| `exit: ProcessExit pid=... onExit=passed\|not-passed reason=<経路>` | プロセスの終了直前。`not-passed` なら OnExit を通らずに終わった |
+
+`reason` は最初に記録された経路で、`exit-menu`（メニューの「終了」）、`restart-as-admin`（管理者で再起動）、`mutex-not-acquired`（ミューテックスを取れなかった）、`startup-failure`（起動時の失敗）、`last-window-closed`（Shutdown を呼ぶ経路を通らずに最後のウィンドウが閉じた）、`session-ending`（セッションの終了）、`unknown`（どれにも当たらない）のどれか。
+
+`WM_CLOSE` の送り主（プロセスやウィンドウ）は Win32 では取得できない。`origin` で分かるのは、別スレッド（他プロセスを含む）から `SendMessage` で送られたか（`other-thread`）、そうでないか（`same-thread-or-posted`）だけ。アプリ自身の `Shutdown()` でも `WM_CLOSE` は届くので、`shutdownReason` と合わせて読む。`shutdownReason=unknown` のまま `WM_CLOSE` が届き、`reason=last-window-closed` で終わっていれば、外から閉じられたことになる。昇格しているときは、UIPI により同じかそれ以上の整合性レベルのプロセスしか送れない。強制終了（TerminateProcess）やネイティブのクラッシュでは、どの行も出ない。
 
 ## 実装上の注意点
 
@@ -512,6 +531,11 @@ DPI、AppBar 位置の変更イベント時のみ無効化している（判定�
 
 そのため起動時は即諦めず、ミューテックスを最大 5 秒待ってから判断する。真の多重起動では
 その待ち時間のあとに終了するだけ。
+
+昇格した状態で「管理者で再起動」を選ぶと、UAC を出さずに新しいプロセスが起動する。そのうえで旧プロセスの終了が 5 秒を超えると、
+新しいプロセスもミューテックスを取れずに終わり、2 つとも消える。そのため、昇格しているときは入口（右クリックメニューと
+温度欄のボタン）を隠し、ハンドラでも無視する。ミューテックスを取れずに抜けるときは、`startup: begin` より前でも
+`app.log` に 1 行残す（B-30）。
 
 ### 座標は物理ピクセルで扱う
 

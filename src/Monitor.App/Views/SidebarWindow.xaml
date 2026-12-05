@@ -14,7 +14,7 @@
     <shell:AppBarWindow.ContextMenu>
         <ContextMenu>
             <MenuItem Header="最前面表示" Click="OnTopmostMenuItemClick" IsCheckable="True" IsChecked="True" />
-            <MenuItem Header="管理者で再起動" Click="OnRestartAsAdminMenuItemClick" />
+            <MenuItem x:Name="RestartAsAdminMenuItem" Header="管理者で再起動" Click="OnRestartAsAdminMenuItemClick" />
             <MenuItem Header="幅をリセット" Click="OnResetWidthMenuItemClick" />
             <Separator />
             <MenuItem Header="終了" Click="OnExitMenuItemClick" />
@@ -487,7 +487,7 @@
                     <StackPanel Visibility="{Binding IsThermalElevated, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                         <TextBlock Text="CPU・マザボ温度とファン RPM には管理者権限が必要"
                                    Style="{StaticResource ElevationHintStyle}" />
-                        <Button Content="管理者で再起動" Style="{StaticResource ElevationButtonStyle}" Click="OnRestartAsAdminButtonClick" />
+                        <Button x:Name="RestartAsAdminButton" Content="管理者で再起動" Style="{StaticResource ElevationButtonStyle}" Click="OnRestartAsAdminButtonClick" />
                     </StackPanel>
 
                     <!-- 管理者権限がある場合 -->

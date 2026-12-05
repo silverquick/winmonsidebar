@@ -35,6 +35,10 @@ public partial class App : Application
 
         DispatcherUnhandledException += OnDispatcherUnhandledException;
 
+        // Shutdown を経ずに終わる経路（Environment.Exit など）も残すため、ミューテックスの判定より前に登録する。
+        // 強制終了（TerminateProcess）やネイティブのクラッシュでは呼ばれない。
+        AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+
         // AppBar が二重登録されると作業領域が二重に削られるため、多重起動は許さない。
         //
         // ただし単純に「取れなければ即終了」にすると「管理者で再起動」が競合で失敗する。
@@ -66,12 +70,16 @@ public partial class App : Application
 
         if (_singleInstanceMutex is not null && !_ownsSingleInstanceMutex)
         {
+            // startup: begin より前に抜けるが、「管理者で再起動」の競合で新旧どちらも消える場合を見分けられるよう残す。
+            ShutdownTrace.Current.Log("startup: 既に起動中のインスタンスがミューテックスを保持しているため終了する（5 秒待機後）");
+            ShutdownTrace.Current.TrySetReason(ShutdownReason.MutexNotAcquired);
             Shutdown();
             return;
         }
 
+        bool isElevated = LhmThermalProvider.IsRunningElevated();
         AppLog.Write("startup: begin");
-        AppLog.Write($"startup: elevated={LhmThermalProvider.IsRunningElevated()}");
+        AppLog.Write($"startup: elevated={isElevated}");
 
         AppSettings settings = SettingsStore.Load();
 
@@ -147,7 +155,7 @@ public partial class App : Application
 
         try
         {
-            _window = new SidebarWindow(_hub, settings);
+            _window = new SidebarWindow(_hub, settings, isElevated);
             _window.Show();
             _startupCompleted = true;
             AppLog.Write("startup: window shown");
@@ -155,6 +163,7 @@ public partial class App : Application
         catch (Exception ex)
         {
             AppLog.Write("startup: window creation failed", ex);
+            ShutdownTrace.Current.TrySetReason(ShutdownReason.StartupFailure);
             Shutdown(-1);
             return;
         }
@@ -162,6 +171,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        ShutdownTrace.Current.LogExit(e.ApplicationExitCode);
         DispatcherUnhandledException -= OnDispatcherUnhandledException;
 
         if (_hub is not null)
@@ -204,6 +214,16 @@ public partial class App : Application
         base.OnExit(e);
     }
 
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        // WPF はこのあと（キャンセルされなければ）Shutdown を呼ぶ。ログオフかシャットダウンかを残す。
+        ShutdownTrace.Current.Log($"exit: SessionEnding reason={e.ReasonSessionEnding}");
+        ShutdownTrace.Current.TrySetReason(ShutdownReason.SessionEnding);
+        base.OnSessionEnding(e);
+    }
+
+    private static void OnProcessExit(object? sender, EventArgs e) => ShutdownTrace.Current.LogProcessExit();
+
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
         try
@@ -220,6 +240,7 @@ public partial class App : Application
         {
             // 起動完了前の例外はウィンドウ無しでゾンビ化させず、OnExit 経由でクリーンアップして終了する。
             e.Handled = true;
+            ShutdownTrace.Current.TrySetReason(ShutdownReason.StartupFailure);
             Shutdown(-1);
             return;
         }

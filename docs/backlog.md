@@ -28,6 +28,18 @@
 - 影響: AV スキャン中などで書き込みが遅いと UI が引っかかる。トグルを連打すると何度も書き込む。
 - 対応案: debounce したうえでバックグラウンド保存にする。
 
+### B-30 管理者起動後に、操作なしでアプリが終了した（原因不明）（終了ログと昇格時の再起動メニュー非表示は対応済み、原因の特定は残る）
+- 種別: 信頼性 / 規模: M
+- 根拠（`1719d9e` で調査）:
+  - 2026-12-05 18:10:00 に「管理者で再起動」で昇格して起動した。18:10:07 の `thermal:` を最後に app.log が止まり、18:14 にはプロセスがなかった。ユーザーはその間何も操作しておらず、右端の帯はすぐに消えた（AppBar の解除が走った）。
+  - Application ログに `.NET Runtime` / `Application Error` / `Windows Error Reporting` の記録はない。`LocalDumps` があるのに `%LOCALAPPDATA%\CrashDumps` に Monitor.App のダンプもない。同じ PC で、11-14 の `UpsMonitor.App.exe`（.NET 10 の WPF アプリ）のクラッシュでは 3 つともそろっていたので、ネイティブのクラッシュでもマネージドの未処理例外でもない可能性が高い。
+  - 非昇格で、B-25 の補完の UNC 照会（`GetDiskFreeSpaceExW` / `GetVolumeInformationW`）を 8 スレッドから約 5 万回、アプリと同じ構成の `MetricsHub` に Z: の補完を強制して 5 分、失敗する UNC と照会中の Dispose を 90 秒試したが、どれも再現しなかった。B-22 の NVAPI はデリゲートの向きがマネージド → ネイティブだけで、GC による回収や `Unload` 後の呼び出しの経路もない。
+  - 終了経路が記録に残らなかった。`App.OnExit`（`src/Monitor.App/App.xaml.cs:163`）、メニューの「終了」と「管理者で再起動」（`Views/SidebarWindow.xaml.cs:42-95`）、ミューテックスを取れずに抜ける経路（`App.xaml.cs:67-70`、`startup: begin` より前）、`SessionEnding`、最後のウィンドウが閉じた場合のどれも、app.log に何も書かなかった。
+  - 「管理者で再起動」のメニュー（`Views/SidebarWindow.xaml:17`）は昇格後も表示されていた。昇格した状態で選ぶと UAC を出さずに新しいプロセスを起動する。旧プロセスの終了が新しいプロセスのミューテックス待ち（5 秒）を超えると、2 つとも消え、ログには何も残らない。
+- 影響: 常駐するサイドバーが知らないうちに消える。終了経路のログがないため、外部からの WM_CLOSE なのか、自前の終了経路なのかを切り分けられなかった。
+- 対応（2026-12-05）: `ShutdownTrace` で終了経路を記録するようにした。`exit: OnExit` には終了コードと経路を `exit-menu` / `restart-as-admin` / `mutex-not-acquired` / `startup-failure` / `last-window-closed` / `session-ending` / `unknown` で残す（最初に記録した経路を正とする）。あわせて `exit: SessionEnding`、`exit: ProcessExit`（OnExit を通ったか）、ミューテックスを取れなかったこと、メニューの操作、ウィンドウの `OnClosing` / `OnClosed`、`WM_CLOSE` / `WM_SYSCOMMAND(SC_CLOSE)` / `WM_QUERYENDSESSION` / `WM_ENDSESSION` / `WM_DESTROY` の受信（パラメーターと、別スレッドから送られたか）も残す。昇格しているときは、右クリックメニューと温度欄の「管理者で再起動」を隠して押せなくし、ハンドラでも無視する。テストでは AppLog の出力先を一時フォルダへ差し替える。`B30ShutdownTraceTests` で検証。
+- 対応案（残り）: 次に消えたら、app.log の `exit:` / `window:` の行で経路を見る。`window: WM_CLOSE ... origin=other-thread shutdownReason=unknown` のあとに `last-window-closed` で終わっていれば、外部（同じかそれ以上の整合性レベルのプロセス）からの WM_CLOSE。どの行も出ていなければ強制終了なので、`auditpol /set /subcategory:"Process Termination" /success:enable`（Security 4689 の終了コード）と `procdump -ma -e -t -w Monitor.App.exe`（昇格した端末で実行し、終了時にダンプを取る）で調べる。
+
 ## P2
 
 ### B-04 Core の基盤ロジックにテストがない（Core 基盤・警告の境界テストは対応済み、MemoryProvider / NvidiaGpuSensors の直接テストは残る）

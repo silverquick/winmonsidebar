@@ -1,5 +1,6 @@
 using System.IO;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Monitor.App.Diagnostics;
 using Monitor.App.Settings;
 
 namespace Monitor.App.Tests;
@@ -7,6 +8,7 @@ namespace Monitor.App.Tests;
 /// <summary>
 /// テストアセンブリ全体の前処理。SidebarViewModel の既定経路など、テスト中に SettingsStore へ
 /// 保存が流れても実ユーザーの設定ファイル（%LOCALAPPDATA%）へ書かないよう、保存先を一時フォルダへ差し替える。
+/// AppLog の出力先も同じ一時フォルダへ差し替える。
 /// </summary>
 [TestClass]
 public static class TestAssemblySetup
@@ -18,6 +20,8 @@ public static class TestAssemblySetup
     {
         s_tempDirectory = Path.Combine(Path.GetTempPath(), "WinMonSidebarTests_" + Guid.NewGuid().ToString("N"));
         SettingsStore.SetFilePathForTest(Path.Combine(s_tempDirectory, "settings.json"));
+        // 終了経路などのログも、実際の %LOCALAPPDATA% の app.log ではなく一時フォルダへ書く。
+        AppLog.SetFilePathForTest(Path.Combine(s_tempDirectory, "app.log"));
     }
 
     [AssemblyCleanup]

@@ -14,10 +14,17 @@ public static class AppLog
 {
     private static readonly object Gate = new();
 
-    public static string FilePath { get; } = Path.Combine(
+    private static readonly string DefaultFilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "WinMonSidebar",
         "app.log");
+
+    private static volatile string s_filePath = DefaultFilePath;
+
+    public static string FilePath => s_filePath;
+
+    /// <summary>テストでログの出力先を一時フォルダへ差し替える（実際の %LOCALAPPDATA% に書かないため）。</summary>
+    internal static void SetFilePathForTest(string path) => s_filePath = path;
 
     public static void Write(string message)
     {
@@ -25,7 +32,8 @@ public static class AppLog
         {
             lock (Gate)
             {
-                var dir = Path.GetDirectoryName(FilePath);
+                string filePath = FilePath;
+                var dir = Path.GetDirectoryName(filePath);
                 if (!string.IsNullOrEmpty(dir))
                 {
                     if (HasReparsePointInDirectoryPath(dir))
@@ -40,14 +48,14 @@ public static class AppLog
                     }
                 }
 
-                if (IsReparsePoint(FilePath))
+                if (IsReparsePoint(filePath))
                 {
                     return;
                 }
 
                 var line = string.Create(CultureInfo.InvariantCulture,
                     $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff}  {message}{Environment.NewLine}");
-                File.AppendAllText(FilePath, line, Encoding.UTF8);
+                File.AppendAllText(filePath, line, Encoding.UTF8);
             }
         }
         catch

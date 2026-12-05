@@ -97,6 +97,18 @@ public static partial class User32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool IsWindowVisible(IntPtr hWnd);
 
+    // ---- 終了経路の診断用 ----
+
+    /// <summary>InSendMessageEx の戻り値: 別スレッドから送られたメッセージではない（同じスレッドの SendMessage か PostMessage）。</summary>
+    public const uint ISMEX_NOSEND = 0x00000000;
+
+    /// <summary>InSendMessageEx の戻り値: 別スレッド（他プロセスを含む）から SendMessage で送られた。</summary>
+    public const uint ISMEX_SEND = 0x00000001;
+
+    /// <summary>処理中のメッセージが別スレッド（他プロセスを含む）から送られたものかを返す。送り主のプロセスまでは分からない。</summary>
+    [LibraryImport("user32.dll")]
+    public static partial uint InSendMessageEx(IntPtr lpReserved);
+
     /// <summary>ウィンドウのクラス名を取得する。失敗したら空文字。</summary>
     public static string GetWindowClassName(IntPtr hWnd)
     {
