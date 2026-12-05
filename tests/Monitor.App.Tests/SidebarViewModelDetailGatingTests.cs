@@ -41,6 +41,37 @@ public sealed class SidebarViewModelDetailGatingTests
         Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
     }
 
+    /// <summary>警告の遷移（発報・昇格・降格・解除）が、変わったときだけ 1 行ずつ記録される（B-13）。</summary>
+    [STATestMethod]
+    public void AlertTransitions_AreLoggedOncePerChange()
+    {
+        var hub = MetricsHub.CreateForTest();
+        var normal = CreateSampleSnapshot();
+        hub.PublishSnapshotForTest(normal);
+        var settings = new AppSettings();
+        var lines = new List<string>();
+        using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { }, lines.Add);
+        Assert.IsEmpty(lines, "正常なら記録しない");
+
+        void Publish(MetricsSnapshot snapshot)
+        {
+            hub.PublishSnapshotForTest(snapshot with { Timestamp = snapshot.Timestamp.AddSeconds(Math.Max(1, lines.Count + 1)) });
+            vm.ApplyLatestSnapshot();
+        }
+
+        Publish(CreateSampleSnapshot(cpuTemp: 110));
+        Publish(CreateSampleSnapshot(cpuTemp: 111));
+        Assert.AreEqual(1, lines.Count(l => l.Contains("CPU", StringComparison.Ordinal)), "同じレベルの間は記録しない");
+        Assert.IsTrue(lines.Any(l => l.Contains("発報 CPU", StringComparison.Ordinal) && l.Contains("None→Critical", StringComparison.Ordinal)));
+
+        Publish(CreateSampleSnapshot(diskBusyAlertLevel: AlertLevel.Critical, diskBusy: 100));
+        Assert.IsTrue(lines.Any(l => l.Contains("解除 CPU", StringComparison.Ordinal)));
+        Assert.IsTrue(lines.Any(l => l.Contains("発報 Storage disk", StringComparison.Ordinal) && l.Contains("busy", StringComparison.Ordinal)));
+        int count = lines.Count;
+        Publish(CreateSampleSnapshot(diskBusyAlertLevel: AlertLevel.Critical, diskBusy: 100));
+        Assert.HasCount(count, lines);
+    }
+
     [STATestMethod]
     public void Unavailable_AllValuesAreDashes_AlertsClear_AndSameReferencesRecover()
     {

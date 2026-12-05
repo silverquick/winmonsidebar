@@ -428,6 +428,26 @@ VRM の欄に入る。
 
 サイドバーを右クリックすると「最前面表示」「管理者で再起動」「幅をリセット」「終了」が出る。管理者として昇格しているときは「管理者で再起動」を出さない（温度欄の同じボタンも隠す）。
 
+### 警告の遷移のログ
+
+警告の発報・昇格・降格・解除を、`app.log` に 1 行ずつ残す（B-13）。通知（トースト）は出さない。
+対象ごとに前のレベルを覚え、レベルが変わったときだけ書く（同じレベルの間は書かず、文字列も作らない）。
+最初から正常な対象は書かない。
+
+```
+2026-12-06 10:00:00.000  alert: 発報 Storage disk #0 temperature (Samsung SSD 990) None→Caution value=71°C
+2026-12-06 10:05:00.000  alert: 昇格 Storage disk #0 busy (WDC WD40EZAX) Caution→Critical value=100%
+2026-12-06 10:09:00.000  alert: 降格 CPU Critical→Caution value=88.5°C
+2026-12-06 10:12:00.000  alert: 解除 Storage volume C: capacity Caution→None value=84.2%
+```
+
+| 種別 | 対象 | 値 |
+| --- | --- | --- |
+| 発報 / 昇格 / 降格 / 解除 | `CPU`、`GPU`（core / hotspot の高い方）、`Memory commit`、`Thermal`（冷却異常）、`Storage disk #N temperature`、`Storage disk #N busy`（Busy 継続警告）、`Storage volume X: capacity`、`Storage network drive X:` | 温度は `°C`、Busy・コミット・使用率は `%`、取れない値や切断は `n/a` |
+
+ストレージはディスク（物理ディスク番号と型番）、ボリューム（ドライブ文字）、ネットワークドライブごとに記録し、欄が折りたたまれていても書く。
+計測が `—`（未取得）の間は観測しないので、その間のレベルは据え置き、復帰後に変わっていれば書く。
+
 ### 終了経路のログ
 
 アプリが終了するときの経路を `app.log` に残す（B-30）。どれも終了時に 1 回だけ通る処理で書き、サンプリングの経路では書かない。再起動では新旧のプロセスのログが混ざるので、どの行にも `pid=` を付ける。
