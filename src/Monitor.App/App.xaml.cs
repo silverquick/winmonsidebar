@@ -33,8 +33,7 @@ public partial class App : Application
     /// <summary>終了時にログの書き出しを待つ上限。</summary>
     internal static readonly TimeSpan LogFlushTimeout = TimeSpan.FromSeconds(1);
 
-    private Mutex? _singleInstanceMutex;
-    private bool _ownsSingleInstanceMutex;
+    private SingleInstanceGuard? _singleInstance;
     private MetricsHub? _hub;
     private SidebarWindow? _window;
     private bool _startupCompleted;
@@ -60,33 +59,19 @@ public partial class App : Application
         // 見に行くと「既に起動中」と判断して即終了し、その後で旧プロセスも終了するので、
         // 「UAC を承認したのにアプリが消える（または昇格しないまま残る）」という結果になる。
         // そこで旧プロセスの終了の上限（Hub 2 秒 + 設定 2 秒 + ログ 1 秒）より長く待ってから諦める。真の多重起動ではこの待ち時間のあと終了する。
-        try
+        // アクセス拒否（昇格した側が作ったミューテックスを通常の権限から開けない）は「既に起動中」とみなす（B-31）。
+        // 将来のセンサーのホスト（--sensor-host）は判定の対象外。
+        if (!SingleInstanceGuard.IsExempt(e.Args))
         {
-            _singleInstanceMutex = new Mutex(initiallyOwned: false, SingleInstanceMutexName);
-            try
+            _singleInstance = SingleInstanceGuard.Acquire(SingleInstanceMutexName, MutexWait);
+            if (_singleInstance.Result == SingleInstanceResult.AlreadyRunning)
             {
-                _ownsSingleInstanceMutex = _singleInstanceMutex.WaitOne(MutexWait);
+                // startup: begin より前に抜けるが、「管理者で再起動」の競合で新旧どちらも消える場合を見分けられるよう残す。
+                ShutdownTrace.Current.Log("startup: 既に起動中のインスタンスがミューテックスを保持しているため終了する（15 秒待機後）");
+                ShutdownTrace.Current.TrySetReason(ShutdownReason.MutexNotAcquired);
+                Shutdown();
+                return;
             }
-            catch (AbandonedMutexException)
-            {
-                // 前のインスタンスが解放せずに落ちた場合。所有権はこちらに移っている。
-                _ownsSingleInstanceMutex = true;
-            }
-        }
-        catch
-        {
-            // ミューテックス自体が作れない異常な環境では、多重起動チェックより起動を優先する。
-            _singleInstanceMutex = null;
-            _ownsSingleInstanceMutex = false;
-        }
-
-        if (_singleInstanceMutex is not null && !_ownsSingleInstanceMutex)
-        {
-            // startup: begin より前に抜けるが、「管理者で再起動」の競合で新旧どちらも消える場合を見分けられるよう残す。
-            ShutdownTrace.Current.Log("startup: 既に起動中のインスタンスがミューテックスを保持しているため終了する（15 秒待機後）");
-            ShutdownTrace.Current.TrySetReason(ShutdownReason.MutexNotAcquired);
-            Shutdown();
-            return;
         }
 
         bool isElevated = LhmThermalProvider.IsRunningElevated();
@@ -327,19 +312,7 @@ public partial class App : Application
             // 保存失敗でプロセス終了を妨げない（FlushPendingSaves 自体も例外を投げない想定）。
         }
 
-        try
-        {
-            if (_ownsSingleInstanceMutex)
-            {
-                _singleInstanceMutex?.ReleaseMutex();
-            }
-
-            _singleInstanceMutex?.Dispose();
-        }
-        catch
-        {
-            // ミューテックス解放の失敗は無視する。
-        }
+        _singleInstance?.Dispose();
 
         // ログは別スレッドが書く。残りを上限付きで書き出してから終わる。
         AppLog.Flush(LogFlushTimeout);
