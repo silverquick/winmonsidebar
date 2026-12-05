@@ -12,11 +12,19 @@ public static class AlertPulse
         "Level", typeof(AlertLevel), typeof(AlertPulse),
         new PropertyMetadata(AlertLevel.None, OnLevelChanged));
 
-    /// <summary>パルスを抑止する（Busy 継続警告の解除待ち）。true になると <see cref="IsArmedProperty"/> を false にし、
-    /// false に戻っても自動では立てない（次に <see cref="LevelProperty"/> が上がるまで始めない）。</summary>
+    /// <summary>パルスを抑止する（Busy 継続警告の解除待ち、取得不能からの復帰など）。true になると
+    /// <see cref="IsArmedProperty"/> を false にし、false に戻っても自動では立てない（次に <see cref="LevelProperty"/>
+    /// が上がるまで始めない）。ViewModel は、レベルより先にこの値を更新すること（同じ更新でレベルが上がるとき、
+    /// 新しい抑止の状態で判断するため）。</summary>
     public static readonly DependencyProperty IsSuppressedProperty = DependencyProperty.RegisterAttached(
         "IsSuppressed", typeof(bool), typeof(AlertPulse),
         new PropertyMetadata(false, OnIsSuppressedChanged));
+
+    /// <summary>画面に表示済みで、値の変化を実際の発報として扱ってよい。要素が読み込まれる前（テンプレートの
+    /// 初期化で、すでにある警告が初めて渡される）の変化は発報ではないので、パルスしない。読み込み済み
+    /// （<see cref="FrameworkElement.IsLoaded"/>）の要素では true とみなす。ウィンドウに載せないテストで true にする。</summary>
+    public static readonly DependencyProperty IsLiveProperty = DependencyProperty.RegisterAttached(
+        "IsLive", typeof(bool), typeof(AlertPulse), new PropertyMetadata(false));
 
     /// <summary>パルスを許可する状態。発報（なし→注意／危険）と昇格（注意→危険）で true になり、降格・解除・
     /// 抑止で false になる。パルスの開始条件に足し、降格したときは前のパルスを止めて静的な色だけにする。
@@ -28,13 +36,16 @@ public static class AlertPulse
     public static void SetLevel(DependencyObject d, AlertLevel value) => d.SetValue(LevelProperty, value);
     public static bool GetIsSuppressed(DependencyObject d) => (bool)d.GetValue(IsSuppressedProperty);
     public static void SetIsSuppressed(DependencyObject d, bool value) => d.SetValue(IsSuppressedProperty, value);
+    public static bool GetIsLive(DependencyObject d) => (bool)d.GetValue(IsLiveProperty);
+    public static void SetIsLive(DependencyObject d, bool value) => d.SetValue(IsLiveProperty, value);
     public static bool GetIsArmed(DependencyObject d) => (bool)d.GetValue(IsArmedProperty);
     public static void SetIsArmed(DependencyObject d, bool value) => d.SetValue(IsArmedProperty, value);
 
     /// <summary>レベルの変化から <see cref="IsArmedProperty"/> を更新する。</summary>
     internal static void UpdateArmed(DependencyObject d, AlertLevel oldLevel, AlertLevel newLevel)
     {
-        bool armed = newLevel > oldLevel && newLevel != AlertLevel.None && !GetIsSuppressed(d);
+        bool live = GetIsLive(d) || (d is FrameworkElement element && element.IsLoaded);
+        bool armed = live && newLevel > oldLevel && newLevel != AlertLevel.None && !GetIsSuppressed(d);
         SetIsArmed(d, armed);
     }
 

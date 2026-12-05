@@ -56,9 +56,13 @@ public sealed class StorageDiskRowAlertStyleTests
         return row;
     }
 
-    private static T Styled<T>(ResourceDictionary resources, string styleKey, object dataContext) where T : FrameworkElement, new()
+    /// <param name="live">画面に表示済みの要素として扱う（読み込み前の初期化の変化は発報としてパルスしない）。</param>
+    private static T Styled<T>(ResourceDictionary resources, string styleKey, object dataContext, bool live = true) where T : FrameworkElement, new()
     {
-        var element = new T { DataContext = dataContext, Style = (Style)resources[styleKey] };
+        var element = new T();
+        AlertPulse.SetIsLive(element, live);
+        element.DataContext = dataContext;
+        element.Style = (Style)resources[styleKey];
         element.ApplyTemplate();
         Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.DataBind);
         return element;
@@ -316,12 +320,15 @@ public sealed class StorageDiskRowAlertStyleTests
         AssertTrough(critical, busyBadge, 0.25);
         AssertTrough(critical, marker, 0.25);
 
-        // 解除待ちに入る: Busy バッジのパルスだけを止める（実線枠は透明、破線に切り替わる）。マーカーは続ける。
+        // 解除待ちに入る: Busy バッジのパルスを止める（実線枠は透明、破線に切り替わる）。原因が Busy の解除待ちだけの
+        // マーカーも止める（色は警告色のまま）。
         UpdateBusy(row, AlertLevel.Critical, holding: true, "0%");
         AlertPulseTestSupport.PumpFrame();
         Assert.AreEqual(ClockState.Stopped, StateOf(critical, busyBadge));
         Assert.AreEqual(1.0, busyBadge.Opacity);
-        Assert.AreEqual(ClockState.Active, StateOf(critical, marker));
+        Assert.AreEqual(ClockState.Stopped, StateOf(critical, marker), "原因が Busy の解除待ちだけなら、マーカーもパルスしない");
+        Assert.AreEqual(1.0, marker.Opacity);
+        Assert.AreEqual(CriticalColor, ColorOf(marker.Fill));
 
         // 解除待ちから出る: パルスを新しく始めない。実線枠は不透明度 1.0 の静的な警告色で戻る。
         UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
@@ -404,6 +411,92 @@ public sealed class StorageDiskRowAlertStyleTests
 
         UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
         Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, busyBadge), "解除待ちから出ただけでは始めない");
+    }
+
+    /// <summary>温度が別の原因として同じレベルにあるときは、Busy が解除待ちでもマーカーはパルスできる。</summary>
+    [STATestMethod]
+    public void Pulse_Marker_StillPulsesWhenTemperatureIsAlsoACause_DuringBusyHolding()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        var row = new StorageRowViewModel("#0");
+        row.UpdateAsDisk("T", "SATA HDD", "·", "1.2M", "0%", "70°C", 0, "", AlertLevel.None);
+        Rectangle marker = Styled<Rectangle>(resources, "StorageRowMarkerStyle", row);
+
+        row.UpdateAsDisk("T", "SATA HDD", "·", "1.2M", "0%", "70°C", 0, "",
+            alertLevel: AlertLevel.Critical, busyAlertLevel: AlertLevel.Critical, temperatureAlertLevel: AlertLevel.Critical, isBusyAlertHolding: true);
+        AlertPulseTestSupport.PumpBindings();
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, marker));
+    }
+
+    /// <summary>同じ更新で、解除待ち（注意）を抜けて危険へ昇格すると、Busy バッジはパルスする（レベルより先に抑止を更新する）。</summary>
+    [STATestMethod]
+    public void Pulse_BusyBadge_PulsesWhenLeavingHoldingAndPromotingInTheSameUpdate()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        var row = new StorageRowViewModel("#0");
+        UpdateBusy(row, AlertLevel.None, holding: false, "10%");
+        Border busyBadge = Styled<Border>(resources, "StorageBusyBadgeStyle", row);
+        UpdateBusy(row, AlertLevel.Caution, holding: false, "97%");
+        UpdateBusy(row, AlertLevel.Caution, holding: true, "0%");
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CautionStoryboard, busyBadge));
+
+        UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, busyBadge));
+    }
+
+    /// <summary>取得不能（—）からの復帰では、同じ警告をパルスさせない。復帰後に上がれば、パルスする。</summary>
+    [STATestMethod]
+    public void Pulse_RecoveryFromUnavailable_IsNotAnAlert()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        StorageRowViewModel row = CreateDiskRow(AlertLevel.None, AlertLevel.None, busyText: "10%");
+        Border temperatureBadge = Styled<Border>(resources, "StorageTemperatureBadgeStyle", row);
+        Rectangle marker = Styled<Rectangle>(resources, "StorageRowMarkerStyle", row);
+
+        void Temperature(AlertLevel level)
+        {
+            row.UpdateAsDisk("Test Disk", "SATA HDD", "·", "1.2M", "10%", "60°C", 0, "",
+                alertLevel: level, busyAlertLevel: AlertLevel.None, temperatureAlertLevel: level);
+            AlertPulseTestSupport.PumpBindings();
+            AlertPulseTestSupport.PumpFrame();
+        }
+
+        Temperature(AlertLevel.Critical);
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, temperatureBadge));
+        row.MarkDiskUnavailable();
+        AlertPulseTestSupport.PumpBindings();
+        AlertPulseTestSupport.PumpFrame();
+        Temperature(AlertLevel.Critical);
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, temperatureBadge), "復帰は発報ではない");
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, marker));
+        Assert.AreEqual(CriticalColor, ColorOf(temperatureBadge.BorderBrush), "色は表示する");
+
+        Temperature(AlertLevel.None);
+        Temperature(AlertLevel.Caution);
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CautionStoryboard, temperatureBadge), "復帰後の新しい発報はパルスする");
+    }
+
+    /// <summary>要素の初期化で、すでにある警告が初めて渡されても、パルスしない（発報ではない）。</summary>
+    [STATestMethod]
+    public void Pulse_InitialBindingOfAnExistingAlert_IsNotAnAlert()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        StorageRowViewModel row = CreateDiskRow(AlertLevel.Critical, AlertLevel.Critical);
+        Border busyBadge = Styled<Border>(resources, "StorageBusyBadgeStyle", row, live: false);
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, busyBadge));
+        Assert.AreEqual(CriticalColor, ColorOf(busyBadge.BorderBrush));
+
+        // 読み込み後に別の警告が上がれば、パルスする。
+        AlertPulse.SetIsLive(busyBadge, true);
+        UpdateBusy(row, AlertLevel.None, holding: false, "10%");
+        UpdateBusy(row, AlertLevel.Caution, holding: false, "97%");
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CautionStoryboard, busyBadge));
     }
 
     [STATestMethod]

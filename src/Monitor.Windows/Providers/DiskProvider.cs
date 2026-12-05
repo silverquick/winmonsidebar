@@ -178,6 +178,7 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
                     ReadBytesPerSec = rates.Read,
                     WriteBytesPerSec = rates.Write,
                     BusyPercent = rates.Busy,
+                    IsBusyMeasured = rates.BusyMeasured,
                     TemperatureC = temperatureReading.CurrentC,
                     WarningTemperatureC = warningC,
                     CriticalTemperatureC = criticalC,
@@ -442,6 +443,7 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
                 busyDeviceOk = true;
                 ref DiskRateAccumulator acc = ref CollectionsMarshal.GetValueRefOrAddDefault(accumulators, driveNumber, out _);
                 acc.Busy = ClampPercent(item.Value);
+                acc.HasBusy = true;
             }
         }
 
@@ -453,7 +455,7 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
         PdhDiskRates? total = hasTotal ? new PdhDiskRates(totalRead, totalWrite, totalBusy) : null;
         foreach ((int driveNumber, DiskRateAccumulator acc) in accumulators)
         {
-            byDrive[driveNumber] = new PdhDiskRates(acc.Read, acc.Write, acc.Busy);
+            byDrive[driveNumber] = new PdhDiskRates(acc.Read, acc.Write, acc.Busy, acc.HasBusy);
         }
 
         return (byDrive, total);
@@ -477,9 +479,10 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
         public double Read;
         public double Write;
         public double Busy;
+        public bool HasBusy;
     }
 
-    internal readonly record struct PdhDiskRates(double Read, double Write, double Busy);
+    internal readonly record struct PdhDiskRates(double Read, double Write, double Busy, bool BusyMeasured = true);
 
     internal sealed class DiskStaticState
     {

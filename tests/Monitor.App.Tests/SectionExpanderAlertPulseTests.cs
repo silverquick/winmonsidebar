@@ -72,6 +72,7 @@ public sealed class SectionExpanderAlertPulseTests
     public void Template_AlertLevelChangesPulseOnlyAccentAndSummary()
     {
         var section = new SectionExpander { IsExpanded = false };
+        AlertPulse.SetIsLive(section, true);
         section.ApplyTemplate();
 
         var template = section.Template;
@@ -138,6 +139,7 @@ public sealed class SectionExpanderAlertPulseTests
     {
         using var animation = new ClientAreaAnimationOverride(true);
         var section = new SectionExpander { IsExpanded = false };
+        AlertPulse.SetIsLive(section, true);
         section.ApplyTemplate();
         var accent = (UIElement)section.Template.FindName("PART_AccentBar", section);
         Storyboard caution = ((BeginStoryboard)FindPulseTrigger(section.Template, AlertLevel.Caution).EnterActions.Single()).Storyboard;

@@ -4,7 +4,6 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Windows.Threading;
-using Monitor.App.Diagnostics;
 using Monitor.App.Settings;
 using Monitor.Core;
 using Monitor.Core.Alerts;
@@ -38,7 +37,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private IReadOnlyList<ProcessInfo>? _lastProcesses;
 
     // ApplyStorage で毎秒使い回すバッファ。Clear() してから詰め直す（CpuProvider._coreBuffer と同じ方針）。
-    private readonly AlertTransitionLog? _alertLog;
     private readonly HashSet<int> _diskNumbersBuffer = new();
     private readonly Dictionary<int, List<VolumeSnapshot>> _volumesByDiskBuffer = new();
     private readonly List<VolumeSnapshot> _unresolvedVolumesBuffer = new();
@@ -47,21 +45,13 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private readonly List<string> _desiredStorageKeysBuffer = new();
 
     public SidebarViewModel(MetricsHub hub, Dispatcher dispatcher, AppSettings settings)
-        : this(hub, dispatcher, settings, SettingsStore.SaveDebounced, static message => AppLog.Write(message))
+        : this(hub, dispatcher, settings, SettingsStore.SaveDebounced)
     {
     }
 
     /// <param name="saveSettings">展開状態の変更時に呼ぶ保存処理。テストではファイルへ書かない処理に差し替える。</param>
     internal SidebarViewModel(MetricsHub hub, Dispatcher dispatcher, AppSettings settings, Action<AppSettings> saveSettings)
-        : this(hub, dispatcher, settings, saveSettings, null)
     {
-    }
-
-    /// <param name="alertLog">警告の遷移（発報・昇格・降格・解除）を 1 行ずつ書き出す先（B-13）。null なら記録しない。</param>
-    internal SidebarViewModel(
-        MetricsHub hub, Dispatcher dispatcher, AppSettings settings, Action<AppSettings> saveSettings, Action<string>? alertLog)
-    {
-        _alertLog = alertLog is null ? null : new AlertTransitionLog(alertLog);
         _hub = hub;
         _dispatcher = dispatcher;
         _settings = settings;
@@ -385,6 +375,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private AlertLevel _cpuAlertLevel;
     public AlertLevel CpuAlertLevel { get => _cpuAlertLevel; private set => SetProperty(ref _cpuAlertLevel, value); }
 
+    // セクション見出しのパルスの抑止（B-29）。計測が取得不能の間と、その復帰の最初の更新は true。レベルより先に更新する。
+    private bool _cpuPulseSuppressed;
+    private bool _cpuWasUnavailable;
+    public bool CpuPulseSuppressed { get => _cpuPulseSuppressed; private set => SetProperty(ref _cpuPulseSuppressed, value); }
+
     // ----- GPU -----
     private string _gpuAdapterNameText = string.Empty;
     public string GpuAdapterNameText { get => _gpuAdapterNameText; private set => SetProperty(ref _gpuAdapterNameText, value); }
@@ -444,6 +439,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private AlertLevel _gpuAlertLevel;
     public AlertLevel GpuAlertLevel { get => _gpuAlertLevel; private set => SetProperty(ref _gpuAlertLevel, value); }
 
+    private bool _gpuPulseSuppressed;
+    private bool _gpuWasUnavailable;
+    public bool GpuPulseSuppressed { get => _gpuPulseSuppressed; private set => SetProperty(ref _gpuPulseSuppressed, value); }
+
     // ----- メモリ -----
     private string _memoryUsageText = string.Empty;
     public string MemoryUsageText { get => _memoryUsageText; private set => SetProperty(ref _memoryUsageText, value); }
@@ -498,6 +497,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private AlertLevel _memoryAlertLevel;
     public AlertLevel MemoryAlertLevel { get => _memoryAlertLevel; private set => SetProperty(ref _memoryAlertLevel, value); }
 
+    private bool _memoryPulseSuppressed;
+    private bool _memoryWasUnavailable;
+    public bool MemoryPulseSuppressed { get => _memoryPulseSuppressed; private set => SetProperty(ref _memoryPulseSuppressed, value); }
+
     // コミットピークは専用行を持たず、「コミット」行の ToolTip に内訳として表示する
     // （情報は削らず、UI 上の占有面積だけ減らす）。
     private string _memoryCommitTooltipText = string.Empty;
@@ -540,6 +543,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     // ネットワーク行）が持つ AlertLevel の最大値（ApplyStorage で StorageRows 更新後に集計する）。
     private AlertLevel _storageAlertLevel;
     public AlertLevel StorageAlertLevel { get => _storageAlertLevel; private set => SetProperty(ref _storageAlertLevel, value); }
+
+    // 取得不能からの復帰の更新に加え、見出しのレベルの原因が Busy 継続警告の解除待ちだけのときも true。
+    private bool _storagePulseSuppressed;
+    private bool _storageWasUnavailable;
+    public bool StoragePulseSuppressed { get => _storagePulseSuppressed; private set => SetProperty(ref _storagePulseSuppressed, value); }
 
     // ----- ネットワーク -----
     private string _networkNicName = string.Empty;
@@ -592,6 +600,18 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     // 冷却異常の警告レベル。このセクションには専用の値テキストが無く、セクション見出しにのみ反映する。
     private AlertLevel _thermalAlertLevel;
     public AlertLevel ThermalAlertLevel { get => _thermalAlertLevel; private set => SetProperty(ref _thermalAlertLevel, value); }
+
+    private bool _thermalPulseSuppressed;
+    private bool _thermalWasUnavailable;
+    public bool ThermalPulseSuppressed { get => _thermalPulseSuppressed; private set => SetProperty(ref _thermalPulseSuppressed, value); }
+
+    /// <summary>取得不能の間と、その復帰の最初の更新では、レベルが戻っても発報としてパルスしない。</summary>
+    private static bool NextPulseSuppressed(bool unavailable, ref bool wasUnavailable)
+    {
+        bool suppressed = unavailable || wasUnavailable;
+        wasUnavailable = unavailable;
+        return suppressed;
+    }
 
     internal void ApplyLatestSnapshot()
     {
@@ -652,6 +672,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
     private void ApplyCpu(CpuSnapshot cpu, ThermalSnapshot thermal)
     {
+        CpuPulseSuppressed = NextPulseSuppressed(IsUnavailable(MetricSources.Cpu) || IsUnavailable(MetricSources.Thermal), ref _cpuWasUnavailable);
         if (IsUnavailable(MetricSources.Cpu))
         {
             CpuSummary = CpuModelText = CpuUsageText = CpuCurrentClockText = CpuCoreCountText = CpuTemperatureText = CpuPowerText = "—";
@@ -670,7 +691,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         // 警告レベル（見出しアクセントバー用）は折りたたみ中も常時更新
         CpuTemperatureAlertLevel = AlertEvaluator.CpuTemperature(packageTemp);
         CpuAlertLevel = CpuTemperatureAlertLevel;
-        _alertLog?.Observe(AlertSource.Cpu, 0, null, CpuAlertLevel, packageTemp ?? double.NaN, "°C");
 
         // 要約テキスト（折りたたみ時表示）も常時更新
         var summaryParts = new List<string>(3) { ByteFormatter.Percent(cpu.TotalUsagePercent) };
@@ -710,6 +730,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
     private void ApplyGpu(GpuSnapshot gpu)
     {
+        GpuPulseSuppressed = NextPulseSuppressed(IsUnavailable(MetricSources.Gpu), ref _gpuWasUnavailable);
         if (IsUnavailable(MetricSources.Gpu))
         {
             GpuSummary = GpuAdapterNameText = GpuUsageText = GpuCoreClockText = GpuTemperatureHotspotText = GpuFanText = GpuPowerText = GpuMemoryClockText = GpuVramText = "—";
@@ -725,10 +746,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         AlertLevel gpuHotspotLevel = AlertEvaluator.GpuHotspotTemperature(adapter.HotspotTemperatureC);
         GpuTemperatureAlertLevel = MaxLevel(gpuCoreLevel, gpuHotspotLevel);
         GpuAlertLevel = GpuTemperatureAlertLevel;
-        _alertLog?.Observe(
-            AlertSource.Gpu, 0, null, GpuAlertLevel,
-            (gpuHotspotLevel > gpuCoreLevel ? adapter.HotspotTemperatureC : adapter.TemperatureC) ?? double.NaN, "°C",
-            gpuHotspotLevel > gpuCoreLevel ? "hotspot" : "core");
 
         // 要約テキスト（折りたたみ時表示）も常時更新
         var summaryParts = new List<string>(3) { ByteFormatter.Percent(gpu.TotalUsagePercent) };
@@ -776,6 +793,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
     private void ApplyMemory(MemorySnapshot memory)
     {
+        MemoryPulseSuppressed = NextPulseSuppressed(IsUnavailable(MetricSources.Memory), ref _memoryWasUnavailable);
         if (IsUnavailable(MetricSources.Memory))
         {
             MemorySummary = MemoryUsageText = MemoryUsagePercentText = MemoryCachedText = MemoryStandbyText = MemoryModifiedText = MemoryFreeText = MemoryCompressedText = MemoryPoolText = MemorySystemCacheText = MemoryCommitText = MemoryCommitTooltipText = MemoryHandlesLine = MemoryHardwareReservedText = "—";
@@ -787,9 +805,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         // 警告レベル（見出しアクセントバー用）は折りたたみ中も常時更新
         MemoryCommitAlertLevel = AlertEvaluator.MemoryCommit(memory.CommittedBytes, memory.CommitLimitBytes);
         MemoryAlertLevel = MemoryCommitAlertLevel;
-        _alertLog?.Observe(
-            AlertSource.Memory, 0, null, MemoryAlertLevel,
-            memory.CommitLimitBytes == 0 ? double.NaN : (double)memory.CommittedBytes / memory.CommitLimitBytes * 100.0, "%");
 
         // 要約テキスト（折りたたみ時表示）も常時更新
         string memoryUsageText = string.Create(
@@ -921,6 +936,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     private void ApplyStorage(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)
     {
+        StoragePulseSuppressed =
+            NextPulseSuppressed(
+                IsUnavailable(MetricSources.Disk) || IsUnavailable(MetricSources.Volumes) || IsUnavailable(MetricSources.Thermal),
+                ref _storageWasUnavailable)
+            || IsStorageAlertHoldingOnly(disk, volumes, thermal);
         if (IsUnavailable(MetricSources.Thermal)) thermal = ThermalSnapshot.Empty;
         ulong totalCapacityBytes = 0;
         ulong usedCapacityBytes = 0;
@@ -945,8 +965,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             $"{volumes.Count} ドライブ · {ByteFormatter.Percent(overallPercent)} · R {ShortRate(disk.TotalReadBytesPerSec)} W {ShortRate(disk.TotalWriteBytesPerSec)}");
 
         if (IsUnavailable(MetricSources.Disk | MetricSources.Volumes)) StorageSummary = "—";
-
-        ObserveStorageAlerts(disk, volumes, thermal);
 
         if (!IsStorageExpanded)
         {
@@ -1108,46 +1126,52 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         StorageAlertLevel = storageAlertLevel;
     }
 
-    /// <summary>ストレージ欄の警告の遷移を、ディスク（温度・Busy 継続）、ボリューム（空き容量）、ネットワーク
-    /// ドライブ（切断）ごとに記録する（B-13）。折りたたみ中も行う。レベルが変わったときだけ文字列を作る。</summary>
-    private void ObserveStorageAlerts(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)
+    /// <summary>見出しのレベルの原因が、Busy 継続警告の解除待ち（<see cref="IsBusyAlertHolding"/>）のディスクだけであるか。
+    /// そうなら見出しはパルスしない（Busy が引いたあとの保持であって、新しい警告ではない）。ほかの原因（温度、容量、
+    /// 解除待ちでない Busy）が同じかより高いレベルなら false。添字で走査し、確保しない。</summary>
+    private bool IsStorageAlertHoldingOnly(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)
     {
-        if (_alertLog is null)
-        {
-            return;
-        }
-
+        if (IsUnavailable(MetricSources.Thermal)) thermal = ThermalSnapshot.Empty;
+        AlertLevel level = AlertLevel.None;
+        AlertLevel otherLevel = AlertLevel.None;
         if (!IsUnavailable(MetricSources.Disk))
         {
-            foreach (DiskDeviceSnapshot d in disk.Devices)
+            IReadOnlyList<DiskDeviceSnapshot> devices = disk.Devices;
+            for (int i = 0; i < devices.Count; i++)
             {
-                double? temperature = d.TemperatureC ?? FindStorageTemperature(thermal.StorageTemperatures, d.Model);
-                _alertLog.Observe(
-                    AlertSource.DiskTemperature, d.PhysicalDriveNumber, null,
-                    AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd),
-                    temperature ?? double.NaN, "°C", d.Model);
-                _alertLog.Observe(
-                    AlertSource.DiskBusy, d.PhysicalDriveNumber, null, d.BusyAlertLevel, d.BusyPercent, "%", d.Model);
+                DiskDeviceSnapshot d = devices[i];
+                double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
+                AlertLevel temperatureLevel = AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd);
+                level = MaxLevel(level, MaxLevel(temperatureLevel, d.BusyAlertLevel));
+                otherLevel = MaxLevel(otherLevel, temperatureLevel);
+                if (!IsBusyAlertHolding(d))
+                {
+                    otherLevel = MaxLevel(otherLevel, d.BusyAlertLevel);
+                }
             }
         }
 
         if (!IsUnavailable(MetricSources.Volumes))
         {
-            foreach (VolumeSnapshot v in volumes)
+            for (int i = 0; i < volumes.Count; i++)
             {
+                VolumeSnapshot v = volumes[i];
+                AlertLevel volumeLevel = AlertLevel.None;
                 if (v.Kind == VolumeKind.Network)
                 {
-                    AlertLevel level = v.IsAuthFailed ? AlertLevel.None : AlertEvaluator.NetworkDriveDisconnected(v.IsReady);
-                    _alertLog.Observe(AlertSource.NetworkDrive, 0, v.DriveLetter, level, double.NaN, "", v.IsReady ? "connected" : "disconnected");
+                    if (!v.IsAuthFailed) volumeLevel = AlertEvaluator.NetworkDriveDisconnected(v.IsReady);
                 }
                 else if (v.IsReady && v.TotalBytes > 0)
                 {
-                    _alertLog.Observe(
-                        AlertSource.VolumeCapacity, 0, v.DriveLetter, AlertEvaluator.DriveCapacity(v.UsedPercent, v.FreeBytes),
-                        v.UsedPercent, "%");
+                    volumeLevel = AlertEvaluator.DriveCapacity(v.UsedPercent, v.FreeBytes);
                 }
+
+                level = MaxLevel(level, volumeLevel);
+                otherLevel = MaxLevel(otherLevel, volumeLevel);
             }
         }
+
+        return level != AlertLevel.None && otherLevel < level;
     }
 
     private AlertLevel EvaluateStorageAlertLevel(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)
@@ -1156,7 +1180,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         foreach (DiskDeviceSnapshot d in disk.Devices)
         {
             if (IsUnavailable(MetricSources.Disk)) continue;
-            double? temperature = d.TemperatureC ?? FindStorageTemperature(thermal.StorageTemperatures, d.Model);
+            double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
             level = MaxLevel(level, AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd));
             level = MaxLevel(level, d.BusyAlertLevel);
             if (level == AlertLevel.Critical)
@@ -1200,7 +1224,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         string readText = ShortRate(d.ReadBytesPerSec);
         string writeText = ShortRate(d.WriteBytesPerSec);
         string busyPercentText = ByteFormatter.Percent(d.BusyPercent);
-        double? temperature = d.TemperatureC ?? FindStorageTemperature(thermal.StorageTemperatures, d.Model);
+        double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
         string temperatureText = ByteFormatter.Temperature(temperature);
         double writeBytesPerSec = d.WriteBytesPerSec;
         AlertLevel temperatureAlertLevel = AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd);
@@ -1491,6 +1515,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
     private void ApplyThermal(ThermalSnapshot thermal)
     {
+        ThermalPulseSuppressed = NextPulseSuppressed(IsUnavailable(MetricSources.Thermal), ref _thermalWasUnavailable);
         if (IsUnavailable(MetricSources.Thermal))
         {
             ThermalSummary = ThermalCpuPackageText = ThermalCpuPowerText = ThermalMotherboardText = ThermalVrmText = "—";
@@ -1504,7 +1529,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
         ThermalAlertLevel = AlertEvaluator.CoolingFault(thermal.CpuPackageTemperatureC, thermal.MotherboardTemperatureC, thermal.Fans);
-        _alertLog?.Observe(AlertSource.Thermal, 0, null, ThermalAlertLevel, thermal.CpuPackageTemperatureC ?? double.NaN, "°C", "cooling fault");
 
         if (!thermal.IsElevated)
         {
@@ -1564,35 +1588,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     /// 全ドライブを PhysicalDriveNumber で照合しながら差分更新する。毎回 Clear→Add するとちらつくため、
     /// 足りない/余る分だけ追加削除する（プロセス一覧の差分更新と同じ方針）。
     /// </summary>
-    private static double? FindStorageTemperature(IReadOnlyList<SensorReading> storageTemperatures, string model)
-    {
-        if (string.IsNullOrWhiteSpace(model))
-        {
-            return null;
-        }
-
-        foreach (SensorReading reading in storageTemperatures)
-        {
-            if (ModelNamesMatch(reading.Name, model))
-            {
-                return reading.Value;
-            }
-        }
-
-        return null;
-    }
-
-    private static bool ModelNamesMatch(string sensorName, string model)
-    {
-        if (string.IsNullOrWhiteSpace(sensorName))
-        {
-            return false;
-        }
-
-        return model.Contains(sensorName, StringComparison.OrdinalIgnoreCase)
-            || sensorName.Contains(model, StringComparison.OrdinalIgnoreCase);
-    }
-
     /// <summary>
     /// 上位N件のプロセスを、既存行を PID で照合しながら差分更新する。
     /// 毎回 Clear→Add するとちらつくため、足りない/余る分だけ追加削除する。

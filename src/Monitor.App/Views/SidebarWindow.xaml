@@ -39,7 +39,7 @@
             <!-- CPU -->
             <controls:SectionExpander SectionKey="cpu" SectionTitle="CPU" AccentBrush="{StaticResource CpuAccentBrush}"
                                        SectionSummary="{Binding CpuSummary}" SectionSubtitle="{Binding CpuModelText}"
-                                       IsExpanded="{Binding IsCpuExpanded}" AlertLevel="{Binding CpuAlertLevel}"
+                                       IsExpanded="{Binding IsCpuExpanded}" controls:AlertPulse.IsSuppressed="{Binding CpuPulseSuppressed}" AlertLevel="{Binding CpuAlertLevel}"
                                        Margin="12,0,12,0">
                 <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
@@ -67,7 +67,7 @@
             <!-- GPU -->
             <controls:SectionExpander SectionKey="gpu" SectionTitle="GPU" AccentBrush="{StaticResource GpuAccentBrush}"
                                        SectionSummary="{Binding GpuSummary}" SectionSubtitle="{Binding GpuAdapterNameText}"
-                                       IsExpanded="{Binding IsGpuExpanded}" AlertLevel="{Binding GpuAlertLevel}"
+                                       IsExpanded="{Binding IsGpuExpanded}" controls:AlertPulse.IsSuppressed="{Binding GpuPulseSuppressed}" AlertLevel="{Binding GpuAlertLevel}"
                                        Margin="12,0,12,0">
                 <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
@@ -142,7 +142,7 @@
             <!-- メモリ -->
             <controls:SectionExpander SectionKey="memory" SectionTitle="メモリ" AccentBrush="{StaticResource MemAccentBrush}"
                                        SectionSummary="{Binding MemorySummary}" IsExpanded="{Binding IsMemoryExpanded}"
-                                       AlertLevel="{Binding MemoryAlertLevel}"
+                                       controls:AlertPulse.IsSuppressed="{Binding MemoryPulseSuppressed}" AlertLevel="{Binding MemoryAlertLevel}"
                                        Margin="12,0,12,0">
                 <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
@@ -254,7 +254,7 @@
             <!-- ストレージ（物理ディスク＋論理ドライブ統合。1ドライブ=1行） -->
             <controls:SectionExpander SectionKey="storage" SectionTitle="ストレージ" AccentBrush="{StaticResource DiskAccentBrush}"
                                        SectionSummary="{Binding StorageSummary}" IsExpanded="{Binding IsStorageExpanded}"
-                                       AlertLevel="{Binding StorageAlertLevel}"
+                                       controls:AlertPulse.IsSuppressed="{Binding StoragePulseSuppressed}" AlertLevel="{Binding StorageAlertLevel}"
                                        Margin="12,0,12,0">
                 <StackPanel>
                     <!-- Property 要素（StackPanel.Resources）は子要素の先頭または末尾でなければ
@@ -479,7 +479,7 @@
             <!-- 温度・ファン -->
             <controls:SectionExpander SectionKey="thermal" SectionTitle="温度・ファン" AccentBrush="{StaticResource ThermalAccentBrush}"
                                        SectionSummary="{Binding ThermalSummary}" IsExpanded="{Binding IsThermalExpanded}"
-                                       AlertLevel="{Binding ThermalAlertLevel}"
+                                       controls:AlertPulse.IsSuppressed="{Binding ThermalPulseSuppressed}" AlertLevel="{Binding ThermalAlertLevel}"
                                        Margin="12,0,12,0">
                 <StackPanel>
 

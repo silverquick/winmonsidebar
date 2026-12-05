@@ -29,6 +29,10 @@ public sealed class MetricsHubOptions
     /// 同じ失敗が続く間は連打せず、失敗開始時と回復時にだけ呼ばれる。sink 自体の例外は hub 内で握りつぶす。
     /// </summary>
     public Action<string, Exception?>? Log { get; init; }
+
+    /// <summary>警告の遷移（発報・昇格・降格・解除）を 1 行ずつ書く先（B-13）。null なら記録しない。サンプルを公開する経路
+    /// （バックグラウンドのスレッド）から呼ばれるため、実装はスレッドセーフであること。</summary>
+    public Action<string>? AlertLog { get; init; }
 }
 
 /// <summary>
@@ -59,6 +63,8 @@ public sealed class MetricsHub : IAsyncDisposable
     private readonly IDetailSamplingProvider? _cpuDetails;
     private readonly object _snapshotLock = new();
     private readonly DiskBusyAlertTracker _diskAlertTracker;
+    private readonly AlertSnapshotObserver? _alertObserver;
+    private readonly FailureTracker _alertObserverFailures;
     private TimeSpan _diskElapsedSinceSuccess;
     private DiskSnapshot _lastSuccessfulDisk = DiskSnapshot.Empty;
     private CpuSnapshot _lastCpu = CpuSnapshot.Empty;
@@ -106,6 +112,7 @@ public sealed class MetricsHub : IAsyncDisposable
         // B-28: Busy% の分布（1 時間ごと・終了時）を診断ログへ出す。出力先が無ければ採取しない。
         _diskAlertTracker = new DiskBusyAlertTracker(
             distributionLog: options.Log is null ? null : message => LogSafe(message, null));
+        _alertObserver = options.AlertLog is null ? null : new AlertSnapshotObserver(options.AlertLog);
         _cpu = cpu;
         _memory = memory;
         _disk = disk;
@@ -126,6 +133,7 @@ public sealed class MetricsHub : IAsyncDisposable
         _processFailures = new FailureTracker(ProviderLabel(processes), log);
         _thermalFailures = new FailureTracker(ProviderLabel(thermal), log);
         _volumeFailures = new FailureTracker(ProviderLabel(volumes), log);
+        _alertObserverFailures = new FailureTracker("警告遷移の記録", log);
         _diskAlertFailures = new FailureTracker("DiskBusyAlertTracker の更新", log);
         _subscriberFailures = new FailureTracker("SnapshotAvailable 購読者", log);
         _fastLaneFailures = new FailureTracker("fast レーン", log);
@@ -234,17 +242,17 @@ public sealed class MetricsHub : IAsyncDisposable
         if (_diskFailures.HasFailures) return _lastSuccessfulDisk;
 
         // 失敗中は警告の時計を進めず、成功時には実際の取得間隔を渡す。
-        _lastSuccessfulDisk = UpdateDiskAlertsSafe(raw, _diskElapsedSinceSuccess);
+        _lastSuccessfulDisk = UpdateDiskAlertsSafe(raw, _diskElapsedSinceSuccess, elapsed);
         _diskElapsedSinceSuccess = TimeSpan.Zero;
         return _lastSuccessfulDisk;
     }
 
     /// <summary>警告トラッカー自身の失敗では、警告なしの生値で公開を続ける。</summary>
-    private DiskSnapshot UpdateDiskAlertsSafe(DiskSnapshot rawDisk, TimeSpan elapsed)
+    private DiskSnapshot UpdateDiskAlertsSafe(DiskSnapshot rawDisk, TimeSpan elapsed, TimeSpan measuredInterval)
     {
         try
         {
-            DiskSnapshot disk = _diskAlertTracker.Update(rawDisk, elapsed);
+            DiskSnapshot disk = _diskAlertTracker.Update(rawDisk, elapsed, measuredInterval);
             _diskAlertFailures.RecordSuccess();
             return disk;
         }
@@ -381,6 +389,20 @@ public sealed class MetricsHub : IAsyncDisposable
             }
         }
 
+        if (_alertObserver is not null)
+        {
+            // 画面の更新（遅れ得る）ではなく、サンプルの公開ごとに警告の遷移を記録する（B-13）。
+            try
+            {
+                _alertObserver.Observe(snapshot);
+                _alertObserverFailures.RecordSuccess();
+            }
+            catch (Exception ex)
+            {
+                _alertObserverFailures.RecordFailure(ex);
+            }
+        }
+
         try
         {
             SnapshotAvailable?.Invoke(snapshot);
@@ -491,6 +513,9 @@ public sealed class MetricsHub : IAsyncDisposable
         // Timing out stops only the caller's wait and never transfers resource ownership.
         Task teardown = Task.Run(async () =>
         {
+            // Busy% の分布は、他のレーンの終了を待たずに最初に書き出す（B-28）。集計の排他とログの書き込みは別。
+            try { _diskAlertTracker.FlushDistribution(); }
+            catch (Exception ex) { LogSafe("MetricsHub: Busy の分布の書き出しに失敗しました", ex); }
             try
             {
                 await cancellation.ConfigureAwait(false);
@@ -501,8 +526,6 @@ public sealed class MetricsHub : IAsyncDisposable
                 if (loopTask is not null) await loopTask.ConfigureAwait(false);
             }
             catch (Exception ex) { LogSafe("MetricsHub: 終了時にループが失敗しました", ex); }
-            try { _diskAlertTracker.FlushDistribution(); }
-            catch (Exception ex) { LogSafe("MetricsHub: Busy の分布の書き出しに失敗しました", ex); }
             try
             {
                 DisposeProvider(_cpu);

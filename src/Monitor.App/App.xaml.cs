@@ -83,6 +83,8 @@ public partial class App : Application
         var options = new MetricsHubOptions
         {
             TopProcessCount = settings.TopProcessCount,
+            // 警告の遷移（B-13）。サンプルの公開ごとに評価し、レベルが変わったときだけ 1 行を書く。
+            AlertLog = static message => AppLog.Write(message),
             // サンプリング失敗の診断用。バックグラウンドスレッドから呼ばれるが、AppLog は内部で lock し例外も投げない。
             Log = static (message, exception) =>
             {

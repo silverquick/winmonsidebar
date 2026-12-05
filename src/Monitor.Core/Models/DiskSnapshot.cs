@@ -21,6 +21,10 @@ public sealed record DiskDeviceSnapshot
     public double ReadBytesPerSec { get; init; }
     public double WriteBytesPerSec { get; init; }
     public double BusyPercent { get; init; }
+
+    /// <summary>この秒に Busy% を実際に取得できた。false のとき <see cref="BusyPercent"/> は既定値の 0 で、
+    /// 計測値ではない（Busy の分布の採取で 0% として数えないために使う。警告の判定は従来どおり）。</summary>
+    public bool IsBusyMeasured { get; init; } = true;
     public AlertLevel BusyAlertLevel { get; init; } = AlertLevel.None;
     public double? TemperatureC { get; init; }
 

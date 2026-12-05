@@ -121,6 +121,59 @@ public sealed class DiskBusyDistributionTests
         plain.FlushDistribution();
     }
 
+    [TestMethod]
+    public void Distribution_SkipsSecondsWhereBusyWasNotMeasured()
+    {
+        var lines = new List<string>();
+        var tracker = new DiskBusyAlertTracker(distributionLog: lines.Add);
+        Feed(tracker, 0, 50, 2);
+        tracker.Update(new DiskSnapshot { Devices = [new DiskDeviceSnapshot { PhysicalDriveNumber = 0, Model = "Test 0", BusyPercent = 0, IsBusyMeasured = false }] }, Tick);
+        tracker.FlushDistribution();
+        StringAssert.Contains(lines.Single(), "0-85=2s");
+        StringAssert.Contains(lines.Single(), "window=2s");
+    }
+
+    [TestMethod]
+    public void Distribution_UsesTheMeasuredIntervalNotTheAccumulatedElapsed()
+    {
+        var lines = new List<string>();
+        var tracker = new DiskBusyAlertTracker(distributionLog: lines.Add);
+        // 失敗が続いて累積 3 秒になっても、この Busy を測った区間は 1 秒。
+        tracker.Update(Disk(0, 50), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(1));
+        tracker.FlushDistribution();
+        StringAssert.Contains(lines.Single(), "window=1s");
+    }
+
+    [TestMethod]
+    public void Distribution_ReusedNumberWithAnotherDisk_IsAttributedToEach()
+    {
+        var lines = new List<string>();
+        var tracker = new DiskBusyAlertTracker(distributionLog: lines.Add);
+        DiskSnapshot Usb(string model, double busy) => new() { Devices = [new DiskDeviceSnapshot { PhysicalDriveNumber = 2, Model = model, BusType = "USB", CapacityBytes = 1, BusyPercent = busy }] };
+        tracker.Update(Usb("USB A", 100), Tick);
+        tracker.Update(Usb("USB B", 0), Tick);
+        tracker.FlushDistribution();
+        Assert.HasCount(2, lines);
+        Assert.IsTrue(lines.Any(l => l.Contains("(USB A) window=1s", StringComparison.Ordinal) && l.Contains("99+=1s", StringComparison.Ordinal)));
+        Assert.IsTrue(lines.Any(l => l.Contains("(USB B) window=1s", StringComparison.Ordinal) && l.Contains("0-85=1s", StringComparison.Ordinal)));
+    }
+
+    /// <summary>警告の遷移は、UI の更新ではなく公開されたサンプルごとに記録する。UI が間に入らなくても、発報と解除の両方が残る。</summary>
+    [TestMethod]
+    public async Task Hub_RecordsAlertTransitionsOnPublish()
+    {
+        var lines = new List<string>();
+        var hub = MetricsHub.CreateForTest(new MetricsHubOptions { AlertLog = message => { lock (lines) { lines.Add(message); } } });
+        MetricsSnapshot Cpu(double temp) => MetricsSnapshot.Empty with { Cpu = CpuSnapshot.Empty with { PackageTemperatureC = temp } };
+        hub.PublishSnapshotForTest(Cpu(50));
+        hub.PublishSnapshotForTest(Cpu(110));
+        hub.PublishSnapshotForTest(Cpu(50));
+        await hub.DisposeAsync();
+        Assert.HasCount(2, lines);
+        StringAssert.Contains(lines[0], "発報 CPU");
+        StringAssert.Contains(lines[1], "解除 CPU");
+    }
+
     private sealed class FixedDiskProvider(DiskSnapshot snapshot) : IMetricProvider<DiskSnapshot>
     {
         public string Name => "Fixed";

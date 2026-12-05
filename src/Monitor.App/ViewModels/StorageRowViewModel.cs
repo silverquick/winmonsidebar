@@ -40,6 +40,12 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     private AlertLevel _busyAlertLevel;
     private AlertLevel _temperatureAlertLevel;
     private bool _isBusyAlertHolding;
+    private bool _isMarkerPulseSuppressed;
+    private bool _isBusyPulseSuppressed;
+    private bool _isTemperaturePulseSuppressed;
+    // 取得不能（MarkDiskUnavailable / MarkVolumeUnavailable）の直後の最初の更新。その更新ではレベルが上がっても
+    // 発報とみなさない（復帰を新しい警告として光らせない）。
+    private bool _recoveringFromUnavailable;
     private bool _isReadZero;
     private bool _isWriteZero;
     private bool _isBusyZero;
@@ -111,6 +117,16 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     /// XAML 側は Busy バッジの枠を破線にし、Busy の数字を通常色に戻す（左端マーカーは警告色のまま）。
     /// bool なので、解除待ちに入るとき・出るときだけ通知する。</summary>
     public bool IsBusyAlertHolding { get => _isBusyAlertHolding; private set => SetProperty(ref _isBusyAlertHolding, value); }
+
+    /// <summary>左端マーカーのパルスを抑止する。原因が Busy 継続警告の解除待ちだけ（温度が行のレベルに届かない）のとき、
+    /// または取得不能からの復帰の更新のとき。レベルより先に更新する（<see cref="Controls.AlertPulse.IsSuppressedProperty"/>）。</summary>
+    public bool IsMarkerPulseSuppressed { get => _isMarkerPulseSuppressed; private set => SetProperty(ref _isMarkerPulseSuppressed, value); }
+
+    /// <summary>Busy バッジのパルスを抑止する（解除待ち、または取得不能からの復帰の更新）。</summary>
+    public bool IsBusyPulseSuppressed { get => _isBusyPulseSuppressed; private set => SetProperty(ref _isBusyPulseSuppressed, value); }
+
+    /// <summary>温度バッジのパルスを抑止する（取得不能からの復帰の更新）。</summary>
+    public bool IsTemperaturePulseSuppressed { get => _isTemperaturePulseSuppressed; private set => SetProperty(ref _isTemperaturePulseSuppressed, value); }
 
     /// <summary>読み込みがゼロ（<see cref="ReadText"/> が "·"）。XAML 側で文字を沈める色の切り替えに使う。
     /// 色のトリガーが <see cref="ReadText"/> を直接購読すると、非ゼロの値同士の変化（"12M"→"13M"）でも
@@ -218,6 +234,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     {
         Kind = StorageRowKind.Disk;
         ModelText = BusTypeText = ReadText = WriteText = BusyPercentText = TemperatureText = TooltipText = "—";
+        EnterUnavailable();
         AlertLevel = BusyAlertLevel = TemperatureAlertLevel = AlertLevel.None;
         IsBusyAlertHolding = IsReadZero = IsWriteZero = IsBusyZero = false;
         _diskTooltipInputsValid = false;
@@ -231,8 +248,15 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         IsNetwork = kind == StorageRowKind.Network;
         DriveLetterText = LabelText = UsagePercentText = CapacityText = TooltipText = "—";
         GaugeValue = double.NaN;
+        EnterUnavailable();
         AlertLevel = BusyAlertLevel = TemperatureAlertLevel = AlertLevel.None;
         IsBusyAlertHolding = false;
+    }
+
+    private void EnterUnavailable()
+    {
+        _recoveringFromUnavailable = true;
+        IsMarkerPulseSuppressed = IsBusyPulseSuppressed = IsTemperaturePulseSuppressed = true;
     }
 
     /// <summary>物理ディスク見出し行として更新する。</summary>
@@ -250,6 +274,13 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         AlertLevel temperatureAlertLevel = AlertLevel.None,
         bool isBusyAlertHolding = false)
     {
+        // パルスの抑止はレベルより先に更新する（同じ更新でレベルが上がるとき、新しい抑止の状態で判断するため）。
+        bool recovering = _recoveringFromUnavailable;
+        _recoveringFromUnavailable = false;
+        bool holding = isBusyAlertHolding && busyAlertLevel != AlertLevel.None;
+        IsMarkerPulseSuppressed = recovering || (holding && temperatureAlertLevel < alertLevel);
+        IsBusyPulseSuppressed = recovering || holding;
+        IsTemperaturePulseSuppressed = recovering;
         Kind = StorageRowKind.Disk;
         ModelText = modelText;
         BusTypeText = busTypeText;
@@ -282,6 +313,11 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         string tooltipText,
         AlertLevel alertLevel)
     {
+        bool recovering = _recoveringFromUnavailable;
+        _recoveringFromUnavailable = false;
+        IsMarkerPulseSuppressed = recovering;
+        IsBusyPulseSuppressed = false;
+        IsTemperaturePulseSuppressed = false;
         Kind = kind;
         DriveLetterText = driveLetterText;
         LabelText = labelText;

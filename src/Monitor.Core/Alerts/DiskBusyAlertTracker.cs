@@ -27,6 +27,8 @@ public sealed class DiskBusyAlertTracker
     private readonly TimeSpan _distributionInterval;
     private TimeSpan _distributionWindow;
     private readonly object _gate = new();
+    private readonly List<string> _pendingLines = new();
+    private TimeSpan _measuredInterval;
 
     /// <param name="distributionLog">Busy% の分布の出力先（null なら採取しない）。</param>
     /// <param name="distributionInterval">分布を書き出す間隔（既定 1 時間。計測が進んだ時間で数える）。</param>
@@ -42,34 +44,78 @@ public sealed class DiskBusyAlertTracker
     /// ディスクスナップショットと前回サンプルからの実経過時間を渡し、各物理ディスクの
     /// 高 Busy 継続警告レベルを更新した新しいスナップショットを返す。
     /// </summary>
-    public DiskSnapshot Update(DiskSnapshot snapshot, TimeSpan elapsed)
+    /// <param name="measuredInterval">この Busy% を測った実際の区間（分布の採取用）。<paramref name="elapsed"/> は失敗が続いた
+    /// 間の累積を含み得るので、分布には使わない。省略すると <paramref name="elapsed"/> を使う。</param>
+    public DiskSnapshot Update(DiskSnapshot snapshot, TimeSpan elapsed, TimeSpan? measuredInterval = null)
     {
+        DiskSnapshot result;
+        string[]? lines = null;
         lock (_gate)
         {
-            DiskSnapshot result = UpdateCore(snapshot, elapsed);
-            if (_distributionLog is not null && elapsed > TimeSpan.Zero && elapsed <= _maxSampleGap)
+            _measuredInterval = measuredInterval ?? elapsed;
+            result = UpdateCore(snapshot, elapsed);
+            if (_distributionLog is not null && _measuredInterval > TimeSpan.Zero && _measuredInterval <= _maxSampleGap)
             {
-                _distributionWindow += elapsed;
+                _distributionWindow += _measuredInterval;
                 if (_distributionWindow >= _distributionInterval)
                 {
-                    FlushDistributionCore();
+                    CollectDistributionLines();
                 }
             }
 
-            return result;
+            lines = TakePendingLines();
         }
+
+        WriteLines(lines);
+        return result;
     }
 
-    /// <summary>Busy% の分布を今すぐ書き出して数え直す（終了時に呼ぶ）。</summary>
+    /// <summary>Busy% の分布を今すぐ書き出して数え直す（終了時に呼ぶ）。ログの書き込みは排他の外で行う。</summary>
     public void FlushDistribution()
     {
+        string[]? lines;
         lock (_gate)
         {
-            FlushDistributionCore();
+            CollectDistributionLines();
+            lines = TakePendingLines();
+        }
+
+        WriteLines(lines);
+    }
+
+    private string[]? TakePendingLines()
+    {
+        if (_pendingLines.Count == 0)
+        {
+            return null;
+        }
+
+        string[] lines = _pendingLines.ToArray();
+        _pendingLines.Clear();
+        return lines;
+    }
+
+    private void WriteLines(string[]? lines)
+    {
+        if (lines is null || _distributionLog is null)
+        {
+            return;
+        }
+
+        foreach (string line in lines)
+        {
+            try
+            {
+                _distributionLog(line);
+            }
+            catch
+            {
+                // ログの失敗で警告の更新を止めない。
+            }
         }
     }
 
-    private void FlushDistributionCore()
+    private void CollectDistributionLines()
     {
         _distributionWindow = TimeSpan.Zero;
         if (_distributionLog is null)
@@ -79,24 +125,21 @@ public sealed class DiskBusyAlertTracker
 
         foreach ((int driveNumber, BusyDistribution distribution) in _distributions)
         {
-            if (!distribution.HasData)
-            {
-                continue;
-            }
-
-            try
-            {
-                _distributionLog(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"busy-distribution: disk #{driveNumber} ({distribution.Model}) window={distribution.TotalSeconds:0}s 0-85={distribution.Seconds[0]:0}s 85-95={distribution.Seconds[1]:0}s 95-99={distribution.Seconds[2]:0}s 99+={distribution.Seconds[3]:0}s hold-extensions={distribution.HoldExtensions}"));
-            }
-            catch
-            {
-                // ログの失敗で警告の更新を止めない。
-            }
-
-            distribution.Clear();
+            QueueDistributionLine(driveNumber, distribution);
         }
+    }
+
+    private void QueueDistributionLine(int driveNumber, BusyDistribution distribution)
+    {
+        if (!distribution.HasData)
+        {
+            return;
+        }
+
+        _pendingLines.Add(string.Create(
+            CultureInfo.InvariantCulture,
+            $"busy-distribution: disk #{driveNumber} ({distribution.Model}) window={distribution.TotalSeconds:0}s 0-85={distribution.Seconds[0]:0}s 85-95={distribution.Seconds[1]:0}s 95-99={distribution.Seconds[2]:0}s 99+={distribution.Seconds[3]:0}s hold-extensions={distribution.HoldExtensions}"));
+        distribution.Clear();
     }
 
     private DiskSnapshot UpdateCore(DiskSnapshot snapshot, TimeSpan elapsed)
@@ -205,7 +248,7 @@ public sealed class DiskBusyAlertTracker
             elapsed = TimeSpan.Zero;
         }
 
-        if (_distributionLog is not null)
+        if (_distributionLog is not null && device.IsBusyMeasured && !isGap && _measuredInterval > TimeSpan.Zero && _measuredInterval <= _maxSampleGap)
         {
             if (!_distributions.TryGetValue(device.PhysicalDriveNumber, out BusyDistribution? distribution))
             {
@@ -213,12 +256,18 @@ public sealed class DiskBusyAlertTracker
                 _distributions[device.PhysicalDriveNumber] = distribution;
             }
 
-            distribution.Model = device.Model;
+            if (!distribution.IsSameDevice(device))
+            {
+                // 同じ番号が別のディスクに再利用された。集計済みの分は元のディスクのものとして出し、数え直す。
+                QueueDistributionLine(device.PhysicalDriveNumber, distribution);
+                distribution.Start(device);
+            }
+
             int bucket = busy >= AlertThresholds.DiskBusyCriticalPercent ? 3
                 : busy >= AlertThresholds.DiskBusyCautionPercent ? 2
                 : busy >= AlertThresholds.DiskBusyRecoveryPercent ? 1
                 : 0;
-            distribution.Seconds[bucket] += elapsed.TotalSeconds;
+            distribution.Seconds[bucket] += _measuredInterval.TotalSeconds;
             if (bucket == 1 && state.CurrentLevel != AlertLevel.None && state.RecoveryDuration > TimeSpan.Zero)
             {
                 // 解除待ち（85% 未満が続いていた）が、85〜95% の帯で 0 に戻される＝解除が延びる。
@@ -285,6 +334,22 @@ public sealed class DiskBusyAlertTracker
         public readonly double[] Seconds = new double[4];
         public int HoldExtensions;
         public string Model = "";
+        private string _busType = "";
+        private ulong _capacityBytes;
+        private bool _started;
+
+        public bool IsSameDevice(DiskDeviceSnapshot device) =>
+            _started && string.Equals(Model, device.Model, StringComparison.Ordinal)
+            && string.Equals(_busType, device.BusType, StringComparison.Ordinal) && _capacityBytes == device.CapacityBytes;
+
+        public void Start(DiskDeviceSnapshot device)
+        {
+            Model = device.Model;
+            _busType = device.BusType;
+            _capacityBytes = device.CapacityBytes;
+            _started = true;
+            Clear();
+        }
 
         public double TotalSeconds => Seconds[0] + Seconds[1] + Seconds[2] + Seconds[3];
         public bool HasData => TotalSeconds > 0 || HoldExtensions > 0;

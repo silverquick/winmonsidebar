@@ -27,12 +27,12 @@
 
 | 要素 | 通常 | 警告中 | 解除待ち |
 |---|---|---|---|
-| 左端 3px のマーカー | 暗い灰（常に置く） | `AlertLevel` の色。発報時にパルス | 警告色のまま（パルスも続く） |
+| 左端 3px のマーカー | 暗い灰（常に置く） | `AlertLevel` の色。発報時にパルス | 警告色のまま。原因が Busy の解除待ちだけ（温度が行のレベルに届かない）ならパルスを止める（温度が同じレベルの原因なら続ける） |
 | Busy バッジ（`StorageBusyBadgeStyle`） | 暗い枠＋灰の数字（0% は沈める） | `BusyAlertLevel` の色の実線枠と数字。発報時にパルス | 実線を消し、同じ色の**破線**枠（`StorageBusyHoldBadgeStyle`）＋**通常色**の数字。入ったときに Busy のパルスを止め、出ただけでは始めない |
 | 温度バッジ（`StorageTemperatureBadgeStyle`） | 暗い枠＋灰の数字 | `TemperatureAlertLevel` の色の実線枠と数字。発報時にパルス | 影響しない |
 
 - パルスは共通の凍結済み Storyboard（`AlertPulse.CautionStoryboard` / `CriticalStoryboard`）を使う。対象はスタイル適用先の `Opacity` だけ（文字とは別の要素なので文字は暗くならない）。注意は `1.0 → 0.45 → 1.0` を 2 回、危険は `1.0 → 0.25 → 1.0` を 3 回、1 周期 1.2 秒、`FillBehavior=Stop`。
-- 開始はレベルの遷移（None→注意、None/注意→危険）のとき。レベルが変わると `ExitActions` の `StopStoryboard` で止める。温度が危険から注意へ下がったときに注意のパルスが出る挙動は旧仕様から引き継いでおり、backlog B-29 で扱う。
+- 開始はレベルの遷移（None→注意、None/注意→危険）のときだけ。レベルが変わると `ExitActions` の `StopStoryboard` で止める。降格（危険→注意）ではパルスを出さず、静的な注意色だけを示す（B-29）。要素の初期化ですでにある警告が初めて渡されたとき、計測が取得不能（`—`）からの復帰の更新、Busy の解除待ちの間は発報として扱わない（`AlertPulse.IsSuppressed` / `IsLive`）。抑止はレベルより先に更新する。
 - OS のアニメーション表示設定は `{Binding Path=(SystemParameters.ClientAreaAnimation)}`（`SectionExpander` のコードでは同じ静的プロパティの `PropertyPath`）で参照し、`SystemParameters.StaticPropertyChanged` で常駐中の設定変更に追従する。無効にするとパルスは止まり、無効の間は始まらない。有効に戻したときに警告中なら、そのレベルのパルスが 1 回分始まる。
 - 枠の太さは常に 1px で色だけを差し替える。行の高さ（ディスク行 18.63px、ボリューム行 15px）と欄の高さ（346px）は変えない。
 - 警告用のグローや、警告状態で切り替える半透明の背景は使わない（実機で見えにくかった）。常に表示している見出しの背景は、この禁止の対象外。
