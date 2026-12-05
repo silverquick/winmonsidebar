@@ -7,7 +7,7 @@ namespace Monitor.Vendors.Nvidia;
 /// Monitor.Windows はこのクラスを直接参照しない（層の逆転を避けるため、App 起動時に
 /// <see cref="Monitor.Windows.Providers.GpuProvider"/> のコンストラクタへ注入する）。
 /// </summary>
-public sealed class NvidiaVendorSensors : IGpuVendorSensors
+public sealed class NvidiaVendorSensors : IGpuVendorSensors, IInitializationRetryProvider
 {
     private readonly NvidiaGpuSensors _sensors;
 
@@ -74,6 +74,9 @@ public sealed class NvidiaVendorSensors : IGpuVendorSensors
             return Array.Empty<GpuVendorReading>();
         }
     }
+
+    /// <summary>終了開始時の通知。NVML の再初期化の予約を止める。</summary>
+    public void StopInitializationRetries() => _sensors.StopRetries();
 
     public void Dispose()
     {

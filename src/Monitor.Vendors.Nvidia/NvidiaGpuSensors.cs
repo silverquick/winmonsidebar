@@ -74,6 +74,8 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// <summary>NVML の初期化・再初期化・解放を直列化する。Read() は取らない（サンプルを待たせない）。</summary>
     private readonly object _nvmlGate = new();
     private volatile bool _nvmlPending;
+    private bool _nvmlShutdownFailed; // guarded by _nvmlGate (written once before publication)
+    private int _nvmlStopped;
     private int _nvmlQueued;
     private long _nvmlFailedAt;
     private int _nvmlDelaySeconds = NvmlRetryInitialSeconds;
@@ -92,7 +94,7 @@ public sealed class NvidiaGpuSensors : IDisposable
     internal bool NvmlReady => _nvml is not null;
 
     private NvidiaGpuSensors(NvApi.NvAPI_UnloadDelegate unload, NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion,
-        INvmlApi? nvmlApi, NvmlState? nvml, bool nvmlPending, TimeProvider time)
+        INvmlApi? nvmlApi, NvmlState? nvml, bool nvmlPending, bool nvmlShutdownFailed, TimeProvider time)
     {
         _unload = unload;
         _handles = handles;
@@ -103,6 +105,7 @@ public sealed class NvidiaGpuSensors : IDisposable
         _nvml = nvml;
         _time = time;
         _nvmlPending = nvmlPending;
+        _nvmlShutdownFailed = nvmlShutdownFailed;
         if (nvmlPending)
         {
             _nvmlFailedAt = time.GetTimestamp();
@@ -191,6 +194,8 @@ public sealed class NvidiaGpuSensors : IDisposable
         }
 
         bool ownsReference = true;
+        bool nvmlOwned = false;
+        bool nvmlShutdownFailed = false;
         try
         {
             if (!session.ResolveEntryPoints())
@@ -225,14 +230,17 @@ public sealed class NvidiaGpuSensors : IDisposable
 
             NvmlState? nvmlState = null;
             bool nvmlPending = false;
+            nvmlShutdownFailed = false;
             if (nvmlApi is not null)
             {
-                NvmlOutcome outcome = TryInitNvml(nvmlApi, count, out nint[]? nvmlHandles);
+                NvmlOutcome outcome = TryInitNvml(nvmlApi, count, ref nvmlShutdownFailed, out nint[]? nvmlHandles);
                 nvmlState = outcome == NvmlOutcome.Ready ? new NvmlState(nvmlHandles!) : null;
                 nvmlPending = outcome == NvmlOutcome.Transient;
+                nvmlOwned = nvmlState is not null;
             }
 
-            var sensors = new NvidiaGpuSensors(unload!, handles, names, dedicatedTotalBytes, driverVersion, nvmlApi, nvmlState, nvmlPending, time ?? TimeProvider.System);
+            var sensors = new NvidiaGpuSensors(unload!, handles, names, dedicatedTotalBytes, driverVersion, nvmlApi, nvmlState, nvmlPending, nvmlShutdownFailed, time ?? TimeProvider.System);
+            nvmlOwned = false;
             ownsReference = false;
             failure = default;
             return sensors;
@@ -244,6 +252,12 @@ public sealed class NvidiaGpuSensors : IDisposable
         }
         finally
         {
+            if (nvmlOwned && nvmlApi is not null)
+            {
+                // The sensors object was not published: release the NVML reference it would have owned.
+                TryShutdown(nvmlApi);
+            }
+
             if (ownsReference)
             {
                 UnloadQuietly(unload!);
@@ -335,9 +349,13 @@ public sealed class NvidiaGpuSensors : IDisposable
 
     internal enum NvmlOutcome { Ready, Unsupported, Transient }
 
-    /// <summary>nvml.dll / ドライバ / 機能が無いことを示すステータス（恒久）。それ以外の失敗は一時的として扱う。</summary>
+    /// <summary>nvml.dll / 機能が無いことを示すステータス（恒久）。NVML_ERROR_DRIVER_NOT_LOADED (9) は
+    /// 含めない: NVIDIA の定義（NVML Initialization and Cleanup / nvmlReturn_t）は「NVIDIA ドライバーが
+    /// 動作していない」状態であり、ドライバーの再ロード後に回復しうるため、一時的な失敗として再試行する。
+    /// LIBRARY_NOT_FOUND / NOT_SUPPORTED / FUNCTION_NOT_FOUND は構成が変わらない限り回復しない。
+    /// それ以外の失敗も一時的として扱う。</summary>
     internal static bool IsNvmlUnsupported(Nvml.NvmlReturn status) =>
-        status is Nvml.NvmlReturn.LibraryNotFound or Nvml.NvmlReturn.DriverNotLoaded
+        status is Nvml.NvmlReturn.LibraryNotFound
             or Nvml.NvmlReturn.NotSupported or Nvml.NvmlReturn.FunctionNotFound;
 
     private static NvmlOutcome FromNvmlStatus(Nvml.NvmlReturn status) =>
@@ -347,12 +365,24 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// (released by Dispose). Every other exit has released the reference it took (exactly one
     /// nvmlShutdown per successful nvmlInit). Missing nvml.dll / entry point is unsupported; a device-count
     /// mismatch with NVAPI is permanent (pairing cannot be trusted); other failures are transient.</summary>
-    private static NvmlOutcome TryInitNvml(INvmlApi api, int nvApiGpuCount, out nint[]? handles)
+    private static NvmlOutcome TryInitNvml(INvmlApi api, int nvApiGpuCount, ref bool shutdownFailed, out nint[]? handles)
     {
         handles = null;
         bool initialized = false;
         try
         {
+            if (shutdownFailed)
+            {
+                // A previous attempt could not release its reference: release it first and do not
+                // take another one until that succeeds, so the reference count cannot drift upward.
+                if (!TryShutdown(api))
+                {
+                    return NvmlOutcome.Transient;
+                }
+
+                shutdownFailed = false;
+            }
+
             Nvml.NvmlReturn status = api.Init();
             if (status != Nvml.NvmlReturn.Success)
             {
@@ -395,17 +425,23 @@ public sealed class NvidiaGpuSensors : IDisposable
         }
         finally
         {
-            if (initialized)
+            if (initialized && !TryShutdown(api))
             {
-                try
-                {
-                    api.Shutdown();
-                }
-                catch
-                {
-                    // Best-effort cleanup only.
-                }
+                shutdownFailed = true;
             }
+        }
+    }
+
+    /// <summary>One nvmlShutdown. False if it threw or did not return Success (the reference may remain).</summary>
+    private static bool TryShutdown(INvmlApi api)
+    {
+        try
+        {
+            return api.Shutdown() == Nvml.NvmlReturn.Success;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -413,7 +449,7 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// allocation unless a retry actually starts, and never waits for one.</summary>
     private void TickNvmlRetry()
     {
-        if (!_nvmlPending || Volatile.Read(ref _disposed) != 0
+        if (!_nvmlPending || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _nvmlStopped) != 0
             || _time.GetElapsedTime(Volatile.Read(ref _nvmlFailedAt)) < TimeSpan.FromSeconds(Volatile.Read(ref _nvmlDelaySeconds))
             || Interlocked.CompareExchange(ref _nvmlQueued, 1, 0) != 0)
         {
@@ -423,18 +459,29 @@ public sealed class NvidiaGpuSensors : IDisposable
         NvmlRetryWorker = Task.Run(RetryNvml);
     }
 
+    /// <summary>終了開始時に呼ぶ。以後は新しい NVML の再初期化を始めない（実行中のものは Dispose まで所有する）。</summary>
+    public void StopRetries() => Interlocked.Exchange(ref _nvmlStopped, 1);
+
     private void RetryNvml()
     {
         try
         {
             lock (_nvmlGate)
             {
-                if (Volatile.Read(ref _disposed) != 0 || _nvmlApi is null || !_nvmlPending)
+                if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _nvmlStopped) != 0 || _nvmlApi is null || !_nvmlPending)
                 {
                     return;
                 }
 
-                NvmlOutcome outcome = TryInitNvml(_nvmlApi, _handles.Length, out nint[]? handles);
+                // A Read may have passed the due check with the previous deadline just before the
+                // previous attempt recorded its failure; re-check the current deadline so the backoff
+                // is never skipped.
+                if (_time.GetElapsedTime(Volatile.Read(ref _nvmlFailedAt)) < TimeSpan.FromSeconds(Volatile.Read(ref _nvmlDelaySeconds)))
+                {
+                    return;
+                }
+
+                NvmlOutcome outcome = TryInitNvml(_nvmlApi, _handles.Length, ref _nvmlShutdownFailed, out nint[]? handles);
                 if (outcome == NvmlOutcome.Ready)
                 {
                     _nvml = new NvmlState(handles!);

@@ -47,9 +47,9 @@
 - 対応（2026-12-06）: 残っていた MemoryProvider と NvidiaGpuSensors の直接テストを `MemoryProviderDirectTests`（物理メモリ・GetPerformanceInfo・ページファイルの取得を既存の注入口で差し替え、PDH なしのフォールバック経路で値・失敗と復帰・例外の握りつぶし・2 秒ごとの slow refresh・未対応/一時失敗の Initialize・Dispose を検証）と `NvidiaGpuSensorsNvmlTests`（`INvApiSession` / B-24 で足した `INvmlApi` を注入し、NVAPI/NVML の取得・分類・参照の釣り合いを検証）で追加した。本番の挙動は変えていない。
 - 種別: テスト / 規模: M
 - 対応（2026-11-20）: `net10.0` の `Monitor.Core.Tests` を新設し、既存と同じ MSTest でリングバッファの容量・周回・順序、履歴全9系列の値・取得不能時のスキップと復帰・温度保持、単位境界と丸め、容量・コミット・温度・冷却・ネットワークドライブ警告の境界を検証する。既存 App.Tests のテストは移動・複製しない。
-- 根拠（着手前に再確認）: `src/Monitor.Core/Collections/RingBuffer.cs:15-89`、`MetricsHistory.cs:64-92`、`Formatting/ByteFormatter.cs:15-110`、`Alerts/AlertEvaluator.cs:87-230` は直接の境界テストが未整備だった。一方、App.Tests の `MetricsAvailabilityTests.cs:74` に履歴の一部、`DiskBusyAlertTrackerTests.cs:50,95` に Busy 警告、`MetricsHubResilienceTests.cs:29,65,184,212` に例外・キャンセル・停止期限、`SettingsDebounceTests.cs:95,157,203` に設定、`ProviderAvailabilityTests.cs:23,123,148` に Volume / Network、`LhmAvailabilityTests.cs:19-105` に LHM のテストが既にある。MemoryProvider と NvidiaGpuSensors を直接検証するテストは引き続き無い（GPU の factory テストは `GpuProviderTests.cs:12-97` にある）。
-- 影響: Core の主要な境界条件と B-01 / B-02 の既存回帰は検証されるが、Windows / NVIDIA 固有の残りの直接テストは未整備。
-- 対応案: 残る MemoryProvider / NvidiaGpuSensors の直接テストは各連携プロジェクト側で、実機に依存しない取得経路の差し替えを検討して追加する。Core.Tests は Core のみを参照し、既存の App.Tests にある B-01 / B-02 回帰はそのまま維持する。
+- 根拠（着手前の記述。対応済みの内容は上の「対応」を参照）: `src/Monitor.Core/Collections/RingBuffer.cs:15-89`、`MetricsHistory.cs:64-92`、`Formatting/ByteFormatter.cs:15-110`、`Alerts/AlertEvaluator.cs:87-230` は直接の境界テストが未整備だった。一方、App.Tests の `MetricsAvailabilityTests.cs:74` に履歴の一部、`DiskBusyAlertTrackerTests.cs:50,95` に Busy 警告、`MetricsHubResilienceTests.cs:29,65,184,212` に例外・キャンセル・停止期限、`SettingsDebounceTests.cs:95,157,203` に設定、`ProviderAvailabilityTests.cs:23,123,148` に Volume / Network、`LhmAvailabilityTests.cs:19-105` に LHM のテストが既にある。着手前は MemoryProvider と NvidiaGpuSensors を直接検証するテストが無かった（GPU の factory テストは `GpuProviderTests.cs:12-97` にある）。
+- 影響（着手前）: Core の主要な境界条件と B-01 / B-02 の既存回帰は検証されるが、Windows / NVIDIA 固有の残りの直接テストは未整備だった。
+- 対応案（着手前。2026-12-06 に実施済み）: 残っていた MemoryProvider / NvidiaGpuSensors の直接テストは各連携プロジェクト側で、実機に依存しない取得経路の差し替えを検討して追加する。Core.Tests は Core のみを参照し、既存の App.Tests にある B-01 / B-02 回帰はそのまま維持する。
 
 ### ~~B-05 設定ファイルの入力を検証しない・破損時に全設定が消える~~ ✅ 対応済み（2026-11-15）
 - 対応: `AppSettings.Normalize()` で `TopProcessCount`（`1`〜`16`）・`Edge`・`ThicknessDip`・各種コレクション（非 `null` 化、`HiddenSensors` の空欄除去と上限 128 件）を正規化。破損 JSON は古い `.bak` を上書きして移動する。設定・ログの親からユーザープロファイル直下までの全パス成分（`WinMonSidebar`・`%LOCALAPPDATA%`・その祖先）と最終ファイル・`.tmp`・`.bak` のリパースポイントを拒否する（A2）。検証から使用までの差し替え競合は未対応（B-19）。
@@ -192,7 +192,7 @@
 - 根拠: `App.xaml.cs:164` `DisposeAsync().GetAwaiter().GetResult()`。`VolumeProvider.cs:65` `_refreshTask?.Wait(2s)`。ネットワークドライブが応答しないと終了が遅れる。
 
 ### ~~B-24 NVML（電力値）の一時的な初期化失敗から復旧しない~~ ✅ 対応済み（2026-12-06）
-- 対応: NVML の初期化結果を「未対応」（`nvml.dll` / 入口なし、`LIBRARY_NOT_FOUND` / `DRIVER_NOT_LOADED` / `NOT_SUPPORTED` / `FUNCTION_NOT_FOUND`、NVAPI とのデバイス数不一致）と「一時的な失敗」に分けた。一時的な失敗では NVAPI のインスタンスを保ち、NVML だけを 30 秒→60 秒→最大 120 秒で `Read()` 経由のバックグラウンドタスクが再初期化する（サンプルは待たない・通常のサンプルでは確保しない）。成功した `nvmlInit` ごとに `nvmlShutdown` を 1 回呼び、Dispose は `_nvmlGate` で実行中の再初期化を待ってから解放する。`INvmlApi` を注入して `NvidiaGpuSensorsNvmlTests` で間隔・恒久扱い・Init/Shutdown と NVAPI の参照の釣り合い・Read が待たされないこと・Dispose 待ちを検証。
+- 対応: NVML の初期化結果を「未対応」（`nvml.dll` / 入口なし、`LIBRARY_NOT_FOUND` / `NOT_SUPPORTED` / `FUNCTION_NOT_FOUND`、NVAPI とのデバイス数不一致）と「一時的な失敗」（`DRIVER_NOT_LOADED` はドライバー再ロードで回復しうるため一時的に扱う）に分けた。一時的な失敗では NVAPI のインスタンスを保ち、NVML だけを 30 秒→60 秒→最大 120 秒で `Read()` 経由のバックグラウンドタスクが再初期化する（サンプルは待たない・通常のサンプルでは確保しない）。成功した `nvmlInit` ごとに `nvmlShutdown` を 1 回呼び、Dispose は `_nvmlGate` で実行中の再初期化を待ってから解放する。再試行は実行中に予約せず、ゲート内で期限を再確認してバックオフを飛ばさない。`nvmlShutdown` に失敗した参照が残るあいだは次の `nvmlInit` をしない。終了開始の通知（`StopInitializationRetries`）で新しい再初期化を始めない。`INvmlApi` を注入して `NvidiaGpuSensorsNvmlTests` で間隔・恒久扱い・Init/Shutdown と NVAPI の参照の釣り合い・Read が待たされないこと・Dispose 待ちを検証。
 - 種別: 信頼性 / 規模: S
 - 根拠: `src/Monitor.Vendors.Nvidia/NvidiaGpuSensors.cs:292-328` の `TryCreateNvml` は `nvmlInit` / `nvmlDeviceGetCount` / `nvmlDeviceGetHandleByIndex` の失敗と例外をすべて `(null, false)` にし、NVAPI 側の初期化が成功すると追加センサー全体は「使える」になるため、B-22 の再試行対象にもならない（B-22 再レビュー対応後の行番号、2026-11-29）。
 - 影響: 起動時だけ NVML が失敗すると、温度・ファン・クロックは出るが消費電力・電力上限はアプリ再起動まで null のまま。
@@ -216,6 +216,12 @@
 - 影響: 温度だけで危険になったディスクが冷えて注意域へ戻る回復の局面で、新しい警告のようにパルスする。静的な色は正しい。設計書の「開始は None→注意、None/注意→危険の遷移」と食い違う。
 - 同じ種類の論点（B-27 の再レビューの should-fix）: Busy 継続警告の解除待ちの間に OS のアニメーション設定を無効から有効に戻すと、Busy バッジのパルスの開始条件は解除待ちを見ないため、透明になっている実線の枠でパルスのクロックが始まる（解除待ちに入ったときの停止は再び走らない）。そのまま Busy が 95% 以上に戻ると、実線の枠が途中の不透明度（約 0.62）から見える。設定を戻したときに警告中の行で 1 回パルスが出ること自体は許容範囲とし、解除待ちの裏で始まる点だけを残件にする。前の状態を覚える対応（下の対応案）と合わせて、開始条件に解除待ちでないことを足すかを検討する。
 - 対応案: 降格を区別するため、前のレベルを覚えておく必要がある。VM に「直前より上がった」ことを示す bool（例: 昇格・発報したサンプルでだけ立つ）を持たせてパルスの条件に足すか、行ごとの添付ビヘイビアで前の値と比べて Storyboard を始める。降格時は前のパルスを止め、静的な注意色だけを表示する。
+
+### B-32 NVML の電力値を GPU の台数だけで対応付けている
+- 種別: 正確性 / 規模: M
+- 根拠: `src/Monitor.Vendors.Nvidia/NvidiaGpuSensors.cs` の `TryInitNvml` は NVAPI と NVML のデバイス数が一致すれば、列挙順どおりに 1:1 で対応付ける。B-24 の再初期化は起動時の NVAPI 列挙に、のちの時点の NVML 列挙を組み合わせる。NVIDIA は NVML のインデックスが他の API と対応しない場合を明記し、PCI ID または UUID を推奨している。
+- 影響: 複数の NVIDIA GPU で列挙順が異なると、温度と電力が別 GPU の組になる。単一 GPU の構成では起きない。実機で順が不一致になる構成は未確認。
+- 対応案: `nvmlDeviceGetPciInfo` / UUID と NVAPI 側の PCI バス情報などの共通の識別子で照合し、照合できないときは電力を出さない。
 
 ## README「既知の制限」に載っているもの（参考・優先度は付けない）
 - GPU の詳細（温度・ファン・電力）は NVIDIA のみ対応。`IGpuVendorSensors` を実装すれば AMD/Intel も差し込める

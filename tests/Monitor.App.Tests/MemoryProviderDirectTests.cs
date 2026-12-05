@@ -174,7 +174,7 @@ public sealed class MemoryProviderDirectTests
     }
 
     [TestMethod]
-    public void SlowRefresh_RunsOncePerTwoSeconds_NotOnEverySample()
+    public void SlowRefresh_RunsOnlyOnceTheTwoSecondIntervalHasElapsed()
     {
         using MemoryProvider provider = NewProvider();
         int calls = 0;
@@ -183,12 +183,19 @@ public sealed class MemoryProviderDirectTests
             calls++;
             return [new PageFileInfo { Path = "p", TotalBytes = 100, UsedBytes = 10 }];
         };
-        ForceSlowRefresh(provider);
 
+        // 前回の更新から 1 秒（2 秒の手前）: 更新しない。
+        SetLastSlowRefresh(provider, DateTime.UtcNow - TimeSpan.FromSeconds(1));
         provider.Sample(TimeSpan.FromSeconds(1));
-        provider.Sample(TimeSpan.FromSeconds(1));
-        provider.Sample(TimeSpan.FromSeconds(1));
+        Assert.AreEqual(0, calls);
 
+        // 前回の更新から 2.5 秒（期限に到達）: 更新する。
+        SetLastSlowRefresh(provider, DateTime.UtcNow - TimeSpan.FromSeconds(2.5));
+        provider.Sample(TimeSpan.FromSeconds(1));
+        Assert.AreEqual(1, calls);
+
+        // 更新直後は再び更新しない。
+        provider.Sample(TimeSpan.FromSeconds(1));
         Assert.AreEqual(1, calls);
     }
 
@@ -259,7 +266,9 @@ public sealed class MemoryProviderDirectTests
         return provider;
     }
 
-    private static void ForceSlowRefresh(MemoryProvider provider) =>
+    private static void ForceSlowRefresh(MemoryProvider provider) => SetLastSlowRefresh(provider, DateTime.MinValue);
+
+    private static void SetLastSlowRefresh(MemoryProvider provider, DateTime value) =>
         typeof(MemoryProvider).GetField("_lastSlowRefreshUtc", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(provider, DateTime.MinValue);
+            .SetValue(provider, value);
 }

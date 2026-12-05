@@ -496,7 +496,7 @@ DLL と必須の入口（`NvAPI_Initialize` と `NvAPI_Unload`）を使える試
 作られた時点の `NvAPI_Unload` を自分で持ち、破棄は並行して呼ばれても 1 回だけ行う。一度解決した関数ポインタは
 後の試行で上書きしない。`NvAPI_Unload` 自体が失敗コード（`NVAPI_API_IN_USE` など）を返した場合の再試行はしない。
 ログは一時的な失敗の開始時と回復時に各 1 行だけ、排他を手放してから記録する。
-NVML（消費電力・電力上限）の初期化結果も同じく「未対応」と「一時的な失敗」に分ける。未対応は `nvml.dll` / 入口がない、`NVML_ERROR_LIBRARY_NOT_FOUND` / `DRIVER_NOT_LOADED` / `NOT_SUPPORTED` / `FUNCTION_NOT_FOUND`、NVAPI とのデバイス数の不一致で、再試行しない。それ以外の失敗は一時的として、NVAPI のインスタンスを保ったまま NVML だけを 30 秒→60 秒→最大 120 秒の間隔でバックグラウンド再初期化する（サンプルは待たない。待機中は電力値だけ `null`）。成功した `nvmlInit` ごとに `nvmlShutdown` を 1 回呼び、Dispose は実行中の再初期化を待ってから解放する（B-24）。
+NVML（消費電力・電力上限）の初期化結果も同じく「未対応」と「一時的な失敗」に分ける。未対応は `nvml.dll` / 入口がない、`NVML_ERROR_LIBRARY_NOT_FOUND` / `NOT_SUPPORTED` / `FUNCTION_NOT_FOUND`、NVAPI とのデバイス数の不一致で、再試行しない。`DRIVER_NOT_LOADED` を含むそれ以外の失敗は（ドライバー再ロードで回復しうるため）一時的として、NVAPI のインスタンスを保ったまま NVML だけを 30 秒→60 秒→最大 120 秒の間隔でバックグラウンド再初期化する（サンプルは待たない。待機中は電力値だけ `null`）。再初期化は実行中に重ねて予約せず、`nvmlShutdown` に失敗した参照が残るあいだは次の `nvmlInit` をせず、終了開始（`StopInitializationRetries`）以降は新しい再初期化を始めない。成功した `nvmlInit` ごとに `nvmlShutdown` を 1 回呼び、Dispose は実行中の再初期化を待ってから解放する（B-24）。
 
 破棄自体が停止しても終了待機は期限で戻る。UI は期限まで同期的に待ち、永久停止した処理の回収やプロセス終了後の後片付けは保証しない（B-15）。
 

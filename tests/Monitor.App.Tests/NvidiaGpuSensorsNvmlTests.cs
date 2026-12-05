@@ -1,5 +1,7 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Monitor.Core.Abstractions;
+using Monitor.Core.Models;
+using Monitor.Windows.Providers;
 using Monitor.Vendors.Nvidia;
 using Monitor.Vendors.Nvidia.Native;
 
@@ -73,7 +75,6 @@ public sealed class NvidiaGpuSensorsNvmlTests
 
     [TestMethod]
     [DataRow(12)]
-    [DataRow(9)]
     [DataRow(3)]
     [DataRow(13)]
     public void UnsupportedInitStatus_IsPermanent_AndKeepsNvApiInstance(int code)
@@ -240,7 +241,7 @@ public sealed class NvidiaGpuSensorsNvmlTests
         var clock = new Clock();
         using NvidiaGpuSensors sensors = Create(new FakeSession(), nvml, clock);
 
-        nvml.InitStatus = Nvml.NvmlReturn.DriverNotLoaded;
+        nvml.InitStatus = Nvml.NvmlReturn.LibraryNotFound;
         clock.Advance(30);
         sensors.Read();
         await AwaitWorker(sensors);
@@ -272,6 +273,7 @@ public sealed class NvidiaGpuSensorsNvmlTests
         Assert.IsNull(read.Result[0].PowerWatts);
 
         Task dispose = Task.Run(sensors.Dispose);
+        Assert.IsTrue(nvapi.UnloadEntered.Wait(Timeout), "Dispose が実行を開始した（NVAPI の Unload まで進んだ）。");
         Assert.IsFalse(dispose.Wait(200), "Dispose は実行中の再初期化を待つ。");
         nvml.BlockInit.Set();
         Assert.IsTrue(dispose.Wait(Timeout));
@@ -297,11 +299,147 @@ public sealed class NvidiaGpuSensorsNvmlTests
         Assert.AreEqual(0, nvml.Shutdowns);
     }
 
+
+    [TestMethod]
+    public async Task DriverNotLoaded_IsTransient_AndRecoversOnALaterAttempt()
+    {
+        var nvml = new FakeNvml { InitStatus = Nvml.NvmlReturn.DriverNotLoaded, UsageMw = 70_000 };
+        var clock = new Clock();
+        NvidiaGpuSensors sensors = Create(new FakeSession(), nvml, clock);
+        Assert.IsTrue(sensors.NvmlRetryPending);
+
+        clock.Advance(30);
+        sensors.Read();
+        await AwaitWorker(sensors);
+        Assert.IsTrue(sensors.NvmlRetryPending, "再試行中の DRIVER_NOT_LOADED も一時失敗。");
+
+        nvml.InitStatus = Nvml.NvmlReturn.Success;
+        clock.Advance(60);
+        sensors.Read();
+        await AwaitWorker(sensors);
+        Assert.IsTrue(sensors.NvmlReady);
+        Assert.AreEqual(70.0, sensors.Read()[0].PowerWatts!.Value, 1e-9);
+        sensors.Dispose();
+        Assert.AreEqual(nvml.Inits - 2, nvml.Shutdowns);
+    }
+
+    [TestMethod]
+    public async Task StaleDueCheck_DoesNotSkipTheBackoff()
+    {
+        var nvml = new FakeNvml { InitStatus = UnknownError };
+        var clock = new Clock();
+        using NvidiaGpuSensors sensors = Create(new FakeSession(), nvml, clock);
+
+        // 30 秒で 1 回目の再試行を失敗させ、次の期限は 60 秒後になる。
+        clock.Advance(30);
+        sensors.Read();
+        await AwaitWorker(sensors);
+        Assert.AreEqual(2, nvml.Inits);
+
+        // 古い期限で予約を通過した Read が、失敗の記録後に起動したワーカーを再現する。
+        typeof(NvidiaGpuSensors).GetMethod("RetryNvml", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(sensors, null);
+        Assert.AreEqual(2, nvml.Inits, "期限（60 秒）前のワーカーは初期化しない。");
+
+        clock.Advance(60);
+        sensors.Read();
+        await AwaitWorker(sensors);
+        Assert.AreEqual(3, nvml.Inits);
+    }
+
+    [TestMethod]
+    public async Task StopRetries_PreventsNewWorkers_ButDisposeStillReleases()
+    {
+        var nvml = new FakeNvml { InitStatus = UnknownError };
+        var clock = new Clock();
+        NvidiaGpuSensors sensors = Create(new FakeSession(), nvml, clock);
+        Assert.IsTrue(sensors.NvmlRetryPending);
+
+        sensors.StopRetries();
+        clock.Advance(1000);
+        sensors.Read();
+        Assert.IsNull(sensors.NvmlRetryWorker, "停止通知後は新しいワーカーを始めない。");
+        Assert.AreEqual(1, nvml.Inits);
+
+        sensors.Dispose();
+        await Task.CompletedTask;
+        Assert.AreEqual(nvml.Inits, nvml.Shutdowns + 1, "Init に失敗した 1 回は Shutdown しない。");
+    }
+
+    [TestMethod]
+    public void GpuProvider_ForwardsStopToPublishedVendorSensors()
+    {
+        var published = new StoppableSensors();
+        using var provider = new GpuProvider(() => Monitor.Core.InitializationResult.Ready, null,
+            () => GpuVendorSensorsResult.Available(published),
+            testAdapters: () => [new GpuAdapterSnapshot { Name = "NVIDIA GeForce RTX Test", Luid = 1 }]);
+        provider.Initialize();
+        provider.StopInitializationRetries();
+        Assert.IsTrue(published.Stopped, "公開済みのセンサーへ停止通知が届く。");
+    }
+
+    private sealed class StoppableSensors : IGpuVendorSensors, IInitializationRetryProvider
+    {
+        public bool Stopped;
+        public IReadOnlyList<GpuVendorReading> Read() => Array.Empty<GpuVendorReading>();
+        public void StopInitializationRetries() => Stopped = true;
+        public void Dispose() { }
+    }
+
+    [TestMethod]
+    public async Task FailedShutdown_BlocksTheNextInit_UntilItSucceeds()
+    {
+        // Init は成功するが GetCount が例外 → Shutdown も失敗して参照が残る。
+        var nvml = new FakeNvml { CountThrows = true, ShutdownThrows = true };
+        var clock = new Clock();
+        NvidiaGpuSensors sensors = Create(new FakeSession(), nvml, clock);
+        Assert.IsTrue(sensors.NvmlRetryPending);
+        Assert.AreEqual(1, nvml.Inits);
+        Assert.AreEqual(1, nvml.Shutdowns);
+
+        // 次の試行は Shutdown をやり直し、成功するまで Init を重ねない。
+        clock.Advance(30);
+        sensors.Read();
+        await AwaitWorker(sensors);
+        Assert.AreEqual(1, nvml.Inits, "解放できていない参照があるうちは Init しない。");
+        Assert.AreEqual(2, nvml.Shutdowns);
+
+        nvml.ShutdownThrows = false;
+        nvml.ShutdownStatus = UnknownError;
+        clock.Advance(60);
+        sensors.Read();
+        await AwaitWorker(sensors);
+        Assert.AreEqual(1, nvml.Inits);
+        Assert.AreEqual(3, nvml.Shutdowns);
+
+        nvml.ShutdownStatus = Nvml.NvmlReturn.Success;
+        nvml.CountThrows = false;
+        clock.Advance(120);
+        sensors.Read();
+        await AwaitWorker(sensors);
+        Assert.AreEqual(2, nvml.Inits, "Shutdown が成功したので次の Init に進む。");
+        Assert.AreEqual(4, nvml.Shutdowns);
+        Assert.IsTrue(sensors.NvmlReady);
+        sensors.Dispose();
+        Assert.AreEqual(2, nvml.Inits);
+        Assert.AreEqual(5, nvml.Shutdowns);
+    }
+
+    [TestMethod]
+    public void ExceptionAfterInit_ReleasesTheReference()
+    {
+        var nvml = new FakeNvml { CountThrows = true };
+        using NvidiaGpuSensors sensors = Create(new FakeSession(), nvml, new Clock());
+        Assert.IsTrue(sensors.NvmlRetryPending);
+        Assert.AreEqual(1, nvml.Inits);
+        Assert.AreEqual(1, nvml.Shutdowns);
+    }
+
     [TestMethod]
     public void IsNvmlUnsupported_ClassifiesStatuses()
     {
         Assert.IsTrue(NvidiaGpuSensors.IsNvmlUnsupported(Nvml.NvmlReturn.LibraryNotFound));
-        Assert.IsTrue(NvidiaGpuSensors.IsNvmlUnsupported(Nvml.NvmlReturn.DriverNotLoaded));
+        Assert.IsFalse(NvidiaGpuSensors.IsNvmlUnsupported(Nvml.NvmlReturn.DriverNotLoaded), "ドライバー未ロードは再ロード後に回復しうる。");
         Assert.IsFalse(NvidiaGpuSensors.IsNvmlUnsupported(Nvml.NvmlReturn.Uninitialized));
         Assert.IsFalse(NvidiaGpuSensors.IsNvmlUnsupported(UnknownError));
     }
@@ -389,6 +527,9 @@ public sealed class NvidiaGpuSensorsNvmlTests
         internal bool UsageThrows;
         internal uint UsageMw = 50_000;
         internal uint LimitMw = 100_000;
+        internal Nvml.NvmlReturn ShutdownStatus = Nvml.NvmlReturn.Success;
+        internal bool ShutdownThrows;
+        internal bool CountThrows;
         internal ManualResetEventSlim? BlockInit;
         internal ManualResetEventSlim? InitEntered;
 
@@ -409,11 +550,13 @@ public sealed class NvidiaGpuSensorsNvmlTests
         public Nvml.NvmlReturn Shutdown()
         {
             Interlocked.Increment(ref _shutdowns);
-            return Nvml.NvmlReturn.Success;
+            if (ShutdownThrows) throw new InvalidOperationException("shutdown");
+            return ShutdownStatus;
         }
 
         public Nvml.NvmlReturn GetCount(out uint count)
         {
+            if (CountThrows) throw new InvalidOperationException("count");
             count = Count;
             return CountStatus;
         }
@@ -444,6 +587,7 @@ public sealed class NvidiaGpuSensorsNvmlTests
         internal int EnumCount = 1;
         private int _references;
         private int _unloads;
+        internal readonly ManualResetEventSlim UnloadEntered = new(false);
         internal int References => Volatile.Read(ref _references);
         internal int Unloads => Volatile.Read(ref _unloads);
 
@@ -452,7 +596,7 @@ public sealed class NvidiaGpuSensorsNvmlTests
         public NvApi.InitializeFailure ResolveRequired(out NvApi.NvAPI_InitializeDelegate? initialize, out NvApi.NvAPI_UnloadDelegate? unload)
         {
             initialize = () => { Interlocked.Increment(ref _references); return NvApi.NvStatus.Ok; };
-            unload = () => { Interlocked.Increment(ref _unloads); return NvApi.NvStatus.Ok; };
+            unload = () => { Interlocked.Increment(ref _unloads); UnloadEntered.Set(); return NvApi.NvStatus.Ok; };
             return NvApi.InitializeFailure.None;
         }
 

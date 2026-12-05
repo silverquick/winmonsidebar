@@ -129,7 +129,11 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
     {
         _initialization.Stop();
         _vendorInitialization?.Stop();
+        Volatile.Write(ref _retriesStopped, 1);
+        (_vendorSensors as IInitializationRetryProvider)?.StopInitializationRetries();
     }
+
+    private int _retriesStopped;
 
     private InitializationResult InitializeCore()
     {
@@ -228,6 +232,12 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
             }
 
             _vendorSensors = sensors;
+            if (Volatile.Read(ref _retriesStopped) != 0)
+            {
+                // 作成中に停止通知が入った場合も、追加センサー内の再初期化を始めさせない。
+                (sensors as IInitializationRetryProvider)?.StopInitializationRetries();
+            }
+
             if (_vendorFailing)
             {
                 _vendorFailing = false;
