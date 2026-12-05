@@ -58,7 +58,7 @@ public sealed class MetricsHub : IAsyncDisposable
     private int _processSamplingEnabled = 1;
     private readonly IDetailSamplingProvider? _cpuDetails;
     private readonly object _snapshotLock = new();
-    private readonly DiskBusyAlertTracker _diskAlertTracker = new();
+    private readonly DiskBusyAlertTracker _diskAlertTracker;
     private TimeSpan _diskElapsedSinceSuccess;
     private DiskSnapshot _lastSuccessfulDisk = DiskSnapshot.Empty;
     private CpuSnapshot _lastCpu = CpuSnapshot.Empty;
@@ -103,6 +103,9 @@ public sealed class MetricsHub : IAsyncDisposable
         IMetricProvider<IReadOnlyList<VolumeSnapshot>> volumes)
     {
         _options = options;
+        // B-28: Busy% の分布（1 時間ごと・終了時）を診断ログへ出す。出力先が無ければ採取しない。
+        _diskAlertTracker = new DiskBusyAlertTracker(
+            distributionLog: options.Log is null ? null : message => LogSafe(message, null));
         _cpu = cpu;
         _memory = memory;
         _disk = disk;
@@ -498,6 +501,8 @@ public sealed class MetricsHub : IAsyncDisposable
                 if (loopTask is not null) await loopTask.ConfigureAwait(false);
             }
             catch (Exception ex) { LogSafe("MetricsHub: 終了時にループが失敗しました", ex); }
+            try { _diskAlertTracker.FlushDistribution(); }
+            catch (Exception ex) { LogSafe("MetricsHub: Busy の分布の書き出しに失敗しました", ex); }
             try
             {
                 DisposeProvider(_cpu);
