@@ -28,6 +28,8 @@ public partial class App : Application
     private MetricsHub? _hub;
     private SidebarWindow? _window;
     private bool _startupCompleted;
+    private Task? _hubDisposeTask;   // UI スレッドだけが触る
+    private int _shutdownRequested;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -164,9 +166,72 @@ public partial class App : Application
         {
             AppLog.Write("startup: window creation failed", ex);
             ShutdownTrace.Current.TrySetReason(ShutdownReason.StartupFailure);
-            Shutdown(-1);
+            RequestShutdown(-1);
             return;
         }
+    }
+
+    /// <summary>アプリ自身が終了を始める入口。UI スレッドを同期で待たせずに、Hub の終了と設定の保存を済ませてから
+    /// <see cref="Application.Shutdown(int)"/> を呼ぶ（ウィンドウを閉じる＝AppBar の解除はそのあと）。Hub の待機の上限は
+    /// <see cref="MetricsHubOptions.DisposeTimeout"/> のまま。2 回目以降の呼び出しは何もしない。</summary>
+    internal static void RequestShutdown(int exitCode = 0)
+    {
+        if (Current is App app)
+        {
+            _ = app.ShutdownAsync(exitCode);
+        }
+        else
+        {
+            Current?.Shutdown(exitCode);
+        }
+    }
+
+    private async Task ShutdownAsync(int exitCode)
+    {
+        if (Interlocked.Exchange(ref _shutdownRequested, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await StartHubDispose().ConfigureAwait(true);
+        }
+        catch
+        {
+            // 終了処理中の例外でプロセス終了を妨げない。
+        }
+
+        try
+        {
+            // 展開トグルなどで debounce 中の設定保存を取りこぼさないよう、ウィンドウを閉じる前に書き出す（UI スレッドは待たせない）。
+            // 閉じるまでに来た保存要求は OnExit の最後の書き出しで拾う。
+            await Task.Run(SettingsStore.FlushPendingSaves).ConfigureAwait(true);
+        }
+        catch
+        {
+            // 保存失敗でプロセス終了を妨げない。
+        }
+
+        Shutdown(exitCode);
+    }
+
+    /// <summary>Hub の終了を 1 回だけ始め、同じ Task を返す。UI スレッドで呼ぶ。</summary>
+    private Task StartHubDispose()
+    {
+        if (_hubDisposeTask is null)
+        {
+            try
+            {
+                _hubDisposeTask = _hub is null ? Task.CompletedTask : _hub.DisposeAsync().AsTask();
+            }
+            catch (Exception ex)
+            {
+                _hubDisposeTask = Task.FromException(ex);
+            }
+        }
+
+        return _hubDisposeTask;
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -174,19 +239,20 @@ public partial class App : Application
         ShutdownTrace.Current.LogExit(e.ApplicationExitCode);
         DispatcherUnhandledException -= OnDispatcherUnhandledException;
 
-        if (_hub is not null)
+        // RequestShutdown を通った終了では Hub は破棄済み（または破棄中）。最後のウィンドウが閉じた・セッション終了など
+        // 通っていない経路でも、UI スレッドを同期で待たずに破棄を始めるだけにする（Hub 内の待機は DisposeTimeout が上限）。
+        // 終了後の後片付けは保証しない。
+        try
         {
-            try
-            {
-                _hub.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-            catch
-            {
-                // 終了処理中の例外でプロセス終了を妨げない。
-            }
+            StartHubDispose().ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        }
+        catch
+        {
+            // 終了処理中の例外でプロセス終了を妨げない。
         }
 
-        // 展開トグルなどで debounce 中の設定保存を取りこぼさないよう、終了前に同期で書き出す。
+        // 設定保存の最後の取りこぼし防止として、終了前に同期で書き出す（通常は RequestShutdown で書き出し済みで、保留はほぼ無い）。
         // ウィンドウはこの時点で閉じているため、以降に新しい保存要求は来ない。
         try
         {
@@ -241,7 +307,7 @@ public partial class App : Application
             // 起動完了前の例外はウィンドウ無しでゾンビ化させず、OnExit 経由でクリーンアップして終了する。
             e.Handled = true;
             ShutdownTrace.Current.TrySetReason(ShutdownReason.StartupFailure);
-            Shutdown(-1);
+            RequestShutdown(-1);
             return;
         }
 

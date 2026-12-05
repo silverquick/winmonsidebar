@@ -48,7 +48,7 @@ public partial class SidebarWindow : AppBarWindow
     {
         ShutdownTrace.Current.Log("menu: 「終了」を選択");
         ShutdownTrace.Current.TrySetReason(ShutdownReason.ExitMenu);
-        System.Windows.Application.Current.Shutdown();
+        App.RequestShutdown();
     }
 
     /// <summary>
@@ -90,7 +90,7 @@ public partial class SidebarWindow : AppBarWindow
 
     /// <summary>
     /// 自身を管理者権限で起動し直し、現在のインスタンスを終了する。<see cref="AppBarWindow.OnClosed"/>
-    /// 経由で AppBar の解除処理が走ってから終了するよう、Shutdown() を使う（プロセスを直接殺さない）。
+    /// 経由で AppBar の解除処理が走ってから終了するよう、<see cref="App.RequestShutdown"/>（最後に Shutdown() を呼ぶ）を使う（プロセスを直接殺さない）。
     /// 新プロセスの起動自体に失敗した場合（UAC 拒否含む）は現在のインスタンスを終了させない。
     /// </summary>
     private void RestartAsAdmin(string source)
@@ -126,7 +126,7 @@ public partial class SidebarWindow : AppBarWindow
         }
 
         ShutdownTrace.Current.TrySetReason(ShutdownReason.RestartAsAdmin);
-        System.Windows.Application.Current.Shutdown();
+        App.RequestShutdown();
     }
 
     protected override void OnClosed(EventArgs e)
