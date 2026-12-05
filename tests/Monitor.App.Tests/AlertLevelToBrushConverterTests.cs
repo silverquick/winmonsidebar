@@ -162,19 +162,21 @@ public sealed class AlertLevelToBrushConverterTests
 
         Assert.AreEqual(6, colDefs.Length);
         Assert.AreEqual("*", colDefs[0]);
-        Assert.AreEqual("60", colDefs[1], "バス種別列は 'NVMe SSD' (約53px) が欠けないよう 60px 以上必要");
-        Assert.AreEqual("34", colDefs[2], "読み込み列は '999K' (約26px) + マージンで 34px");
-        Assert.AreEqual("34", colDefs[3], "書き込み列は '1.2G' (約26px) + マージンで 34px");
-        Assert.AreEqual("34", colDefs[4], "Busy% 列は '100%' (約26px) + マージンで 34px");
-        Assert.AreEqual("39", colDefs[5], "温度列は '100°C' (約32px) + 右端マージンで 39px");
+        Assert.AreEqual("50", colDefs[1], "バス種別列は 9.5px の 'NVMe SSD' (約46px) が欠けないよう 50px");
+        Assert.AreEqual("32", colDefs[2], "読み込み列は '999K' (約26px) + マージンで 32px");
+        Assert.AreEqual("32", colDefs[3], "書き込み列は '1.2G' (約26px) + マージンで 32px");
+        Assert.AreEqual("35", colDefs[4], "Busy% 列は '100%' (約26px) をバッジで囲み、右の隙間込みで 35px");
+        Assert.AreEqual("39", colDefs[5], "温度列は '100°C' (約32px) をバッジで囲み 39px");
 
-        // BusyPercentText と TemperatureText が AlertLevelToSubTextBrushConverter を参照していることを検証
+        // Busy% はスタイル（StorageBusyStyle）のトリガーで色を決め（解除待ちで通常色に戻すため）、
+        // 温度は TemperatureAlertLevel をコンバータで色にする。
         var busyBlock = diskTemplate.Descendants(presentation + "TextBlock")
             .First(tb => (string?)tb.Attribute("Text") == "{Binding BusyPercentText}");
         var tempBlock = diskTemplate.Descendants(presentation + "TextBlock")
             .First(tb => (string?)tb.Attribute("Text") == "{Binding TemperatureText}");
 
-        StringAssert.Contains((string?)busyBlock.Attribute("Foreground"), "AlertLevelToSubTextBrushConverter");
+        Assert.AreEqual("{StaticResource StorageBusyStyle}", (string?)busyBlock.Attribute("Style"));
+        Assert.IsNull(busyBlock.Attribute("Foreground"));
         StringAssert.Contains((string?)tempBlock.Attribute("Foreground"), "AlertLevelToSubTextBrushConverter");
     }
 

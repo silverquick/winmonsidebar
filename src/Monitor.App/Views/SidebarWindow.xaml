@@ -266,23 +266,25 @@
                              背面グラフ+前面ラベルの Grid）と同じ重ね方だが、ここは文字情報が6列と多いため
                              可読性を優先し、背面のグラフ側を Opacity で弱める（GPU 側は逆に前面ラベルを弱めている）。
                              数値列はすべて固定幅（SharedSizeGroup は使わない）: 桁数が変わるたび
-                             （例 "9M"→"12M"）に列幅が動いて隣の * 列や他の数値がずれるのを防ぐため。 -->
+                             （例 "9M"→"12M"）に列幅が動いて隣の * 列や他の数値がずれるのを防ぐため。
+                             警告は左端のマーカーと、原因の値（Busy% / 温度）のバッジで示す（行全体の枠は持たない）。
+                             各スタイルの詳細は Themes/Dark.xaml の「ストレージ一覧の物理ディスク見出し行」を参照。 -->
                         <DataTemplate x:Key="StorageDiskRowTemplate">
                             <Grid Margin="0,1,0,0" ToolTip="{Binding TooltipText}">
-                                <!-- 背景および枠線（警告発報時の枠線パルスアニメーション対象）。
-                                     BorderThickness分の内側マージンは、この行の中身（Sparkline・情報行）を
-                                     まとめて内包する下の Grid の Margin="1,1,1,2" 1箇所だけで表現し、
-                                     兄弟要素ごとに同じ値を重複させない。 -->
+                                <!-- 背景（枠なし）と左端 3px のマーカー。マーカーはパルスで不透明度が動くため、
+                                     文字やスパークラインとは別の要素（同階層）にする。 -->
                                 <Border Style="{StaticResource StorageDiskHeaderStyle}" Margin="0" />
-                                <Grid Margin="1,1,1,2">
+                                <Rectangle Style="{StaticResource StorageRowMarkerStyle}" />
+                                <!-- 左 5px = マーカー 3px + 隙間 2px。上下の余白は旧来の枠線分と同じにして行の高さを変えない。 -->
+                                <Grid Margin="5,1,1,2">
                                     <!-- 背面: 書き込み履歴グラフ。Height は指定せず、重ねた Grid の高さ
-                                         （= 前面の情報行 Grid の自然な高さ）いっぱいに広がる。文字の可読性を
-                                         優先するため薄くする。書き込みは絶対値なので上部合計グラフと同じく
+                                         （= 前面の情報行 Grid の自然な高さ）いっぱいに広がる。文字とのにじみを
+                                         減らすため薄くする（0.22）。書き込みは絶対値なので上部合計グラフと同じく
                                          AutoScale で都度スケールする。
                                          Values は float[] 型（配列型）の依存関係プロパティのため、DataTemplate 内で
                                          属性として直接バインドすると MC4102 "PropertyArrayStart" エラーになる
                                          （WPF のコンパイラの既知の制約）。Style の Setter 経由にすると回避できる。 -->
-                                    <controls:Sparkline Opacity="0.4" AutoScale="True"
+                                    <controls:Sparkline Opacity="0.22" AutoScale="True"
                                                          Stroke="{StaticResource DiskWriteAccentBrush}" Fill="{StaticResource DiskWriteFillBrush}">
                                         <controls:Sparkline.Style>
                                             <Style TargetType="controls:Sparkline">
@@ -290,37 +292,40 @@
                                             </Style>
                                         </controls:Sparkline.Style>
                                     </controls:Sparkline>
-                                    <!-- 前面: 情報行。枠線アニメーション中も文字の可読性を維持するため
-                                         アニメーションする Border の外側（同階層）に配置する。 -->
+                                    <!-- 前面: 情報行。 -->
                                     <Grid VerticalAlignment="Center">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
-                                        <!-- バス種別 "NVMe SSD"/"SATA HDD" は最大8文字（Segoe UI 11px で約53px）。
-                                             右マージン4pxを含めて文字が欠けないよう60pxを確保する。 -->
-                                        <ColumnDefinition Width="60" />
+                                        <!-- バス種別 "NVMe SSD"/"SATA HDD" は最大8文字（Segoe UI 9.5px で約46px）。
+                                             小さく暗く表示し、旧来の 60px から 50px に詰めた分を型番に回す。 -->
+                                        <ColumnDefinition Width="50" />
                                         <!-- 読み込み/書き込み: ShortRate の最長は "999K"/"1.2G" などの4文字（Cascadia Mono 11px で約26px）。
-                                             右マージン4pxを足して34px。 -->
-                                        <ColumnDefinition Width="34" />
-                                        <ColumnDefinition Width="34" />
-                                        <!-- Busy%: 最長 "100%" の4文字（約26px）。右マージン4px込みで34px。 -->
-                                        <ColumnDefinition Width="34" />
-                                        <!-- 温度: 最長 "100°C" の5文字（約32px）。右マージン2pxを確保し39px。 -->
+                                             右マージン込みで32px。 -->
+                                        <ColumnDefinition Width="32" />
+                                        <ColumnDefinition Width="32" />
+                                        <!-- Busy%: 最長 "100%" の4文字（約26px）をバッジで囲む。右の隙間3px込みで35px。 -->
+                                        <ColumnDefinition Width="35" />
+                                        <!-- 温度: 最長 "100°C" の5文字（約32px）をバッジで囲む。39px。 -->
                                         <ColumnDefinition Width="39" />
                                     </Grid.ColumnDefinitions>
 
                                     <TextBlock Grid.Column="0" Text="{Binding ModelText}" Style="{StaticResource ProcessNameStyle}"
                                                FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,6,0" />
                                     <TextBlock Grid.Column="1" Text="{Binding BusTypeText}" Style="{StaticResource SubTextStyle}"
-                                               HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                               FontSize="9.5" Foreground="{StaticResource StorageBusTypeBrush}"
+                                               HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,1,3,0" />
                                     <!-- 読み・書きの列には見出しが無いので、上部合計グラフと同じ色を付けて
-                                         どちらの列かが色で分かるようにする。 -->
-                                    <TextBlock Grid.Column="2" Text="{Binding ReadText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,4,0"
-                                               Foreground="{StaticResource DiskAccentBrush}" />
-                                    <TextBlock Grid.Column="3" Text="{Binding WriteText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,4,0"
-                                               Foreground="{StaticResource DiskWriteAccentBrush}" />
-                                    <TextBlock Grid.Column="4" Text="{Binding BusyPercentText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,4,0"
-                                               Foreground="{Binding BusyAlertLevel, Converter={StaticResource AlertLevelToSubTextBrushConverter}}" />
-                                    <TextBlock Grid.Column="5" Text="{Binding TemperatureText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,2,0"
+                                         どちらの列かが色で分かるようにする（ゼロの "·" は沈める）。 -->
+                                    <TextBlock Grid.Column="2" Text="{Binding ReadText}" Style="{StaticResource StorageReadStyle}" Margin="0,0,4,0" />
+                                    <TextBlock Grid.Column="3" Text="{Binding WriteText}" Style="{StaticResource StorageWriteStyle}" Margin="0,0,3,0" />
+                                    <!-- Busy バッジ: 枠（実線/解除待ちの破線）と文字を同じセルに重ねる。枠は文字と別の要素にして、
+                                         パルスで文字が薄くならないようにする。 -->
+                                    <Border Grid.Column="4" Style="{StaticResource StorageBusyBadgeStyle}" Margin="0,0,3,0" />
+                                    <Rectangle Grid.Column="4" Style="{StaticResource StorageBusyHoldBadgeStyle}" Margin="0,0,3,0" />
+                                    <TextBlock Grid.Column="4" Text="{Binding BusyPercentText}" Style="{StaticResource StorageBusyStyle}" Margin="0,0,6,0" />
+                                    <!-- 温度バッジ: 温度警告（TemperatureAlertLevel）だけを見る。 -->
+                                    <Border Grid.Column="5" Style="{StaticResource StorageTemperatureBadgeStyle}" />
+                                    <TextBlock Grid.Column="5" Text="{Binding TemperatureText}" Style="{StaticResource ProcessValueStyle}" Margin="0,0,3,0"
                                                Foreground="{Binding TemperatureAlertLevel, Converter={StaticResource AlertLevelToSubTextBrushConverter}}" />
                                     </Grid>
                                 </Grid>
@@ -328,15 +333,15 @@
                         </DataTemplate>
 
                         <!-- ボリューム行 (Kind = Volume) / ネットワーク行 (Kind = Network) 共通レイアウト。
-                             13px 列はネットワーク行のときだけワイヤーフレーム地球儀アイコンを表示する。
-                             R/W・温度は物理ディスク見出し行に集約したのでここには無い。 -->
+                             13px 列は、物理ディスク配下のボリュームではツリー線（├ / └）、ネットワーク行では
+                             ワイヤーフレーム地球儀アイコンを描く。R/W・温度は物理ディスク見出し行に集約したのでここには無い。 -->
                         <DataTemplate x:Key="StorageVolumeRowTemplate">
                             <Border Style="{StaticResource StorageRowStyle}" ToolTip="{Binding TooltipText}">
                                 <Grid VerticalAlignment="Center">
                                     <Grid.ColumnDefinitions>
-                                        <!-- 見出し行モデル名の位置に対するインデント幅。ネットワーク行はここへアイコンが乗る。 -->
+                                        <!-- 見出し行モデル名の位置に対するインデント幅。ツリー線かネットワークのアイコンが乗る。 -->
                                         <ColumnDefinition Width="13" />
-                                        <!-- ドライブレターは常に1文字+":"の2文字だが、SemiBold のグリフ幅に余裕を見て24px。 -->
+                                        <!-- ドライブレターは常に1文字+":"の2文字。グリフ幅に余裕を見て24px。 -->
                                         <ColumnDefinition Width="24" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="56" />
@@ -347,6 +352,10 @@
                                         <ColumnDefinition Width="84" />
                                     </Grid.ColumnDefinitions>
 
+                                    <!-- ツリー線（縦線＋横線）。縦線は上の行とつながるよう 1px 上へはみ出させる。
+                                         最後のボリュームは縦線を上半分だけにして └ にする（IsLastInGroup）。 -->
+                                    <Rectangle Grid.Column="0" Style="{StaticResource StorageTreeStemStyle}" Margin="4,-1,0,0" />
+                                    <Rectangle Grid.Column="0" Style="{StaticResource StorageTreeBranchStyle}" Margin="4,0,0,0" />
                                     <!-- ネットワークドライブ用アイコン（ワイヤーフレーム地球儀。フォント絵文字は使わない） -->
                                     <Path Grid.Column="0"
                                           Data="M1,5 A4,4 0 1 0 9,5 A4,4 0 1 0 1,5 M1,5 A4,1.6 0 1 0 9,5 A4,1.6 0 1 0 1,5 M5,1 A1.6,4 0 1 0 5,9 A1.6,4 0 1 0 5,1"
@@ -354,7 +363,7 @@
                                           StrokeThickness="0.8" VerticalAlignment="Center"
                                           Visibility="{Binding IsNetwork, Converter={StaticResource BoolToVisibilityConverter}}" />
                                     <TextBlock Grid.Column="1" Text="{Binding DriveLetterText}" Style="{StaticResource ProcessNameStyle}"
-                                               FontWeight="SemiBold" Margin="0,0,6,0" />
+                                               Foreground="{StaticResource StorageDriveLetterBrush}" Margin="0,0,6,0" />
                                     <TextBlock Grid.Column="2" Text="{Binding LabelText}" Style="{StaticResource SubTextStyle}"
                                                TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,6,0" />
                                     <controls:GaugeBar Grid.Column="3" Height="5" Value="{Binding GaugeValue}"
@@ -389,7 +398,8 @@
                     </Grid>
 
                     <!-- AlternationCount による縞は見出し行が混ざると意味をなさないため廃止し、
-                         見出し行の薄い背景(StorageDiskHeaderStyle)でグループの頭を示す方式にした。
+                         見出し行の薄い背景(StorageDiskHeaderStyle)と左端のマーカー、ボリューム行のツリー線で
+                         グループを示す方式にした。
                          StorageRows はキー差分更新のためフラットなまま保ち、行種別 (Kind) ごとの
                          テンプレート切り替えは ContentPresenter + DataTrigger で行う。 -->
                     <ItemsControl ItemsSource="{Binding StorageRows}">

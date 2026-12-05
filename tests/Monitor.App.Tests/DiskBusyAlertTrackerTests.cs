@@ -445,129 +445,8 @@ public sealed class DiskBusyAlertTrackerTests
         Assert.IsFalse(foreground.Contains("{Binding AlertLevel,"), "TemperatureText Foreground must not bind to row AlertLevel");
     }
 
-    [TestMethod]
-    public void XamlBinding_BusyPercentTextBindsToBusyAlertLevel()
-    {
-        var document = XDocument.Load(Path.Combine(AppContext.BaseDirectory, "TestData", "SidebarWindow.xaml"));
-        XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
-
-        // StorageDiskRowTemplate 内の BusyPercentText TextBlock を探す
-        XElement? busyTextBlock = document
-            .Descendants(presentation + "TextBlock")
-            .FirstOrDefault(element => (string?)element.Attribute("Text") == "{Binding BusyPercentText}");
-
-        Assert.IsNotNull(busyTextBlock, "BusyPercentText TextBlock must exist in SidebarWindow.xaml");
-
-        string? foreground = (string?)busyTextBlock.Attribute("Foreground");
-        Assert.IsNotNull(foreground, "BusyPercentText must have a Foreground binding");
-        StringAssert.Contains(foreground, "BusyAlertLevel", "BusyPercentText Foreground must bind to BusyAlertLevel");
-        Assert.IsFalse(foreground.Contains("{Binding AlertLevel,"), "BusyPercentText Foreground must not bind to row AlertLevel");
-    }
-
-    [STATestMethod]
-    [DataRow(AlertLevel.None, (byte)0xFF, (byte)0xFF, (byte)0xFF, (byte)0x00)]
-    [DataRow(AlertLevel.Caution, (byte)0xF0, (byte)0xC2, (byte)0x3C, (byte)0xFF)]
-    [DataRow(AlertLevel.Critical, (byte)0xF0, (byte)0x4A, (byte)0x4A, (byte)0xFF)]
-    public void XamlTheme_StorageDiskHeaderStyle_AppliesBorderOutline(
-        AlertLevel alertLevel,
-        byte red,
-        byte green,
-        byte blue,
-        byte alpha)
-    {
-        var resources = (ResourceDictionary)Application.LoadComponent(
-            new Uri("/Monitor.App;component/Themes/Dark.xaml", UriKind.Relative));
-
-        var border = new Border
-        {
-            DataContext = new AlertLevelSource(alertLevel),
-            Style = (Style)resources["StorageDiskHeaderStyle"],
-        };
-
-        border.ApplyTemplate();
-        Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.DataBind);
-
-        // BorderThickness は警告の有無にかかわらず常に 1 を維持する（レイアウトサイズを変えないため）。
-        Assert.AreEqual(new Thickness(1), border.BorderThickness, "BorderThickness must stay constant regardless of alert level.");
-        Assert.IsNull(border.Effect, "No DropShadowEffect should be applied; the border outline alone conveys the alert.");
-        Assert.AreEqual(Color.FromArgb(0x08, 0xFF, 0xFF, 0xFF), ((SolidColorBrush)border.Background).Color, "Background must stay the default faint tint regardless of alert level.");
-        Assert.AreEqual(
-            Color.FromArgb(alpha, red, green, blue),
-            ((SolidColorBrush)border.BorderBrush).Color,
-            "BorderBrush must be transparent when None, and the alert color when Caution/Critical.");
-    }
-
-    [STATestMethod]
-    public void XamlTheme_StorageDiskHeaderStyle_PulseAnimationStoryboardsConfigured()
-    {
-        var resources = (ResourceDictionary)Application.LoadComponent(
-            new Uri("/Monitor.App;component/Themes/Dark.xaml", UriKind.Relative));
-
-        var style = (Style)resources["StorageDiskHeaderStyle"];
-        Assert.IsNotNull(style, "StorageDiskHeaderStyle must exist in Dark.xaml");
-
-        // Caution 用と Critical 用の MultiDataTrigger を検索
-        MultiDataTrigger? cautionTrigger = null;
-        MultiDataTrigger? criticalTrigger = null;
-
-        foreach (var trigger in style.Triggers)
-        {
-            if (trigger is MultiDataTrigger mdt)
-            {
-                bool hasCaution = mdt.Conditions.OfType<Condition>().Any(c =>
-                    c.Value is AlertLevel.Caution);
-                bool hasCritical = mdt.Conditions.OfType<Condition>().Any(c =>
-                    c.Value is AlertLevel.Critical);
-                bool hasClientAnimation = mdt.Conditions.OfType<Condition>().Any(c =>
-                    c.Value?.ToString() == "True" &&
-                    c.Binding is System.Windows.Data.Binding b &&
-                    b.Source is bool);
-
-                if (hasCaution && hasClientAnimation)
-                {
-                    cautionTrigger = mdt;
-                }
-                else if (hasCritical && hasClientAnimation)
-                {
-                    criticalTrigger = mdt;
-                }
-            }
-        }
-
-        // Caution パルスアニメーションの検証 (1.0 -> 0.45 -> 1.0, 1.2秒/周期, 2周期=2.4秒, FillBehavior=Stop)
-        Assert.IsNotNull(cautionTrigger, "MultiDataTrigger for Caution pulse animation respecting ClientAreaAnimation must exist");
-        Assert.AreEqual(1, cautionTrigger.EnterActions.Count, "Caution trigger must have exactly 1 EnterAction");
-        var cautionBeginStoryboard = (BeginStoryboard)cautionTrigger.EnterActions[0];
-        Assert.AreSame(AlertPulse.CautionStoryboard, cautionBeginStoryboard.Storyboard);
-        Assert.AreEqual(cautionBeginStoryboard.Name, ((StopStoryboard)cautionTrigger.ExitActions.Single()).BeginStoryboardName);
-        Assert.AreEqual(1, cautionBeginStoryboard.Storyboard.Children.Count);
-        var cautionAnim = (DoubleAnimation)cautionBeginStoryboard.Storyboard.Children[0];
-        Assert.IsNull(Storyboard.GetTargetName(cautionAnim));
-        Assert.AreEqual("Opacity", Storyboard.GetTargetProperty(cautionAnim).Path);
-        Assert.AreEqual(1.0, cautionAnim.From);
-        Assert.AreEqual(0.45, cautionAnim.To);
-        Assert.AreEqual(TimeSpan.FromSeconds(0.6), cautionAnim.Duration.TimeSpan);
-        Assert.IsTrue(cautionAnim.AutoReverse);
-        Assert.AreEqual(new RepeatBehavior(2), cautionAnim.RepeatBehavior);
-        Assert.AreEqual(FillBehavior.Stop, cautionAnim.FillBehavior);
-
-        // Critical パルスアニメーションの検証 (1.0 -> 0.25 -> 1.0, 1.2秒/周期, 3周期=3.6秒, FillBehavior=Stop)
-        Assert.IsNotNull(criticalTrigger, "MultiDataTrigger for Critical pulse animation respecting ClientAreaAnimation must exist");
-        Assert.AreEqual(1, criticalTrigger.EnterActions.Count, "Critical trigger must have exactly 1 EnterAction");
-        var criticalBeginStoryboard = (BeginStoryboard)criticalTrigger.EnterActions[0];
-        Assert.AreSame(AlertPulse.CriticalStoryboard, criticalBeginStoryboard.Storyboard);
-        Assert.AreEqual(criticalBeginStoryboard.Name, ((StopStoryboard)criticalTrigger.ExitActions.Single()).BeginStoryboardName);
-        Assert.AreEqual(1, criticalBeginStoryboard.Storyboard.Children.Count);
-        var criticalAnim = (DoubleAnimation)criticalBeginStoryboard.Storyboard.Children[0];
-        Assert.IsNull(Storyboard.GetTargetName(criticalAnim));
-        Assert.AreEqual("Opacity", Storyboard.GetTargetProperty(criticalAnim).Path);
-        Assert.AreEqual(1.0, criticalAnim.From);
-        Assert.AreEqual(0.25, criticalAnim.To);
-        Assert.AreEqual(TimeSpan.FromSeconds(0.6), criticalAnim.Duration.TimeSpan);
-        Assert.IsTrue(criticalAnim.AutoReverse);
-        Assert.AreEqual(new RepeatBehavior(3), criticalAnim.RepeatBehavior);
-        Assert.AreEqual(FillBehavior.Stop, criticalAnim.FillBehavior);
-    }
+    // Busy% の文字色・行の警告表示（左端マーカー・原因のバッジ・解除待ちの破線）とパルスの検証は
+    // StorageDiskRowAlertStyleTests にまとめた（B-27 で行全体の枠をやめたため）。
 
     [TestMethod]
     public void XamlBinding_StorageDiskRowTemplate_SeparatesBorderAndTextHierarchy()
@@ -593,10 +472,5 @@ public sealed class DiskBusyAlertTrackerTests
         // Border 内に TextBlock や Sparkline が入れ子になっていない（同階層のオーバーレイ/背景構造になっている）ことを検証
         int textBlocksInsideBorder = headerBorder.Descendants(presentation + "TextBlock").Count();
         Assert.AreEqual(0, textBlocksInsideBorder, "TextBlocks must not be child elements inside the animated StorageDiskHeader Border");
-    }
-
-    private sealed class AlertLevelSource(AlertLevel alertLevel)
-    {
-        public AlertLevel AlertLevel { get; } = alertLevel;
     }
 }

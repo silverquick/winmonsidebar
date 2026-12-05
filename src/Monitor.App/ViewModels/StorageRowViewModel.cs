@@ -39,6 +39,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     private AlertLevel _alertLevel;
     private AlertLevel _busyAlertLevel;
     private AlertLevel _temperatureAlertLevel;
+    private bool _isBusyAlertHolding;
 
     // ----- ディスク見出し行 (Kind = Disk) -----
     private string _modelText = string.Empty;
@@ -58,6 +59,8 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     private string _usagePercentText = "—";
     private double _gaugeValue;
     private string _capacityText = "";
+    private bool _isInDiskGroup;
+    private bool _isLastInGroup;
 
     public StorageRowViewModel(string key)
     {
@@ -82,7 +85,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     /// <summary>この行の総合警告レベル。ディスク見出し行は温度とBusy警告の高い方、
     /// ボリューム行は空き容量（<see cref="AlertEvaluator.DriveCapacity"/>）、ネットワーク行は切断
     /// （<see cref="AlertEvaluator.NetworkDriveDisconnected"/>）から呼び出し側（<c>SidebarViewModel</c>）が
-    /// 判定して渡す。XAML 側でバー・グロー・値テキストの警告色切り替えに使う。</summary>
+    /// 判定して渡す。XAML 側で使用率バー・値テキスト、ディスク見出し行の左端マーカーの警告色切り替えに使う。</summary>
     public AlertLevel AlertLevel { get => _alertLevel; private set => SetProperty(ref _alertLevel, value); }
 
     /// <summary>物理ディスクの Busy 継続警告レベル。</summary>
@@ -90,6 +93,12 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
 
     /// <summary>物理ディスクの温度警告レベル（温度テキストの前景色バインド用）。</summary>
     public AlertLevel TemperatureAlertLevel { get => _temperatureAlertLevel; private set => SetProperty(ref _temperatureAlertLevel, value); }
+
+    /// <summary>Busy 継続警告は発報中（<see cref="BusyAlertLevel"/> が None 以外）だが、現在の Busy% は発報閾値
+    /// （<see cref="AlertThresholds.DiskBusyCautionPercent"/>）を下回り、解除待ち（ヒステリシスで保持中）である。
+    /// XAML 側は Busy バッジの枠を破線にし、Busy の数字を通常色に戻す（左端マーカーは警告色のまま）。
+    /// bool なので、解除待ちに入るとき・出るときだけ通知する。</summary>
+    public bool IsBusyAlertHolding { get => _isBusyAlertHolding; private set => SetProperty(ref _isBusyAlertHolding, value); }
 
     // ----- ディスク見出し行用プロパティ -----
 
@@ -134,11 +143,28 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     /// <summary>"使用 / 合計" 容量（例: "1.4 / 2.0 TB"）。未準備・容量不明なら "—"。</summary>
     public string CapacityText { get => _capacityText; private set => SetProperty(ref _capacityText, value); }
 
+    /// <summary>ボリューム行が物理ディスク見出し行の配下にある（ツリー線を描く）。未解決のボリュームと
+    /// ネットワーク行は false。行の構成が変わったときだけ値が変わる。</summary>
+    public bool IsInDiskGroup { get => _isInDiskGroup; private set => SetProperty(ref _isInDiskGroup, value); }
+
+    /// <summary>ボリューム行がその物理ディスクの最後の子である（ツリー線を ├ ではなく └ にする）。
+    /// 行の構成が変わったときだけ値が変わる。</summary>
+    public bool IsLastInGroup { get => _isLastInGroup; private set => SetProperty(ref _isLastInGroup, value); }
+
+    /// <summary>ツリー線の位置を設定する。<c>SidebarViewModel</c> が行の並びを組み立てるときに呼ぶ。
+    /// 見出し行・未解決ボリューム・ネットワーク行は (false, false)。</summary>
+    public void SetTreePosition(bool isInDiskGroup, bool isLastInGroup)
+    {
+        IsInDiskGroup = isInDiskGroup;
+        IsLastInGroup = isInDiskGroup && isLastInGroup;
+    }
+
     public void MarkDiskUnavailable()
     {
         Kind = StorageRowKind.Disk;
         ModelText = BusTypeText = ReadText = WriteText = BusyPercentText = TemperatureText = TooltipText = "—";
         AlertLevel = BusyAlertLevel = TemperatureAlertLevel = AlertLevel.None;
+        IsBusyAlertHolding = false;
         WriteHistory = Array.Empty<float>();
     }
 
@@ -150,6 +176,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         DriveLetterText = LabelText = UsagePercentText = CapacityText = TooltipText = "—";
         GaugeValue = double.NaN;
         AlertLevel = BusyAlertLevel = TemperatureAlertLevel = AlertLevel.None;
+        IsBusyAlertHolding = false;
     }
 
     /// <summary>物理ディスク見出し行として更新する。</summary>
@@ -164,7 +191,8 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         string tooltipText,
         AlertLevel alertLevel,
         AlertLevel busyAlertLevel = AlertLevel.None,
-        AlertLevel temperatureAlertLevel = AlertLevel.None)
+        AlertLevel temperatureAlertLevel = AlertLevel.None,
+        bool isBusyAlertHolding = false)
     {
         Kind = StorageRowKind.Disk;
         ModelText = modelText;
@@ -177,6 +205,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         AlertLevel = alertLevel;
         BusyAlertLevel = busyAlertLevel;
         TemperatureAlertLevel = temperatureAlertLevel;
+        IsBusyAlertHolding = isBusyAlertHolding && busyAlertLevel != AlertLevel.None;
 
         PushWriteHistory(writeBytesPerSec);
     }
@@ -207,6 +236,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         AlertLevel = alertLevel;
         BusyAlertLevel = AlertLevel.None;
         TemperatureAlertLevel = AlertLevel.None;
+        IsBusyAlertHolding = false;
     }
 
     /// <summary>書き込みレートを1点 push し、Sparkline 用のスナップショット配列を再生成する。

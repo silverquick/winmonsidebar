@@ -215,10 +215,13 @@
     </Style>
 
     <!-- ===== ストレージ一覧の使用率バー =====
+         通常色は警告色と競合しない青灰（StorageGaugeNormalBrush）にし、色が付くのは
          StorageRowViewModel.AlertLevel（Monitor.Core.Alerts.AlertEvaluator.DriveCapacity /
-         NetworkDriveDisconnected 由来）に応じて、注意と危険で色を分ける。 -->
+         NetworkDriveDisconnected 由来）が警告のときだけにする（注意と危険で色を分ける）。
+         以前は常時オレンジ（DiskAccentBrush）で、注意の琥珀と色相が近く警告が埋もれていた。 -->
+    <SolidColorBrush x:Key="StorageGaugeNormalBrush" Color="#7C8794" />
     <Style x:Key="StorageGaugeBarStyle" TargetType="controls:GaugeBar">
-        <Setter Property="Foreground" Value="{StaticResource DiskAccentBrush}" />
+        <Setter Property="Foreground" Value="{StaticResource StorageGaugeNormalBrush}" />
         <Style.Triggers>
             <DataTrigger Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
                 <Setter Property="Foreground" Value="{StaticResource AlertCautionBrush}" />
@@ -242,45 +245,63 @@
         </Style.Triggers>
     </Style>
 
-    <!-- ストレージ一覧の物理ディスク見出し行。ごく薄い背景（縞背景と同じ #08FFFFFF）でグループの頭を示す。
-         上に2px マージンを空けてグループ間の区切りにする（最初のグループの上に空いても実害は無いため
-         先頭だけ特別扱いはしていない）。
-         警告時（Caution / Critical）は行を警告色の枠線で囲む。DropShadowEffectのグローや背景の全面塗りは
-         環境（GPU/RDP等）によってはほぼ見えない・かえって視認しづらいとの実機フィードバックがあり不採用。
-         BorderThickness は常時 1 を確保しておき（通常時は Transparent）、警告時に色を差し替えるだけで
-         行の高さ・幅を一切変えない。Border は親幅いっぱいに Stretch されるため、左右の BorderThickness は
-         内部の可変幅列（モデル名）が吸収し、固定幅の右側の列（Busy%・温度等）はクリップされない。 -->
+    <!-- ===== ストレージ一覧の物理ディスク見出し行（Kind = Disk） =====
+         警告は「どの行の、どの値が原因か」を示す。
+         - 左端の 3px マーカー（StorageRowMarkerStyle）を常に置き、行の総合レベル（AlertLevel = 温度と Busy の
+           高い方）が警告になったら警告色にしてパルスさせる。セクション見出しのアクセントバーと同じ文法。
+         - Busy% と温度はバッジ（細い角丸の枠）で囲み、原因の値のバッジだけを不透明な警告色の枠にして
+           パルスさせる（Busy は BusyAlertLevel、温度は TemperatureAlertLevel を別々に見る）。
+         - Busy 継続警告の解除待ち（IsBusyAlertHolding）は、Busy バッジを破線にし、数字を通常色に戻す。
+           マーカーは警告色のまま（行としてはまだ警告中）。
+         行全体を囲む枠はやめた。DropShadowEffect のグローや半透明の背景は、環境（GPU/RDP 等）によっては
+         ほぼ見えない・かえって視認しづらいとの実機フィードバックがあり使わない。
+         パルスはいずれも共通の凍結済み Storyboard（AlertPulse）を使い、OS のアニメーション表示設定
+         （ClientAreaAnimation）が有効なときだけ走らせる。ExitActions で StopStoryboard するのは、パルス中に
+         レベルが変わった（解除、または Caution/Critical 間の遷移）ときに、中途半端な不透明度のまま固まる・
+         解除後も点滅し続けるのを防ぐため。 -->
+
+    <!-- ゼロ値（R/W の "·"、Busy の "0%"）を沈める色。SidebarSubTextBrush(#9AA0A6) よりかなり暗い。 -->
+    <SolidColorBrush x:Key="StorageIdleBrush" Color="#565B62" />
+    <!-- 左端マーカー・ツリー線の通常色。 -->
+    <SolidColorBrush x:Key="StorageMarkerNormalBrush" Color="#4A5058" />
+    <!-- バッジの通常枠色。背面の書き込み履歴よりわずかに明るい程度に抑える。 -->
+    <SolidColorBrush x:Key="StorageBadgeNormalBrush" Color="#34393F" />
+    <!-- バス種別（"SATA HDD" 等）の文字色。小さく暗くして型番を目立たせる。 -->
+    <SolidColorBrush x:Key="StorageBusTypeBrush" Color="#7A8088" />
+    <!-- ボリュームのドライブ文字。通常の太さにし、見出し行の型番（白の SemiBold）との強弱を付ける。 -->
+    <SolidColorBrush x:Key="StorageDriveLetterBrush" Color="#C9CDD2" />
+
+    <!-- 見出し行の背景だけ。枠は持たない。上に 1px マージンを空けてグループ間の区切りにする
+         （最初のグループの上に空いても実害は無いため先頭だけ特別扱いはしていない）。 -->
     <Style x:Key="StorageDiskHeaderStyle" TargetType="Border">
-        <Setter Property="Background" Value="#08FFFFFF" />
-        <Setter Property="BorderBrush" Value="Transparent" />
-        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Background" Value="#0DFFFFFF" />
         <Setter Property="Margin" Value="0,1,0,0" />
         <Setter Property="MinHeight" Value="16" />
+    </Style>
+
+    <!-- 左端 3px のマーカー。通常は暗い灰、警告中は行の総合レベル（AlertLevel）の色にしてパルスする。 -->
+    <Style x:Key="StorageRowMarkerStyle" TargetType="Rectangle">
+        <Setter Property="Width" Value="3" />
+        <Setter Property="HorizontalAlignment" Value="Left" />
+        <Setter Property="Fill" Value="{StaticResource StorageMarkerNormalBrush}" />
         <Style.Triggers>
-            <!-- 静的な警告枠色。他の警告色トリガーと同じ AlertCautionBrush/AlertCriticalBrush を参照し、
-                 パレット変更時に一箇所で追従できるようにする。 -->
             <DataTrigger Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
-                <Setter Property="BorderBrush" Value="{StaticResource AlertCautionBrush}" />
+                <Setter Property="Fill" Value="{StaticResource AlertCautionBrush}" />
             </DataTrigger>
             <DataTrigger Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}">
-                <Setter Property="BorderBrush" Value="{StaticResource AlertCriticalBrush}" />
+                <Setter Property="Fill" Value="{StaticResource AlertCriticalBrush}" />
             </DataTrigger>
-
-            <!-- OSのアニメーション表示設定が有効な場合のみ、発報時のパルスアニメーションを実行する。
-                 ExitActions で StopStoryboard するのは、パルス実行中に AlertLevel が変わった場合
-                 （解除、またはCaution/Critical間の遷移）に、進行中のアニメーションを即座に打ち切って
-                 中途半端な不透明度のまま固まる・解除後も点滅し続けるのを防ぐため。 -->
             <MultiDataTrigger>
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
                     <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
-                    <BeginStoryboard x:Name="CautionPulseStoryboard"
+                    <BeginStoryboard x:Name="MarkerCautionPulse"
                                      Storyboard="{x:Static controls:AlertPulse.CautionStoryboard}" />
                 </MultiDataTrigger.EnterActions>
                 <MultiDataTrigger.ExitActions>
-                    <StopStoryboard BeginStoryboardName="CautionPulseStoryboard" />
+                    <StopStoryboard BeginStoryboardName="MarkerCautionPulse" />
                 </MultiDataTrigger.ExitActions>
             </MultiDataTrigger>
             <MultiDataTrigger>
@@ -289,13 +310,189 @@
                     <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
-                    <BeginStoryboard x:Name="CriticalPulseStoryboard"
+                    <BeginStoryboard x:Name="MarkerCriticalPulse"
                                      Storyboard="{x:Static controls:AlertPulse.CriticalStoryboard}" />
                 </MultiDataTrigger.EnterActions>
                 <MultiDataTrigger.ExitActions>
-                    <StopStoryboard BeginStoryboardName="CriticalPulseStoryboard" />
+                    <StopStoryboard BeginStoryboardName="MarkerCriticalPulse" />
                 </MultiDataTrigger.ExitActions>
             </MultiDataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- Busy バッジの枠（文字とは別の要素にして、パルスで文字が薄くならないようにする）。
+         解除待ちのときは実線を消し、破線の StorageBusyHoldBadgeStyle に任せる。 -->
+    <Style x:Key="StorageBusyBadgeStyle" TargetType="Border">
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="2" />
+        <Setter Property="BorderBrush" Value="{StaticResource StorageBadgeNormalBrush}" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
+                <Setter Property="BorderBrush" Value="{StaticResource AlertCautionBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}">
+                <Setter Property="BorderBrush" Value="{StaticResource AlertCriticalBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding IsBusyAlertHolding}" Value="True">
+                <Setter Property="BorderBrush" Value="Transparent" />
+            </DataTrigger>
+            <MultiDataTrigger>
+                <MultiDataTrigger.Conditions>
+                    <Condition Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
+                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                </MultiDataTrigger.Conditions>
+                <MultiDataTrigger.EnterActions>
+                    <BeginStoryboard x:Name="BusyBadgeCautionPulse"
+                                     Storyboard="{x:Static controls:AlertPulse.CautionStoryboard}" />
+                </MultiDataTrigger.EnterActions>
+                <MultiDataTrigger.ExitActions>
+                    <StopStoryboard BeginStoryboardName="BusyBadgeCautionPulse" />
+                </MultiDataTrigger.ExitActions>
+            </MultiDataTrigger>
+            <MultiDataTrigger>
+                <MultiDataTrigger.Conditions>
+                    <Condition Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
+                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                </MultiDataTrigger.Conditions>
+                <MultiDataTrigger.EnterActions>
+                    <BeginStoryboard x:Name="BusyBadgeCriticalPulse"
+                                     Storyboard="{x:Static controls:AlertPulse.CriticalStoryboard}" />
+                </MultiDataTrigger.EnterActions>
+                <MultiDataTrigger.ExitActions>
+                    <StopStoryboard BeginStoryboardName="BusyBadgeCriticalPulse" />
+                </MultiDataTrigger.ExitActions>
+            </MultiDataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- Busy バッジの解除待ち表示（破線）。解除待ちのときだけ表示し、色は発報中のレベルのまま。 -->
+    <Style x:Key="StorageBusyHoldBadgeStyle" TargetType="Rectangle">
+        <Setter Property="Visibility" Value="Collapsed" />
+        <Setter Property="StrokeThickness" Value="1" />
+        <Setter Property="StrokeDashArray" Value="2 1.5" />
+        <Setter Property="RadiusX" Value="2" />
+        <Setter Property="RadiusY" Value="2" />
+        <Setter Property="SnapsToDevicePixels" Value="True" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
+                <Setter Property="Stroke" Value="{StaticResource AlertCautionBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}">
+                <Setter Property="Stroke" Value="{StaticResource AlertCriticalBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding IsBusyAlertHolding}" Value="True">
+                <Setter Property="Visibility" Value="Visible" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- 温度バッジの枠。温度警告（TemperatureAlertLevel）だけを見る。 -->
+    <Style x:Key="StorageTemperatureBadgeStyle" TargetType="Border">
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="2" />
+        <Setter Property="BorderBrush" Value="{StaticResource StorageBadgeNormalBrush}" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
+                <Setter Property="BorderBrush" Value="{StaticResource AlertCautionBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}">
+                <Setter Property="BorderBrush" Value="{StaticResource AlertCriticalBrush}" />
+            </DataTrigger>
+            <MultiDataTrigger>
+                <MultiDataTrigger.Conditions>
+                    <Condition Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
+                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                </MultiDataTrigger.Conditions>
+                <MultiDataTrigger.EnterActions>
+                    <BeginStoryboard x:Name="TemperatureBadgeCautionPulse"
+                                     Storyboard="{x:Static controls:AlertPulse.CautionStoryboard}" />
+                </MultiDataTrigger.EnterActions>
+                <MultiDataTrigger.ExitActions>
+                    <StopStoryboard BeginStoryboardName="TemperatureBadgeCautionPulse" />
+                </MultiDataTrigger.ExitActions>
+            </MultiDataTrigger>
+            <MultiDataTrigger>
+                <MultiDataTrigger.Conditions>
+                    <Condition Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
+                    <Condition Binding="{Binding Source={x:Static SystemParameters.ClientAreaAnimation}}" Value="True" />
+                </MultiDataTrigger.Conditions>
+                <MultiDataTrigger.EnterActions>
+                    <BeginStoryboard x:Name="TemperatureBadgeCriticalPulse"
+                                     Storyboard="{x:Static controls:AlertPulse.CriticalStoryboard}" />
+                </MultiDataTrigger.EnterActions>
+                <MultiDataTrigger.ExitActions>
+                    <StopStoryboard BeginStoryboardName="TemperatureBadgeCriticalPulse" />
+                </MultiDataTrigger.ExitActions>
+            </MultiDataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- 読み・書きの値。見出しが無いので上部合計グラフと同じ色を付け、ゼロ（"·"）は沈める。 -->
+    <Style x:Key="StorageReadStyle" TargetType="TextBlock" BasedOn="{StaticResource ProcessValueStyle}">
+        <Setter Property="Foreground" Value="{StaticResource DiskAccentBrush}" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding ReadText}" Value="·">
+                <Setter Property="Foreground" Value="{StaticResource StorageIdleBrush}" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="StorageWriteStyle" TargetType="TextBlock" BasedOn="{StaticResource ProcessValueStyle}">
+        <Setter Property="Foreground" Value="{StaticResource DiskWriteAccentBrush}" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding WriteText}" Value="·">
+                <Setter Property="Foreground" Value="{StaticResource StorageIdleBrush}" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- Busy% の数字: ゼロは沈める → 発報中は警告色 → 解除待ちは通常色（後のトリガーが優先）。
+         Foreground へ直接バインドしないため、通常色はスタイルの既定（SidebarSubTextBrush）になる。 -->
+    <Style x:Key="StorageBusyStyle" TargetType="TextBlock" BasedOn="{StaticResource ProcessValueStyle}">
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding BusyPercentText}" Value="0%">
+                <Setter Property="Foreground" Value="{StaticResource StorageIdleBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
+                <Setter Property="Foreground" Value="{StaticResource AlertCautionBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}">
+                <Setter Property="Foreground" Value="{StaticResource AlertCriticalBrush}" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding IsBusyAlertHolding}" Value="True">
+                <Setter Property="Foreground" Value="{StaticResource SidebarSubTextBrush}" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- ボリューム行のツリー線の縦線。物理ディスク配下のボリューム（IsInDiskGroup）だけに描き、
+         最後のボリュームは上半分だけにする（└）。横線は StorageTreeBranchStyle。 -->
+    <Style x:Key="StorageTreeStemStyle" TargetType="Rectangle">
+        <Setter Property="Width" Value="1" />
+        <Setter Property="Fill" Value="{StaticResource StorageMarkerNormalBrush}" />
+        <Setter Property="HorizontalAlignment" Value="Left" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+        <Setter Property="Visibility" Value="Collapsed" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsInDiskGroup}" Value="True">
+                <Setter Property="Visibility" Value="Visible" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding IsLastInGroup}" Value="True">
+                <Setter Property="VerticalAlignment" Value="Top" />
+                <Setter Property="Height" Value="8" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="StorageTreeBranchStyle" TargetType="Rectangle">
+        <Setter Property="Width" Value="6" />
+        <Setter Property="Height" Value="1" />
+        <Setter Property="Fill" Value="{StaticResource StorageMarkerNormalBrush}" />
+        <Setter Property="HorizontalAlignment" Value="Left" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Visibility" Value="Collapsed" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsInDiskGroup}" Value="True">
+                <Setter Property="Visibility" Value="Visible" />
+            </DataTrigger>
         </Style.Triggers>
     </Style>
 

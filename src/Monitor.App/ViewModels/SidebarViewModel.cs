@@ -1040,15 +1040,19 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         {
             StorageRowViewModel diskRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingDiskIndex);
             ApplyDiskRow(diskRow, d, thermal);
+            diskRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(diskRow, existingDiskIndex, rowIndex);
             rowIndex++;
 
             if (_volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes))
             {
-                foreach (VolumeSnapshot v in childVolumes)
+                // ツリー線（├ / └）のため、最後の子かどうかを添字で判定する。
+                for (int c = 0; c < childVolumes.Count; c++)
                 {
+                    VolumeSnapshot v = childVolumes[c];
                     StorageRowViewModel volumeRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingVolumeIndex);
                     ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
+                    volumeRow.SetTreePosition(isInDiskGroup: true, isLastInGroup: c == childVolumes.Count - 1);
                     PlaceStorageRow(volumeRow, existingVolumeIndex, rowIndex);
                     rowIndex++;
                 }
@@ -1059,6 +1063,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         {
             StorageRowViewModel volumeRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingVolumeIndex);
             ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
+            volumeRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(volumeRow, existingVolumeIndex, rowIndex);
             rowIndex++;
         }
@@ -1067,6 +1072,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         {
             StorageRowViewModel networkRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingNetworkIndex);
             ApplyVolumeRow(networkRow, v, StorageRowKind.Network);
+            networkRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(networkRow, existingNetworkIndex, rowIndex);
             rowIndex++;
         }
@@ -1138,11 +1144,20 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         double writeBytesPerSec = d.WriteBytesPerSec;
         AlertLevel temperatureAlertLevel = AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd);
         AlertLevel busyAlertLevel = d.BusyAlertLevel;
+        // 行の総合レベル（左端マーカー）は温度と Busy の高い方。Busy と温度のバッジはそれぞれのレベルだけを見る。
         AlertLevel alertLevel = MaxLevel(temperatureAlertLevel, busyAlertLevel);
+        bool isBusyAlertHolding = IsBusyAlertHolding(d);
 
         row.UpdateAsDisk(
-            modelText, busTypeText, readText, writeText, busyPercentText, temperatureText, writeBytesPerSec, tooltipText, alertLevel, busyAlertLevel, temperatureAlertLevel);
+            modelText, busTypeText, readText, writeText, busyPercentText, temperatureText, writeBytesPerSec, tooltipText,
+            alertLevel, busyAlertLevel, temperatureAlertLevel, isBusyAlertHolding);
     }
+
+    /// <summary>Busy 継続警告は発報中だが、現在の Busy% が発報閾値（注意の 95%）を下回り、解除待ち
+    /// （<see cref="AlertThresholds.DiskBusyRecoveryDuration"/> のヒステリシスで保持中）であるか。
+    /// 「警告色なのに数字は 0%」と読めてしまうのを避けるため、表示を実線と破線で分けるのに使う。</summary>
+    internal static bool IsBusyAlertHolding(DiskDeviceSnapshot d) =>
+        d.BusyAlertLevel != AlertLevel.None && d.BusyPercent < AlertThresholds.DiskBusyCautionPercent;
 
     /// <summary>ボリューム行/ネットワーク行1件分の値を計算し、既存の行インスタンスへ直接反映する。列構成は共通なので
     /// <paramref name="kind"/>（Volume / Network）だけで振る舞いを切り替える。
@@ -1233,7 +1248,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
         if (device.BusyAlertLevel != AlertLevel.None)
         {
-            parts.Add("高 Busy が継続");
+            parts.Add(IsBusyAlertHolding(device) ? "高 Busy が継続（解除待ち）" : "高 Busy が継続");
         }
 
         return string.Join(" · ", parts);
