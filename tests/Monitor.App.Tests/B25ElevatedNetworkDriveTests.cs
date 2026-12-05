@@ -191,16 +191,22 @@ public sealed class B25ElevatedNetworkDriveTests
     }
 
     [TestMethod]
-    public async Task RawWin32UnknownError_KeepsPreviousCache_AndSignalsFailure()
+    public async Task RawWin32UnknownError_ShowsUnavailableRow_WithoutFailingProvider()
     {
-        using var p = Create(["C:\\"], [("Z", Unc)]);
+        var logs = new ConcurrentQueue<string>();
+        using var p = Create(["C:\\"], [("Z", Unc)], logs: logs);
         p.ReadUncVolumeForTest = null;
         p.QueryUncCapacityForTest = _ => new(true, 1000, 400, 0);
         await p.RefreshForTest();
         p.QueryUncCapacityForTest = _ => Fail(31);
         await p.RefreshForTest();
-        Assert.IsTrue(p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:").IsReady);
-        Assert.IsTrue(p.LastSampleFailed);
+        var list = p.Sample(TimeSpan.Zero);
+        VolumeSnapshot z = list.Single(v => v.DriveLetter == "Z:");
+        Assert.IsFalse(z.IsReady);
+        Assert.IsTrue(z.IsAuthFailed);
+        Assert.IsTrue(list.Single(v => v.DriveLetter == "C:").IsReady);
+        Assert.IsFalse(p.LastSampleFailed);
+        StringAssert.Contains(logs.Single(), "Win32=31");
     }
 
     [TestMethod]
@@ -252,7 +258,9 @@ public sealed class B25ElevatedNetworkDriveTests
         mappings = [("Z", @"\\new\share")];
         result = Fail(31);
         await p.RefreshForTest();
-        Assert.IsFalse(p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:"));
+        VolumeSnapshot unavailable = p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:");
+        Assert.IsFalse(unavailable.IsReady);
+        Assert.AreEqual(@"\\new\share", unavailable.NetworkPath, "旧共有の容量・パスは引き継がない。");
 
         // 認証失敗のログ状態も接続先ごとに分かれる。
         result = Fail(1326);
@@ -364,59 +372,6 @@ public sealed class B25ElevatedNetworkDriveTests
     }
 
     [TestMethod]
-    public async Task InFlightUnc_IsNotRestarted_AcrossRounds_TransientRegistryFailure_AndRemap()
-    {
-        var time = new ManualTimeProvider();
-        const string Old = @"\\old.local\share";
-        const string New = @"\\new.local\share";
-        var calls = new ConcurrentDictionary<string, int>();
-        using var oldGate = new ManualResetEventSlim();
-        using var oldStarted = new ManualResetEventSlim();
-        using var oldFinished = new ManualResetEventSlim();
-        bool throwRegistry = false;
-        string target = Old;
-        using var p = new VolumeProvider(null, true, time)
-        {
-            ReadDriveNamesForTest = () => ["C:\\"],
-            ReadPersistentMappingsForTest = () => throwRegistry ? throw new InvalidOperationException("registry") : [("Z", target)],
-            ReadUncVolumeForTest = (l, path) =>
-            {
-                calls.AddOrUpdate(path, 1, (_, n) => n + 1);
-                if (path == Old) { oldStarted.Set(); oldGate.Wait(SafetyBound); }
-                var r = UncReady(l, path);
-                if (path == Old) oldFinished.Set();
-                return r;
-            },
-        };
-        p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
-
-        var rounds = new Rounds(p, time);
-        await rounds.RunAsync(uncBlocked: true);            // 旧: 進行中のまま持ち越す
-        Wait(oldStarted);
-        throwRegistry = true;
-        await rounds.RunAsync(uncBlocked: true);            // レジストリ読み取り失敗: 消失とは扱わず、重複も起動しない
-        throwRegistry = false;
-        target = New;
-        await rounds.RunAsync(uncBlocked: false);           // 新へ: 新は 1 回起動し、旧は追跡したまま
-        Assert.AreEqual(@"\\new.local\share", p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:").NetworkPath);
-        target = Old;
-        await rounds.RunAsync(uncBlocked: true);            // 旧→新→旧: 進行中の旧を再利用する
-        Assert.AreEqual(1, calls[Old]);
-        Assert.AreEqual(1, calls[New]);
-
-        oldGate.Set();
-        Wait(oldFinished);
-        for (int i = 0; i < 50 && !p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:" && v.NetworkPath == Old); i++)
-        {
-            Assert.AreEqual(1, calls[Old], "取り込む前は、旧を起動し直さない。");
-            await rounds.RunAsync(uncBlocked: false);
-        }
-
-        Assert.IsTrue(p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:" && v.NetworkPath == Old));
-        Assert.AreEqual(1, calls[Old]);
-    }
-
-    [TestMethod]
     public async Task DisposeWhileRegistryIsReading_StartsNoUncRead()
     {
         var logs = new ConcurrentQueue<string>();
@@ -496,8 +451,10 @@ public sealed class B25ElevatedNetworkDriveTests
         // Z: が見えるドライブになった。取得が待機中でも、旧共有の行は残らず、tick で除去が公開される。
         drives = ["C:\\", "Z:\\"];
         blockLocal = true;
+        time.DrainTimerSignals();
         Task round = p.RefreshForTest();
         Assert.IsTrue(started.Wait(SafetyBound));
+        Assert.IsTrue(time.WaitForTimers(2, SafetyBound), "tick と猶予のタイマーが登録されるのを待つ。");
         while (published.CurrentCount > 0) published.Wait(0);
         time.Advance(p.PublishIntervalForTest);
         Assert.IsTrue(published.Wait(SafetyBound), "行を外した差分も tick で公開される。");
@@ -507,42 +464,163 @@ public sealed class B25ElevatedNetworkDriveTests
     }
 
     [TestMethod]
-    public async Task SupplementFailure_IsKeptUntilNextResult_NotClearedByCarryOver()
+    public async Task InFlightUnc_IsLimitedToOnePerLetter_AndStaleResultIsDiscarded()
     {
         var time = new ManualTimeProvider();
+        const string A = @"\\a.local\share";
+        const string B = @"\\b.local\share";
+        const string C = @"\\c.local\share";
+        var calls = new ConcurrentDictionary<string, int>();
         using var gate = new ManualResetEventSlim();
-        int mode = 0; // 0: 失敗, 1: 進行中のまま, 2: 成功
+        using var aStarted = new ManualResetEventSlim();
+        using var aFinished = new ManualResetEventSlim();
+        bool throwRegistry = false;
+        string target = A;
         using var p = new VolumeProvider(null, true, time)
         {
             ReadDriveNamesForTest = () => ["C:\\"],
-            ReadPersistentMappingsForTest = () => [("Z", Unc)],
+            ReadPersistentMappingsForTest = () => throwRegistry ? throw new InvalidOperationException("registry") : [("Z", target)],
+            ReadUncVolumeForTest = (l, path) =>
+            {
+                calls.AddOrUpdate(path, 1, (_, n) => n + 1);
+                if (path == A) { aStarted.Set(); gate.Wait(SafetyBound); }
+                var r = UncReady(l, path);
+                if (path == A) aFinished.Set();
+                return r;
+            },
         };
         p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
-        p.ReadUncVolumeForTest = (l, path) =>
-        {
-            if (mode == 0) return new(new VolumeSnapshot { DriveLetter = l, Kind = VolumeKind.Network, NetworkPath = path }, true, 31);
-            gate.Wait(SafetyBound);
-            return UncReady(l, path);
-        };
-
         var rounds = new Rounds(p, time);
-        await rounds.RunAsync(uncBlocked: false);
-        Assert.IsTrue(SampleFailed(p));
 
-        mode = 1;
-        await rounds.RunAsync(uncBlocked: true);   // 新しい照会は進行中。ほかのドライブだけ取れても、回復扱いにしない。
-        Assert.IsTrue(SampleFailed(p));
+        await rounds.RunAsync(uncBlocked: true);      // A: 進行中のまま持ち越す
+        Wait(aStarted);
+        throwRegistry = true;
+        await rounds.RunAsync(uncBlocked: true);      // レジストリ読み取り失敗: 消失とは扱わず、起動もしない
+        throwRegistry = false;
+        target = B;
+        await rounds.RunAsync(false);                 // 進行中のあいだにパスが変わっても、新しい照会は起動しない
+        target = C;
+        await rounds.RunAsync(false);
+        Assert.AreEqual(1, calls.Values.Sum(), "文字ごとに同時に 1 本まで。");
+        Assert.IsFalse(p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:"));
 
+        target = B;
         gate.Set();
-        for (int i = 0; i < 50 && SampleFailed(p); i++) await rounds.RunAsync(uncBlocked: false);
-        Assert.IsFalse(SampleFailed(p));
-        Assert.IsTrue(p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:" && v.IsReady));
+        Wait(aFinished);
+        // A は終わったが現在のパス(B)と一致しないので捨て、次の更新で B の照会を始める。
+        for (int i = 0; i < 50 && !p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:"); i++)
+        {
+            await rounds.RunAsync(false);
+            Assert.IsFalse(p.Sample(TimeSpan.Zero).Any(v => v.NetworkPath == A), "古いパスの結果は公開しない。");
+        }
+
+        Assert.AreEqual(B, p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:").NetworkPath);
+        Assert.AreEqual(1, calls[A]);
+        Assert.AreEqual(1, calls[B]);
     }
 
-    private static bool SampleFailed(VolumeProvider p)
+    [TestMethod]
+    public async Task TrailingBackslashAndCaseChanges_DoNotStartDuplicateReads()
     {
-        p.Sample(TimeSpan.Zero);
-        return p.LastSampleFailed;
+        var time = new ManualTimeProvider();
+        int calls = 0;
+        using var gate = new ManualResetEventSlim();
+        using var started = new ManualResetEventSlim();
+        string target = @"\\Srv\Share";
+        using var p = new VolumeProvider(null, true, time)
+        {
+            ReadDriveNamesForTest = () => ["C:\\"],
+            ReadPersistentMappingsForTest = () => [("Z", target)],
+            ReadUncVolumeForTest = (l, path) => { Interlocked.Increment(ref calls); started.Set(); gate.Wait(SafetyBound); return UncReady(l, path); },
+        };
+        p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
+        var rounds = new Rounds(p, time);
+        await rounds.RunAsync(uncBlocked: true);
+        Wait(started);
+        target = @"\\srv\share\";
+        await rounds.RunAsync(uncBlocked: true);
+        target = @"\\SRV\SHARE\\";
+        await rounds.RunAsync(uncBlocked: true);
+        Assert.AreEqual(1, Volatile.Read(ref calls));
+        gate.Set();
+    }
+
+    [TestMethod]
+    public async Task DisposeBeforeQueuedUncTaskStarts_CallsNoWin32()
+    {
+        int calls = 0;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var p = new VolumeProvider(null, true, new ManualTimeProvider())
+        {
+            ReadDriveNamesForTest = () => ["C:\\"],
+            ReadPersistentMappingsForTest = () => [("Z", Unc)],
+            ReadUncVolumeForTest = (l, path) => { Interlocked.Increment(ref calls); return UncReady(l, path); },
+            UncTaskStartingForTest = () => { entered.Set(); release.Wait(SafetyBound); },
+        };
+        p.QueryUncCapacityForTest = _ => { Interlocked.Increment(ref calls); return new(true, 1, 0, 0); };
+        p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
+        Task round = p.RefreshForTest();
+        Wait(entered);          // 照会タスクは開始したが、終了確認の前で止まっている
+        p.Dispose();
+        release.Set();
+        await round;
+        Assert.AreEqual(0, Volatile.Read(ref calls));
+    }
+
+    [TestMethod]
+    public async Task Log_IsWrittenOutsideTheStateLock()
+    {
+        bool reentered = false;
+        VolumeProvider? p = null;
+        p = new VolumeProvider(_ => reentered = Task.Run(() => p!.Sample(TimeSpan.Zero)).Wait(TimeSpan.FromSeconds(10)), true)
+        {
+            ReadDriveNamesForTest = () => ["C:\\"],
+            ReadPersistentMappingsForTest = () => [("Z", Unc)],
+            QueryUncCapacityForTest = _ => Fail(1326),
+        };
+        using var _ = p;
+        p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
+        await p.RefreshForTest();
+        Assert.IsTrue(reentered, "ログの出力中に別スレッドが Sample() できる（ロックを持ったままログを呼ばない）。");
+    }
+
+    [TestMethod]
+    public async Task SupplementFailure_DoesNotFailProvider_AndOtherDrivesStayVisible()
+    {
+        var logs = new ConcurrentQueue<string>();
+        using var p = Create(["C:\\"], [("Z", Unc)],
+            (l, path) => new(new VolumeSnapshot { DriveLetter = l, Kind = VolumeKind.Network, NetworkPath = path }, true, 31), logs);
+        await p.RefreshForTest();
+        await p.RefreshForTest();
+        var list = p.Sample(TimeSpan.Zero);
+        Assert.IsFalse(p.LastSampleFailed, "補ったドライブの失敗でプロバイダ全体を失敗にしない。");
+        Assert.IsTrue(list.Single(v => v.DriveLetter == "C:").IsReady);
+        VolumeSnapshot z = list.Single(v => v.DriveLetter == "Z:");
+        Assert.IsFalse(z.IsReady);
+        Assert.IsTrue(z.IsAuthFailed, "取得不能の行（切断の警告は出さない）。");
+        Assert.AreEqual(1, logs.Count);
+        StringAssert.Contains(logs.Single(), "Win32=31");
+    }
+
+    [TestMethod]
+    public async Task ThrowingUncRead_IsConsumedAndRetriedNextRound()
+    {
+        var logs = new ConcurrentQueue<string>();
+        int calls = 0;
+        using var p = Create(["C:\\"], [("Z", Unc)], (l, path) =>
+        {
+            if (Interlocked.Increment(ref calls) == 1) throw new InvalidOperationException("boom");
+            return UncReady(l, path);
+        }, logs);
+        await p.RefreshForTest();
+        VolumeSnapshot z = p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:");
+        Assert.IsTrue(z.IsAuthFailed);
+        Assert.IsFalse(p.LastSampleFailed);
+        StringAssert.Contains(logs.Single(), "InvalidOperationException");
+        await p.RefreshForTest();
+        Assert.AreEqual(2, Volatile.Read(ref calls));
+        Assert.IsTrue(p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:").IsReady);
     }
 
     /// <summary>手動で進める TimeProvider（Task.Delay のタイマーを含む）。</summary>
@@ -558,7 +636,22 @@ public sealed class B25ElevatedNetworkDriveTests
         {
             var timer = new ManualTimer(this, callback, state);
             timer.Change(dueTime, period);
+            _created.Release();
             return timer;
+        }
+
+        private readonly SemaphoreSlim _created = new(0);
+
+        public void DrainTimerSignals() { while (_created.Wait(0)) { } }
+
+        public bool WaitForTimers(int count, TimeSpan timeout)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (!_created.Wait(timeout)) return false;
+            }
+
+            return true;
         }
 
         public void Advance(TimeSpan by)
