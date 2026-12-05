@@ -1038,4 +1038,56 @@ public sealed class SidebarViewModelDetailGatingTests
         Assert.AreEqual(2, vm.Processes.Count);
         Assert.AreEqual(2, vm.NetworkAllRows.Count);
     }
+
+    private static MetricsSnapshot WithZ(MetricsSnapshot snapshot, VolumeSnapshot z) =>
+        snapshot with { Volumes = snapshot.Volumes.Concat(new[] { z }).ToArray() };
+
+    private static VolumeSnapshot NetworkZ(bool isReady, bool isAuthFailed) => new()
+    {
+        DriveLetter = "Z:", Kind = VolumeKind.Network, NetworkPath = @"\yuzu.local\share",
+        IsReady = isReady, IsAuthFailed = isAuthFailed,
+        TotalBytes = isReady ? 1000UL : 0UL, UsedBytes = isReady ? 250UL : 0UL, FreeBytes = isReady ? 750UL : 0UL, UsedPercent = isReady ? 25.0 : 0.0,
+    };
+
+    [STATestMethod]
+    public void B25_AuthFailedNetworkVolume_ShowsDashAndNoAlert_ExpandedAndCollapsed()
+    {
+        var hub = MetricsHub.CreateForTest();
+        var snapshot = WithZ(CreateSampleSnapshot(), NetworkZ(isReady: false, isAuthFailed: true));
+        hub.PublishSnapshotForTest(snapshot);
+        var settings = new AppSettings();
+        settings.ExpandedSections["storage"] = true;
+        using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
+        vm.ApplyLatestSnapshot();
+        StorageRowViewModel row = vm.StorageRows.Single(r => r.Kind == StorageRowKind.Network);
+        Assert.AreEqual("—", row.CapacityText);
+        Assert.AreEqual(AlertLevel.None, row.AlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel);
+
+        settings.ExpandedSections["storage"] = false;
+        using var collapsed = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
+        collapsed.ApplyLatestSnapshot();
+        Assert.AreEqual(0, collapsed.StorageRows.Count);
+        Assert.AreEqual(AlertLevel.None, collapsed.StorageAlertLevel);
+    }
+
+    [STATestMethod]
+    public void B25_DisconnectedNetworkVolume_AlertsOnRowAndHeader_AndOnlyHeaderWhenCollapsed()
+    {
+        var hub = MetricsHub.CreateForTest();
+        var snapshot = WithZ(CreateSampleSnapshot(), NetworkZ(isReady: false, isAuthFailed: false));
+        hub.PublishSnapshotForTest(snapshot);
+        var settings = new AppSettings();
+        settings.ExpandedSections["storage"] = true;
+        using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
+        vm.ApplyLatestSnapshot();
+        Assert.AreEqual(AlertLevel.Caution, vm.StorageRows.Single(r => r.Kind == StorageRowKind.Network).AlertLevel);
+        Assert.AreEqual(AlertLevel.Caution, vm.StorageAlertLevel);
+
+        settings.ExpandedSections["storage"] = false;
+        using var collapsed = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
+        collapsed.ApplyLatestSnapshot();
+        Assert.AreEqual(0, collapsed.StorageRows.Count, "折りたたみ時は行を作らない。");
+        Assert.AreEqual(AlertLevel.Caution, collapsed.StorageAlertLevel, "折りたたみ時も見出しだけは Caution。");
+    }
 }

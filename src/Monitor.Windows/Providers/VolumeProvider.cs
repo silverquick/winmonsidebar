@@ -52,10 +52,48 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
     internal Func<(string Letter, string? RemotePath)[]>? ReadPersistentMappingsForTest { get; set; }
     /// <summary>補ったネットワークドライブ (ドライブ文字, UNC パス) の容量取得を差し替える。</summary>
     internal Func<string, string, VolumeReadResult>? ReadUncVolumeForTest { get; set; }
+    /// <summary>Win32 の容量取得結果（エラーコード）の層を差し替える。引数は問い合わせるパス。</summary>
+    internal Func<string, UncCapacity>? QueryUncCapacityForTest { get; set; }
+    /// <summary>更新の途中で、完了済みの結果を公開する間隔。</summary>
+    internal TimeSpan PublishIntervalForTest { get; set; } = TimeSpan.FromMilliseconds(500);
+    /// <summary>補った UNC の完了を 1 回の更新で待つ猶予。超えた分は次の更新へ持ち越す。</summary>
+    internal TimeSpan UncGraceForTest { get; set; } = TimeSpan.FromSeconds(2);
     private readonly Action<string>? _log;
-    private readonly HashSet<string> _authFailLogged = new(StringComparer.OrdinalIgnoreCase);
+    private readonly bool _supplementEnabled;
+    // 文字 → 失敗をログした時点の UNC パス。リフレッシュ（同時に 1 つ）からだけ触る。
+    private readonly Dictionary<string, string> _authFailLogged = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, UncRead> _uncReads = new(StringComparer.OrdinalIgnoreCase);
 
-    public VolumeProvider(Action<string>? log = null) => _log = log;
+    private sealed class UncRead(string letter, string path, Task<VolumeReadResult> task)
+    {
+        public string Letter { get; } = letter;
+        public string Path { get; } = path;
+        public Task<VolumeReadResult> Task { get; } = task;
+        public bool Consumed { get; set; }
+    }
+
+    /// <param name="log">診断ログの出力先。</param>
+    /// <param name="supplementEnabled">HKCU\Network からの補完を行うか。null なら起動時に 1 回だけ、
+    /// トークンの昇格状態（管理者として昇格しているか）で決める。</param>
+    public VolumeProvider(Action<string>? log = null, bool? supplementEnabled = null)
+    {
+        _log = log;
+        _supplementEnabled = supplementEnabled ?? IsProcessElevated();
+    }
+
+    private static bool IsProcessElevated()
+    {
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return new System.Security.Principal.WindowsPrincipal(identity)
+                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
+    }
     internal Task RefreshForTest() => RefreshAsync(CancellationToken.None);
     private volatile IReadOnlyList<VolumeSnapshot> _cache = Array.Empty<VolumeSnapshot>();
 
@@ -111,6 +149,8 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             _cts = null;
             _refreshTask = null;
             _cache = Array.Empty<VolumeSnapshot>();
+            _uncReads.Clear();
+            _authFailLogged.Clear();
             _refreshFailed = false;
             IsAvailable = false;
         }
@@ -235,13 +275,14 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         }
 
         // 管理者セッションには、通常権限で割り当てたネットワークドライブが見えない（UAC の分割トークン）。
-        // 再ログオン後も残る割り当て（HKCU\Network）のうち、見えていない文字を UNC で補う。
-        List<(string Letter, string RemotePath)>? supplements = ReadSupplementalMappings(activeLetters);
+        // 昇格しているときだけ、HKCU\Network に記憶されている接続先のうち見えていない文字を UNC で補う。
+        Dictionary<string, string>? supplements = _supplementEnabled ? ReadSupplementalMappings(activeLetters) : null;
+        SyncSupplementState(supplements);
         if (supplements is not null)
         {
-            for (int i = 0; i < supplements.Count; i++)
+            foreach (string letter in supplements.Keys)
             {
-                activeLetters.Add(supplements[i].Letter);
+                activeLetters.Add(letter);
             }
         }
 
@@ -250,42 +291,112 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             PublishCache(Array.Empty<VolumeSnapshot>(), refreshSucceeded: true);
             return;
         }
-        _authFailLogged.RemoveWhere(l => !activeLetters.Contains(l));
 
         var working = new Dictionary<string, VolumeSnapshot>(StringComparer.OrdinalIgnoreCase);
         foreach (VolumeSnapshot existing in _cache)
         {
-            if (activeLetters.Contains(existing.DriveLetter))
+            if (!activeLetters.Contains(existing.DriveLetter))
             {
-                working[existing.DriveLetter] = existing;
+                continue;
             }
+
+            // 補完先の UNC が変わった文字は、旧共有の容量を引き継がない。
+            if (supplements is not null && supplements.TryGetValue(existing.DriveLetter, out string? currentPath)
+                && !string.Equals(existing.NetworkPath, currentPath, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            working[existing.DriveLetter] = existing;
         }
 
         bool refreshSucceeded = true;
-        var pending = new List<Task<VolumeReadResult>>(activeLetters.Count);
-        DateTime lastPublishUtc = DateTime.MinValue;
+        var local = new List<Task<VolumeReadResult>>(driveNames.Length);
         foreach (string driveName in driveNames)
         {
-            pending.Add(Task.Run(() => ReadVolumeForTest is { } read ? read(driveName) : ReadVolumeSafe(driveName), token));
+            local.Add(Task.Run(() => ReadVolumeForTest is { } read ? read(driveName) : ReadVolumeSafe(driveName), token));
         }
 
+        // 補った UNC は文字ごとに進行中のタスクを持ち、次の更新をまたいでよい（同じ UNC を重複して起動しない）。
+        var uncPending = new List<UncRead>();
         if (supplements is not null)
         {
             foreach ((string letter, string remotePath) in supplements)
             {
-                pending.Add(Task.Run(() => ReadUncVolumeForTest is { } readUnc ? readUnc(letter, remotePath) : ReadUncVolumeSafe(letter, remotePath), token));
+                if (!_uncReads.TryGetValue(letter, out UncRead? read) || read.Consumed)
+                {
+                    read = new UncRead(letter, remotePath, Task.Run(() => ReadUncVolumeForTest is { } readUnc
+                        ? readUnc(letter, remotePath)
+                        : ReadUncVolumeSafe(letter, remotePath)));
+                    _uncReads[letter] = read;
+                }
+
+                uncPending.Add(read);
             }
         }
 
-        while (pending.Count > 0)
+        DateTime lastPublishUtc = DateTime.MinValue;
+        bool dirty = false;
+        bool graceExpired = false;
+        Task tick = Task.Delay(PublishIntervalForTest, token);
+        Task grace = Task.Delay(UncGraceForTest, token);
+
+        // ローカル側がすべて終われば更新を終える。UNC は猶予（UncGrace）内に終わった分だけ今回に取り込み、
+        // 終わらないものは次の更新へ持ち越す。待機中も一定間隔で、完了済みの結果を公開する。
+        while (local.Count > 0 || (uncPending.Count > 0 && !graceExpired))
         {
             if (token.IsCancellationRequested)
             {
                 return;
             }
 
-            Task<VolumeReadResult> completed = await Task.WhenAny(pending).ConfigureAwait(false);
-            pending.Remove(completed);
+            var waits = new List<Task>(local.Count + uncPending.Count + 2);
+            for (int i = 0; i < local.Count; i++) waits.Add(local[i]);
+            for (int i = 0; i < uncPending.Count; i++) waits.Add(uncPending[i].Task);
+            waits.Add(tick);
+            if (!graceExpired) waits.Add(grace);
+
+            Task done = await Task.WhenAny(waits).ConfigureAwait(false);
+            if (token.IsCancellationRequested)
+            {
+                return; // Dispose 後に完了した結果からは、ログも出さずキャッシュにも反映しない。
+            }
+
+            if (ReferenceEquals(done, tick))
+            {
+                if (dirty)
+                {
+                    PublishCache(OrderedSnapshots(working), refreshSucceeded: false);
+                    lastPublishUtc = DateTime.UtcNow;
+                    dirty = false;
+                }
+
+                tick = Task.Delay(PublishIntervalForTest, token);
+                continue;
+            }
+
+            if (ReferenceEquals(done, grace))
+            {
+                graceExpired = true;
+                continue;
+            }
+
+            Task<VolumeReadResult> completed;
+            int localIndex = local.IndexOf((Task<VolumeReadResult>)done);
+            if (localIndex >= 0)
+            {
+                completed = local[localIndex];
+                local.RemoveAt(localIndex);
+            }
+            else
+            {
+                int uncIndex = uncPending.FindIndex(u => ReferenceEquals(u.Task, done));
+                if (uncIndex < 0) continue;
+                UncRead u = uncPending[uncIndex];
+                u.Consumed = true;
+                completed = u.Task;
+                uncPending.RemoveAt(uncIndex);
+            }
 
             try
             {
@@ -296,13 +407,16 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                     RecordRefreshFailure(result);
                     continue; // 失敗を not-ready の観測と取り違えて、正常な容量キャッシュを上書きしない。
                 }
+
                 VolumeSnapshot snapshot = result.Snapshot;
                 working[snapshot.DriveLetter] = snapshot;
                 LogAuthFailureOnce(snapshot, result.ErrorCode);
-                if (DateTime.UtcNow - lastPublishUtc >= TimeSpan.FromMilliseconds(500))
+                dirty = true;
+                if (DateTime.UtcNow - lastPublishUtc >= PublishIntervalForTest)
                 {
-                    PublishCache(working.Values.OrderBy(v => v.DriveLetter, StringComparer.Ordinal).ToArray(), refreshSucceeded: false);
+                    PublishCache(OrderedSnapshots(working), refreshSucceeded: false);
                     lastPublishUtc = DateTime.UtcNow;
+                    dirty = false;
                 }
             }
             catch (Exception ex)
@@ -313,12 +427,39 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             }
         }
 
-        PublishCache(working.Values.OrderBy(v => v.DriveLetter, StringComparer.Ordinal).ToArray(), refreshSucceeded);
+        if (token.IsCancellationRequested) return;
+        PublishCache(OrderedSnapshots(working), refreshSucceeded);
     }
 
-    /// <summary>HKCU\Network から、見えていないドライブ文字の (文字, UNC パス) を集める。
+    private static VolumeSnapshot[] OrderedSnapshots(Dictionary<string, VolumeSnapshot> working) =>
+        working.Values.OrderBy(v => v.DriveLetter, StringComparer.Ordinal).ToArray();
+
+    /// <summary>補完先の UNC が変わった・消えた文字の、進行中の読み取りとログ状態を捨てる
+    /// （列挙が空になった回でも呼ぶ）。</summary>
+    private void SyncSupplementState(Dictionary<string, string>? supplements)
+    {
+        foreach (string letter in _uncReads.Keys.ToArray())
+        {
+            if (supplements is null || !supplements.TryGetValue(letter, out string? p)
+                || !string.Equals(p, _uncReads[letter].Path, StringComparison.Ordinal))
+            {
+                _uncReads.Remove(letter);
+            }
+        }
+
+        foreach (string letter in _authFailLogged.Keys.ToArray())
+        {
+            if (supplements is null || !supplements.TryGetValue(letter, out string? p)
+                || !string.Equals(p, _authFailLogged[letter], StringComparison.Ordinal))
+            {
+                _authFailLogged.Remove(letter);
+            }
+        }
+    }
+
+    /// <summary>HKCU\Network に記憶されている接続先のうち、見えていないドライブ文字の (文字 → UNC パス) を集める。
     /// レジストリの読み取り失敗や不正な値は無視し（他のドライブの更新を止めない）、補う対象が無ければ null。</summary>
-    private List<(string Letter, string RemotePath)>? ReadSupplementalMappings(HashSet<string> activeLetters)
+    private Dictionary<string, string>? ReadSupplementalMappings(HashSet<string> activeLetters)
     {
         (string Letter, string? RemotePath)[] mappings;
         try
@@ -332,7 +473,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             return null;
         }
 
-        List<(string, string)>? result = null;
+        Dictionary<string, string>? result = null;
         foreach ((string rawLetter, string? remotePath) in mappings)
         {
             if (!TryNormalizeMapping(rawLetter, remotePath, out string letter, out string path)
@@ -341,43 +482,62 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                 continue;
             }
 
-            result ??= new List<(string, string)>();
-            bool duplicate = false;
-            for (int i = 0; i < result.Count; i++)
-            {
-                if (string.Equals(result[i].Item1, letter, StringComparison.OrdinalIgnoreCase)) { duplicate = true; break; }
-            }
-
-            if (!duplicate) result.Add((letter, path));
+            result ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            result.TryAdd(letter, path);
         }
 
         return result;
     }
 
-    /// <summary>"Z" / "Z:" と UNC パスを検証して "Z:" 形式へ正規化する。不正なら false（例外は出さない）。</summary>
+    /// <summary>ドライブ文字（A〜Z の 1 文字だけ）と、<c>\\server\share</c>（後ろにフォルダーが続いてもよい）形式の
+    /// 接続先を検証し、"Z:" 形式へ正規化する。<c>\\?\</c>・<c>\\.\</c>・NUL を含む値、サーバー名や共有名が
+    /// 空のものは不正（例外は出さない）。</summary>
     internal static bool TryNormalizeMapping(string? rawLetter, string? remotePath, out string letter, out string path)
     {
         letter = "";
         path = "";
-        if (string.IsNullOrWhiteSpace(rawLetter) || string.IsNullOrWhiteSpace(remotePath))
+        if (rawLetter is null || rawLetter.Length != 1 || !char.IsAsciiLetter(rawLetter[0]))
         {
             return false;
         }
 
-        string l = rawLetter.Trim().TrimEnd(':');
-        if (l.Length != 1 || !char.IsAsciiLetter(l[0]))
+        if (!TryGetShareRoot(remotePath, out _))
         {
             return false;
         }
 
-        string p = remotePath.Trim();
-        if (p.Length < 3 || !p.StartsWith(@"\\", StringComparison.Ordinal) || p[2] == '\\')
+        letter = char.ToUpperInvariant(rawLetter[0]) + ":";
+        path = remotePath!;
+        return true;
+    }
+
+    /// <summary><c>\\server\share\folder</c> から共有のルート <c>\\server\share\</c> を求める。形式が不正なら false。</summary>
+    internal static bool TryGetShareRoot(string? remotePath, out string shareRoot)
+    {
+        shareRoot = "";
+        if (string.IsNullOrEmpty(remotePath) || remotePath.Contains('\0')
+            || !remotePath.StartsWith(@"\\", StringComparison.Ordinal)
+            || remotePath.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || remotePath.StartsWith(@"\\.\", StringComparison.Ordinal))
         {
             return false;
         }
 
-        letter = char.ToUpperInvariant(l[0]) + ":";
-        path = p;
+        int serverEnd = remotePath.IndexOf('\\', 2);
+        if (serverEnd < 0)
+        {
+            return false;
+        }
+
+        string server = remotePath.Substring(2, serverEnd - 2);
+        int shareEnd = remotePath.IndexOf('\\', serverEnd + 1);
+        string share = shareEnd < 0 ? remotePath.Substring(serverEnd + 1) : remotePath.Substring(serverEnd + 1, shareEnd - serverEnd - 1);
+        if (string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(share))
+        {
+            return false;
+        }
+
+        shareRoot = remotePath.Substring(0, serverEnd + 1 + share.Length) + "\\";
         return true;
     }
 
@@ -397,8 +557,9 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         return list.ToArray();
     }
 
-    /// <summary>補ったドライブが管理者セッションで認証できないだけの失敗か（切断ではない）。値は winerror.h:
-    /// 5 ACCESS_DENIED / 86 INVALID_PASSWORD / 1219 SESSION_CREDENTIAL_CONFLICT / 1244 NOT_AUTHENTICATED /
+    /// <summary>補ったドライブで、切断とは扱わない認証・アクセス系のエラーか。値は winerror.h:
+    /// 5 ACCESS_DENIED（原因は特定できない。資格情報のほか、共有の ACL や署名検証の失敗でも出うる） /
+    /// 86 INVALID_PASSWORD / 1219 SESSION_CREDENTIAL_CONFLICT / 1244 NOT_AUTHENTICATED /
     /// 1326 LOGON_FAILURE / 1327 ACCOUNT_RESTRICTION / 1330 PASSWORD_EXPIRED / 1331 ACCOUNT_DISABLED /
     /// 1385 LOGON_TYPE_NOT_GRANTED / 1909 ACCOUNT_LOCKED_OUT。</summary>
     internal static bool IsAuthenticationError(int error) =>
@@ -412,43 +573,41 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             return;
         }
 
-        if (_authFailLogged.Add(snapshot.DriveLetter))
+        string path = snapshot.NetworkPath ?? "";
+        if (_authFailLogged.TryGetValue(snapshot.DriveLetter, out string? logged)
+            && string.Equals(logged, path, StringComparison.Ordinal))
         {
-            try
-            {
-                _log?.Invoke($"volume: {snapshot.DriveLetter} ({snapshot.NetworkPath}) は管理者セッションで認証できず容量を取得できません (Win32={errorCode})。切断の警告は出しません");
-            }
-            catch
-            {
-                // ログ失敗でサンプリングを止めない
-            }
+            return;
+        }
+
+        _authFailLogged[snapshot.DriveLetter] = path;
+        string reason = errorCode == 5
+            ? "アクセス拒否 (Win32=5、原因は特定できない)"
+            : $"認証系のエラー (Win32={errorCode})";
+        try
+        {
+            _log?.Invoke($"volume: {snapshot.DriveLetter} ({path}) の容量を取得できません: {reason}。切断の警告は出しません");
+        }
+        catch
+        {
+            // ログ失敗でサンプリングを止めない
         }
     }
 
-    /// <summary>UNC ルートへ直接問い合わせて、補ったネットワークドライブの容量を読む。例外は出さない。</summary>
-    private static VolumeReadResult ReadUncVolumeSafe(string letter, string remotePath)
+    /// <summary>補ったドライブの容量を、割り当てたパスへ直接問い合わせて読む（ファイルシステム名は共有のルートで読む）。
+    /// Win32 の結果（エラーコード）の層だけを <see cref="QueryUncCapacityForTest"/> で差し替えられ、分類は本番と同じ処理を通る。
+    /// 例外は出さない。</summary>
+    private VolumeReadResult ReadUncVolumeSafe(string letter, string remotePath)
     {
         try
         {
-            string root = remotePath.TrimEnd('\\') + "\\";
-            if (GetDiskFreeSpaceExW(root, out _, out ulong total, out ulong free))
+            string path = remotePath.TrimEnd('\\') + "\\";
+            UncCapacity capacity = QueryUncCapacityForTest?.Invoke(path) ?? QueryUncCapacity(path);
+            if (capacity.Ok)
             {
+                ulong total = capacity.Total, free = capacity.Free;
                 ulong used = total >= free ? total - free : 0;
-                string? fileSystem = null;
-                try
-                {
-                    var fsBuffer = new StringBuilder(261);
-                    if (GetVolumeInformationW(root, new StringBuilder(261), 261, out _, out _, out _, fsBuffer, (uint)fsBuffer.Capacity)
-                        && fsBuffer.Length > 0)
-                    {
-                        fileSystem = fsBuffer.ToString();
-                    }
-                }
-                catch
-                {
-                    // ファイルシステム名は任意
-                }
-
+                string? fileSystem = QueryUncCapacityForTest is null ? TryReadFileSystemName(remotePath) : null;
                 return new VolumeReadResult(new VolumeSnapshot
                 {
                     DriveLetter = letter,
@@ -463,18 +622,41 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                 }, false);
             }
 
-            int error = Marshal.GetLastPInvokeError();
+            int error = capacity.Error;
             var notReady = new VolumeSnapshot { DriveLetter = letter, Kind = VolumeKind.Network, NetworkPath = remotePath, IsReady = false };
             if (IsAuthenticationError(error))
             {
                 return new VolumeReadResult(notReady with { IsAuthFailed = true }, false, error);
             }
 
+            // 切断として公開するのは既知の不通・接続障害だけ。不明なエラーは取得失敗とし、既存のキャッシュを保持する。
             return new VolumeReadResult(notReady, !IsExpectedNotReady(VolumeKind.Network, error), error);
         }
         catch (Exception ex)
         {
             return new VolumeReadResult(new VolumeSnapshot { DriveLetter = letter, Kind = VolumeKind.Network, NetworkPath = remotePath }, true, 0, ex.GetType());
+        }
+    }
+
+    internal readonly record struct UncCapacity(bool Ok, ulong Total, ulong Free, int Error);
+
+    private static UncCapacity QueryUncCapacity(string path) =>
+        GetDiskFreeSpaceExW(path, out _, out ulong total, out ulong free)
+            ? new UncCapacity(true, total, free, 0)
+            : new UncCapacity(false, 0, 0, Marshal.GetLastPInvokeError());
+
+    private static string? TryReadFileSystemName(string remotePath)
+    {
+        try
+        {
+            if (!TryGetShareRoot(remotePath, out string shareRoot)) return null;
+            var fsBuffer = new StringBuilder(261);
+            return GetVolumeInformationW(shareRoot, new StringBuilder(261), 261, out _, out _, out _, fsBuffer, (uint)fsBuffer.Capacity)
+                && fsBuffer.Length > 0 ? fsBuffer.ToString() : null;
+        }
+        catch
+        {
+            return null; // ファイルシステム名は任意
         }
     }
 
@@ -590,7 +772,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
     internal static bool IsExpectedNotReady(VolumeKind kind, int error) => kind switch
     {
         VolumeKind.Network => error is 2 or 3 or 5 or 15 or 21 or 53 or 55 or 64 or 67 or 121 or 1167 or
-            1201 or 1326 or 1222 or 1231 or 1232 or 1236 or 1460 or 2250,
+            1201 or 1326 or 1222 or 1225 or 1226 or 1229 or 1231 or 1232 or 1233 or 1234 or 1236 or 1460 or 2250,
         VolumeKind.Removable or VolumeKind.CdRom => error is 5 or 21 or 53 or 67 or 1112 or 1231 or 1326,
         _ => false,
     };
