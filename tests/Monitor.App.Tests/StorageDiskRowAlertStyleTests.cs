@@ -237,8 +237,10 @@ public sealed class StorageDiskRowAlertStyleTests
         MultiDataTrigger trigger = style.Triggers.OfType<MultiDataTrigger>().Single(t =>
             t.Conditions.Any(c => c.Binding is Binding b && b.Path?.Path == levelPath && Equals(c.Value, level)));
 
-        Assert.AreEqual(2, trigger.Conditions.Count);
-        Condition animation = trigger.Conditions.Single(c => !Equals(c.Value, level));
+        Assert.AreEqual(3, trigger.Conditions.Count);
+        Condition animation = trigger.Conditions.Single(c => !Equals(c.Value, level) && ((Binding)c.Binding).RelativeSource is null);
+        Condition armed = trigger.Conditions.Single(c => ((Binding)c.Binding).RelativeSource is not null);
+        Assert.AreSame(AlertPulse.IsArmedProperty, ((Binding)armed.Binding).Path.PathParameters[0], "発報・昇格だけパルスする（降格では出さない）");
         AssertClientAreaAnimationBinding((Binding)animation.Binding);
         Assert.AreEqual("True", animation.Value?.ToString());
 
@@ -335,6 +337,73 @@ public sealed class StorageDiskRowAlertStyleTests
         Assert.AreEqual(ClockState.Stopped, StateOf(critical, marker));
         Assert.AreEqual(1.0, marker.Opacity);
         Assert.AreEqual(1.0, busyBadge.Opacity);
+    }
+
+    /// <summary>降格（危険 → 注意）では前のパルスを止め、注意のパルスは出さない。再び昇格すれば出す（B-29）。</summary>
+    [STATestMethod]
+    public void Pulse_Demotion_StopsPulseAndShowsStaticCaution()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        StorageRowViewModel row = CreateDiskRow(AlertLevel.None, AlertLevel.None, busyText: "10%");
+        Rectangle marker = Styled<Rectangle>(resources, "StorageRowMarkerStyle", row);
+        Border temperatureBadge = Styled<Border>(resources, "StorageTemperatureBadgeStyle", row);
+
+        void Temperature(AlertLevel level)
+        {
+            row.UpdateAsDisk("Test Disk", "SATA HDD", "·", "1.2M", "10%", "60°C", 0, "",
+                alertLevel: level, busyAlertLevel: AlertLevel.None, temperatureAlertLevel: level);
+            AlertPulseTestSupport.PumpBindings();
+            AlertPulseTestSupport.PumpFrame();
+        }
+
+        Temperature(AlertLevel.Critical);
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, temperatureBadge));
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, marker));
+
+        Temperature(AlertLevel.Caution);
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, temperatureBadge));
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CautionStoryboard, temperatureBadge), "降格では注意のパルスを始めない");
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CautionStoryboard, marker));
+        Assert.AreEqual(1.0, temperatureBadge.Opacity);
+        Assert.AreEqual(1.0, marker.Opacity);
+        Assert.AreEqual(CautionColor, ColorOf(temperatureBadge.BorderBrush), "静的な注意色は表示する");
+        Assert.AreEqual(CautionColor, ColorOf(marker.Fill));
+
+        // アニメーション設定を無効 → 有効に戻しても、降格後の注意ではパルスしない。
+        animation.Set(false);
+        animation.Set(true);
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CautionStoryboard, temperatureBadge));
+
+        // 解除 → 発報は注意でもパルスする。
+        Temperature(AlertLevel.None);
+        Temperature(AlertLevel.Caution);
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CautionStoryboard, temperatureBadge));
+    }
+
+    /// <summary>解除待ちの間に OS のアニメーション設定を無効 → 有効へ戻しても、隠れた Busy バッジのパルスは始まらない（B-29）。</summary>
+    [STATestMethod]
+    public void Pulse_BusyBadge_DoesNotStartWhileHoldingWhenAnimationReenabled()
+    {
+        using var animation = new ClientAreaAnimationOverride(true);
+        ResourceDictionary resources = LoadDarkTheme();
+        var row = new StorageRowViewModel("#0");
+        UpdateBusy(row, AlertLevel.None, holding: false, "10%");
+        Border busyBadge = Styled<Border>(resources, "StorageBusyBadgeStyle", row);
+
+        UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
+        Assert.AreEqual(ClockState.Active, StateOf(AlertPulse.CriticalStoryboard, busyBadge));
+
+        animation.Set(false);
+        UpdateBusy(row, AlertLevel.Critical, holding: true, "0%");
+        animation.Set(true);
+        AlertPulseTestSupport.PumpFrame();
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, busyBadge), "解除待ちの裏でパルスを始めない");
+        Assert.AreEqual(1.0, busyBadge.Opacity);
+
+        UpdateBusy(row, AlertLevel.Critical, holding: false, "100%");
+        Assert.AreEqual(ClockState.Stopped, StateOf(AlertPulse.CriticalStoryboard, busyBadge), "解除待ちから出ただけでは始めない");
     }
 
     [STATestMethod]

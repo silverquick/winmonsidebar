@@ -78,7 +78,12 @@ public sealed class SectionExpander : HeaderedContentControl
         nameof(AlertLevel),
         typeof(AlertLevel),
         typeof(SectionExpander),
-        new FrameworkPropertyMetadata(AlertLevel.None));
+        new FrameworkPropertyMetadata(AlertLevel.None, OnAlertLevelChanged));
+
+    // 前のレベルとの比較でパルスの許可（AlertPulse.IsArmed）を更新する。発報・昇格だけパルスし、降格では
+    // 前のパルスを止めて静的な警告色だけにする（B-29）。値が変わったときだけ動く。
+    private static void OnAlertLevelChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) =>
+        AlertPulse.UpdateArmed(d, (AlertLevel)e.OldValue, (AlertLevel)e.NewValue);
 
     public static readonly DependencyProperty SectionKeyProperty = DependencyProperty.Register(
         nameof(SectionKey),
@@ -407,6 +412,7 @@ public sealed class SectionExpander : HeaderedContentControl
             {
                 new Condition(new Binding(nameof(AlertLevel)) { RelativeSource = RelativeSource.Self }, level),
                 new Condition(CreateClientAreaAnimationBinding(), true),
+                new Condition(new Binding { Path = new PropertyPath(AlertPulse.IsArmedProperty), RelativeSource = RelativeSource.Self }, true),
             },
         };
         trigger.EnterActions.Add(begin);

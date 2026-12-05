@@ -214,7 +214,8 @@
 - 影響: 負荷が実質的に引いたあとも、警告（B-27 以降は Busy バッジの破線と警告色のマーカー）が長く残りやすい。表示の矛盾は B-27 で解消したが、解除の遅さ自体は残る。
 - 対応案: 85〜95% の帯では解除の時間を 0 に戻さず止めるだけにする、または解除判定を一定時間窓での 85% 未満の割合にする。閾値の仕様変更なので、実機のログで HDD の Busy の分布を見てから決める。README の閾値表 ※4 と `docs/storage-sustained-busy-alert-design.md` も合わせて更新する。
 
-### B-29 温度が危険から注意へ下がると注意のパルスが出る
+### ~~B-29 温度が危険から注意へ下がると注意のパルスが出る~~ ✅ 対応済み（2026-12-06）
+- 対応: 前のレベルとの比較を添付ビヘイビア `AlertPulse`（`Level` / `IsSuppressed` / `IsArmed`）に置き、パルスの開始条件に `IsArmed` を足した。`Level` が変わったときだけ、上がった（発報・昇格）なら `IsArmed=true`、下がった（降格・解除）なら false にする。降格では前のパルスを `ExitActions` で止め、注意のパルスは始めず静的な注意色だけを示す。対象はストレージ行のマーカー（`AlertLevel`）と温度バッジ・Busy バッジ（`Dark.xaml`）、`SectionExpander` の見出し（`AlertLevel` の変更コールバックから同じ判定を呼ぶ）。Busy バッジは `IsSuppressed` を `IsBusyAlertHolding` に結び、解除待ちに入ると `IsArmed` が false になって、出ただけでは立たないため、解除待ちの間に OS のアニメーション設定を有効に戻しても隠れたパルスは始まらない。VM の変更はなく、値が変わったときだけ動くので毎秒の確保は増えない。`StorageDiskRowAlertStyleTests` に降格と解除待ち中の設定再有効化のテスト、`SectionExpanderAlertPulseTests` に見出しの降格のテストを追加。
 - 種別: UI / 規模: S
 - 根拠: `src/Monitor.App/Themes/Dark.xaml` の `StorageRowMarkerStyle` と `StorageTemperatureBadgeStyle` の注意のパルス（`MultiDataTrigger` の `EnterActions`）は、直前のレベルを区別せず注意に入ると始まる。Busy 継続警告は危険から注意へ下がらない（`src/Monitor.Core/Alerts/AlertEvaluator.cs:72-75`）が、温度は現在値を 2 つの閾値で評価する（`AlertEvaluator.DiskTemperature`、同ファイル :134）ため、危険→注意の降格が起こる。行全体の枠の時代（B-08）から同じ条件で、B-27 のマーカーと温度バッジに引き継いだ。B-27 の独立レビュー（should-fix 4）で、危険のクロックが止まると同時に注意のクロックが始まることを確認した。
 - 影響: 温度だけで危険になったディスクが冷えて注意域へ戻る回復の局面で、新しい警告のようにパルスする。静的な色は正しい。設計書の「開始は None→注意、None/注意→危険の遷移」と食い違う。

@@ -290,6 +290,7 @@
         <Setter Property="Width" Value="3" />
         <Setter Property="HorizontalAlignment" Value="Left" />
         <Setter Property="Fill" Value="{StaticResource StorageMarkerNormalBrush}" />
+        <Setter Property="controls:AlertPulse.Level" Value="{Binding AlertLevel}" />
         <Style.Triggers>
             <DataTrigger Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
                 <Setter Property="Fill" Value="{StaticResource AlertCautionBrush}" />
@@ -301,6 +302,7 @@
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
                     <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
+                    <Condition Binding="{Binding Path=(controls:AlertPulse.IsArmed), RelativeSource={RelativeSource Self}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="MarkerCautionPulse"
@@ -314,6 +316,7 @@
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding AlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
                     <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
+                    <Condition Binding="{Binding Path=(controls:AlertPulse.IsArmed), RelativeSource={RelativeSource Self}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="MarkerCriticalPulse"
@@ -332,6 +335,8 @@
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="2" />
         <Setter Property="BorderBrush" Value="{StaticResource StorageBadgeNormalBrush}" />
+        <Setter Property="controls:AlertPulse.Level" Value="{Binding BusyAlertLevel}" />
+        <Setter Property="controls:AlertPulse.IsSuppressed" Value="{Binding IsBusyAlertHolding}" />
         <Style.Triggers>
             <DataTrigger Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
                 <Setter Property="BorderBrush" Value="{StaticResource AlertCautionBrush}" />
@@ -346,6 +351,7 @@
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
                     <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
+                    <Condition Binding="{Binding Path=(controls:AlertPulse.IsArmed), RelativeSource={RelativeSource Self}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="BusyBadgeCautionPulse"
@@ -359,6 +365,7 @@
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding BusyAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
                     <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
+                    <Condition Binding="{Binding Path=(controls:AlertPulse.IsArmed), RelativeSource={RelativeSource Self}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="BusyBadgeCriticalPulse"
@@ -407,6 +414,7 @@
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="2" />
         <Setter Property="BorderBrush" Value="{StaticResource StorageBadgeNormalBrush}" />
+        <Setter Property="controls:AlertPulse.Level" Value="{Binding TemperatureAlertLevel}" />
         <Style.Triggers>
             <DataTrigger Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}">
                 <Setter Property="BorderBrush" Value="{StaticResource AlertCautionBrush}" />
@@ -418,6 +426,7 @@
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Caution}" />
                     <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
+                    <Condition Binding="{Binding Path=(controls:AlertPulse.IsArmed), RelativeSource={RelativeSource Self}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="TemperatureBadgeCautionPulse"
@@ -431,6 +440,7 @@
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding TemperatureAlertLevel}" Value="{x:Static alerts:AlertLevel.Critical}" />
                     <Condition Binding="{Binding Path=(SystemParameters.ClientAreaAnimation)}" Value="True" />
+                    <Condition Binding="{Binding Path=(controls:AlertPulse.IsArmed), RelativeSource={RelativeSource Self}}" Value="True" />
                 </MultiDataTrigger.Conditions>
                 <MultiDataTrigger.EnterActions>
                     <BeginStoryboard x:Name="TemperatureBadgeCriticalPulse"

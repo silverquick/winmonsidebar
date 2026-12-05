@@ -23,15 +23,17 @@ public sealed class SectionExpanderAlertPulseTests
         var section = new SectionExpander();
         var template = section.Template;
         var pulseTrigger = FindPulseTrigger(template, level);
-        Assert.HasCount(2, pulseTrigger.Conditions);
+        Assert.HasCount(3, pulseTrigger.Conditions);
 
         var alertCondition = pulseTrigger.Conditions.Single(condition => Equals(condition.Value, level));
         var alertBinding = (Binding)alertCondition.Binding;
         Assert.AreEqual(nameof(SectionExpander.AlertLevel), alertBinding.Path.Path);
         Assert.AreEqual(RelativeSourceMode.Self, alertBinding.RelativeSource.Mode);
 
-        var animationCondition = pulseTrigger.Conditions.Single(condition => Equals(condition.Value, true));
+        var animationCondition = pulseTrigger.Conditions.Single(condition => Equals(condition.Value, true) && ((Binding)condition.Binding).RelativeSource is null);
         StorageDiskRowAlertStyleTests.AssertClientAreaAnimationBinding((Binding)animationCondition.Binding);
+        var armedCondition = pulseTrigger.Conditions.Single(condition => Equals(condition.Value, true) && ((Binding)condition.Binding).RelativeSource is not null);
+        Assert.AreSame(AlertPulse.IsArmedProperty, ((Binding)armedCondition.Binding).Path.PathParameters[0], "発報・昇格だけパルスする（降格では出さない）");
 
         var begin = (BeginStoryboard)pulseTrigger.EnterActions.Single();
         var stop = (StopStoryboard)pulseTrigger.ExitActions.Single();
@@ -80,7 +82,7 @@ public sealed class SectionExpanderAlertPulseTests
 
         bool animationsEnabled = SystemParameters.ClientAreaAnimation;
         Storyboard? previousStoryboard = null;
-        foreach (var level in new[] { AlertLevel.Caution, AlertLevel.Critical, AlertLevel.Caution })
+        foreach (var level in new[] { AlertLevel.Caution, AlertLevel.Critical })
         {
             section.AlertLevel = level;
             var trigger = FindPulseTrigger(template, level);
@@ -106,6 +108,20 @@ public sealed class SectionExpanderAlertPulseTests
             Assert.AreEqual(1.0, content.Opacity);
         }
 
+        // 降格（危険 → 注意）: 前のパルスを止め、注意のパルスは出さない（静的な注意色のまま）（B-29）。
+        section.AlertLevel = AlertLevel.Caution;
+        if (previousStoryboard is not null)
+        {
+            AssertStopsOnNextFrame(previousStoryboard, section);
+            Storyboard cautionStoryboard = ((BeginStoryboard)FindPulseTrigger(template, AlertLevel.Caution).EnterActions.Single()).Storyboard;
+            Assert.AreEqual(ClockState.Stopped, cautionStoryboard.GetCurrentState(section), "降格では注意のパルスを始めない");
+        }
+
+        Assert.AreEqual(1.0, accent.Opacity);
+        Assert.AreEqual(1.0, summary.Opacity);
+
+        // 再び昇格すれば、パルスする。
+        section.AlertLevel = AlertLevel.Critical;
         section.AlertLevel = AlertLevel.None;
         if (previousStoryboard is not null)
         {
