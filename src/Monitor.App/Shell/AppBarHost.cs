@@ -30,9 +30,9 @@ public sealed class AppBarHost : IDisposable
 
     private IntPtr _hwnd;
     private uint _callbackMessage;
-    private HwndSource? _source;
-    private HwndSourceHook? _hook;
-    private DispatcherTimer? _fullscreenTimer;
+    // 登録ごとの後始末の状態（フック・タイマー）。UI スレッドで 1 回だけ完了させる（B-20）。
+    private Registration? _registration;
+    private Registration? _pendingCleanup;
     private bool _suppressedForFullscreen;
     private bool _disposed;
 
@@ -72,6 +72,9 @@ public sealed class AppBarHost : IDisposable
             return;
         }
 
+        // UI スレッド外の Unregister が予約した前回の後始末が未実行なら、新しい登録の前に済ませる。
+        CompletePendingCleanup();
+
         _hwnd = hwnd;
         _shellHwnd = User32.GetShellWindow();
         _callbackMessage = User32.RegisterWindowMessageW("WinMonSidebar_AppBarMessage");
@@ -94,19 +97,45 @@ public sealed class AppBarHost : IDisposable
         var newExStyle = (IntPtr)((long)exStyle | User32.WS_EX_TOOLWINDOW);
         User32.SetWindowLongPtrW(_hwnd, User32.GWL_EXSTYLE, newExStyle);
 
-        _source = HwndSource.FromHwnd(_hwnd);
-        _hook = WndProc;
-        _source?.AddHook(_hook);
+        AttachRegistration();
+
+        UpdatePosition();
+    }
+
+    private void AttachRegistration()
+    {
+        var registration = new Registration(this, HwndSource.FromHwnd(_hwnd));
+        _registration = registration;
+        registration.Source?.AddHook(registration.Hook);
 
         // シェルからの ABN_FULLSCREENAPP は Windows 10/11 では取りこぼしがあり、
         // 特にブラウザのフルスクリーン（YouTube 等）では飛んでこないことがある。
         // 通知だけに頼ると最前面のまま動画に被さるので、定期的に自分でも確認する。
-        _fullscreenTimer = new DispatcherTimer { Interval = FullscreenPollInterval };
-        _fullscreenTimer.Tick += (_, _) => UpdateFullscreenSuppression();
-        _fullscreenTimer.Start();
-
-        UpdatePosition();
+        registration.Timer.Tick += (_, _) => UpdateFullscreenSuppression();
+        registration.Timer.Start();
     }
+
+    /// <summary>UI スレッド外の <see cref="Unregister"/> が予約した後始末を、予約の実行を待たずに完了させる。</summary>
+    private void CompletePendingCleanup() => Interlocked.Exchange(ref _pendingCleanup, null)?.Complete();
+
+    /// <summary>テスト用: シェルへ登録せずに、登録済みの状態（フックとタイマー）だけを作る。</summary>
+    internal void AttachForTest(IntPtr hwnd)
+    {
+        CompletePendingCleanup();
+        _hwnd = hwnd;
+        IsRegistered = true;
+        AttachRegistration();
+    }
+
+    /// <summary>テスト用: 予約済みで未実行の後始末が持つタイマー。</summary>
+    internal DispatcherTimer? PendingCleanupTimerForTest => Volatile.Read(ref _pendingCleanup)?.Timer;
+
+    /// <summary>テスト用: フック経由で届いたメッセージの数（UI スレッドだけが触る）。</summary>
+    internal int HookMessageCountForTest { get; private set; }
+
+    /// <summary>テスト用: 現在の登録のフック（登録ごとに別のデリゲート）と、後始末が完了済みか。</summary>
+    internal (HwndSourceHook? Hook, bool TimerEnabled)? CurrentRegistrationForTest =>
+        _registration is { } r ? (r.Hook, r.Timer.IsEnabled) : null;
 
     /// <summary>
     /// Recomputes and applies the AppBar's screen rectangle for its current <see cref="Edge"/> and
@@ -296,6 +325,7 @@ public sealed class AppBarHost : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        HookMessageCountForTest++;
         if (_callbackMessage != 0 && (uint)msg == _callbackMessage)
         {
             var notification = (uint)wParam.ToInt64();
@@ -360,27 +390,24 @@ public sealed class AppBarHost : IDisposable
         finally
         {
             IsRegistered = false;
-            // Retain references until the owning dispatcher actually performs each cleanup.
-            DispatcherTimer? timer = _fullscreenTimer;
-            if (timer is not null)
+            // 登録ごとの後始末を 1 回だけ完了させる。UI スレッド外からは UI スレッドへ予約し、
+            // 予約の実行前に再登録されたら Register が先に済ませる（予約の実行は何もしない）。
+            Registration? registration = Interlocked.Exchange(ref _registration, null);
+            if (registration is not null)
             {
                 try
                 {
-                    if (timer.Dispatcher.CheckAccess()) StopFullscreenTimer(timer);
-                    else timer.Dispatcher.BeginInvoke(new Action(() => StopFullscreenTimer(timer)));
+                    if (registration.Timer.Dispatcher.CheckAccess())
+                    {
+                        registration.Complete();
+                    }
+                    else
+                    {
+                        Volatile.Write(ref _pendingCleanup, registration);
+                        registration.Timer.Dispatcher.BeginInvoke(new Action(registration.Complete));
+                    }
                 }
-                catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar timer cleanup", ex); }
-            }
-            HwndSource? source = _source;
-            HwndSourceHook? hook = _hook;
-            if (source is not null && hook is not null)
-            {
-                try
-                {
-                    if (source.Dispatcher.CheckAccess()) RemoveMessageHook(source, hook);
-                    else source.Dispatcher.BeginInvoke(new Action(() => RemoveMessageHook(source, hook)));
-                }
-                catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar hook cleanup", ex); }
+                catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar cleanup", ex); }
             }
             _suppressedForFullscreen = false;
             _shellHwnd = IntPtr.Zero;
@@ -391,28 +418,37 @@ public sealed class AppBarHost : IDisposable
         }
     }
 
-    private void StopFullscreenTimer(DispatcherTimer timer)
+    /// <summary>1 回の登録に対応するフックとタイマー。フックは登録ごとに別のデリゲートで、後始末は UI スレッドで 1 回だけ完了する。</summary>
+    private sealed class Registration
     {
-        try
-        {
-            timer.Stop();
-            if (ReferenceEquals(_fullscreenTimer, timer)) _fullscreenTimer = null;
-        }
-        catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar timer stop", ex); }
-    }
+        private readonly AppBarHost _host;
+        private bool _completed; // UI スレッドだけが触る
 
-    private void RemoveMessageHook(HwndSource source, HwndSourceHook hook)
-    {
-        try
+        public Registration(AppBarHost host, HwndSource? source)
         {
-            source.RemoveHook(hook);
-            if (ReferenceEquals(_source, source) && ReferenceEquals(_hook, hook))
-            {
-                _source = null;
-                _hook = null;
-            }
+            _host = host;
+            Source = source;
+            Hook = OnMessage;
+            Timer = new DispatcherTimer { Interval = FullscreenPollInterval };
         }
-        catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar hook removal", ex); }
+
+        public HwndSource? Source { get; }
+        public HwndSourceHook Hook { get; }
+        public DispatcherTimer Timer { get; }
+
+        private IntPtr OnMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+            _completed ? IntPtr.Zero : _host.WndProc(hwnd, msg, wParam, lParam, ref handled);
+
+        /// <summary>タイマーとフックを外す。UI スレッドで呼ぶ。2 回目以降は何もしない。</summary>
+        public void Complete()
+        {
+            if (_completed) return;
+            _completed = true;
+            try { Timer.Stop(); }
+            catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar timer stop", ex); }
+            try { Source?.RemoveHook(Hook); }
+            catch (Exception ex) { Monitor.App.Diagnostics.AppLog.Write("AppBar hook removal", ex); }
+        }
     }
 
     public void Dispose()
