@@ -106,6 +106,10 @@ internal sealed unsafe class SystemProcessTable : IProcessList, IDisposable
     /// <summary>プロセスの作成時刻（FILETIME の 100ns 単位）。</summary>
     public ulong CreateTime(int offset) => *(ulong*)(_buffer + offset + 32);
 
+    /// <summary>CPU 時間（ユーザー + カーネル、100ns 単位）。プロセスのハンドルを開かずに読めるので、非昇格でも
+    /// SYSTEM のサービスや昇格したプロセスの値が取れる（B-19 の段階 0 で、非昇格の <c>OpenProcess</c> は 520 件中 183 件が拒否された）。</summary>
+    public ulong CpuTime(int offset) => *(ulong*)(_buffer + offset + 40) + *(ulong*)(_buffer + offset + 48);
+
     /// <summary>ワーキング セットのバイト数。</summary>
     public ulong WorkingSetBytes(int offset) => *(nuint*)(_buffer + offset + 144);
 
@@ -205,6 +209,9 @@ internal interface IProcessList
     int Pid(int offset);
 
     ulong CreateTime(int offset);
+
+    /// <summary>CPU 時間（ユーザー + カーネル、100ns 単位）。既定は 0（CPU 時間を持たない一覧。テスト用）。</summary>
+    ulong CpuTime(int offset) => 0;
 
     ulong WorkingSetBytes(int offset);
 

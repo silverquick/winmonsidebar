@@ -268,6 +268,12 @@
 - 影響: 実機の常用（管理者）では更新 1 回あたり数 KB の確保が残る（B-33 前の約 10 KB より小さい）。
 - 対応案: レジストリの記憶先は `RegistryKey` の変更通知（`RegNotifyChangeKeyValue`）か、前回と同じなら読み直さない間隔の延長にする。UNC の照会は、補完先が変わらない間は同じ作業項目を使い回す。ドライブの接続先は、種別が変わらない間は前回の文字列を使う。
 
+### B-36 プロセス一覧のために、昇格時に SeDebugPrivilege を有効にしている
+- 種別: セキュリティ / 規模: S
+- 根拠: `src/Monitor.Windows/Providers/ProcessProvider.cs` の `Initialize` は、昇格しているときに `DebugPrivilege.TryEnable` を呼ぶ。B-07 で、.NET の `ProcessManager` が暗黙にしていた有効化を残し、`OpenProcess` が通る範囲を変えないためだった。B-19 で CPU 時間を `SYSTEM_PROCESS_INFORMATION` から読むようにし、`OpenProcess` を使わなくなった（2026-12-06）。
+- 影響: アプリ全体を昇格して起動したとき（B-19 の決定事項 5 の (i)）、計測に要らない強い特権がプロセスに有効なまま残る。非昇格の通常の使い方には影響しない。
+- 対応案: `Initialize` の有効化と `DebugPrivilege`、関連するテスト（`HotPathAllocationTests.ProcessProvider_Initialize_EnablesDebugPrivilegeOnlyWhenElevated`）を外す。メモリの「圧縮済み」など、ほかに特権に頼る計測がないことを確かめてから外す。
+
 ## README「既知の制限」に載っているもの（参考・優先度は付けない）
 - GPU の詳細（温度・ファン・電力）は NVIDIA のみ対応。`IGpuVendorSensors` を実装すれば AMD/Intel も差し込める
 - プロセス別のネットワーク使用量は未対応（ETW が必要）

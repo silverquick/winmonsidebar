@@ -60,7 +60,7 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
     private Dictionary<int, PrevSample> _nextPrevSamples = new();
     private readonly IProcessList _table;
     private readonly SystemProcessTable? _ownedTable;
-    private readonly ProcessTimesReader _readTimes;
+    private readonly ProcessTimesReader? _readTimes;
     private readonly Func<bool> _isElevated;
     private readonly Func<bool> _enableDebugPrivilege;
     private readonly PriorityQueue<ProcessCandidate, ProcessCandidate> _heap;
@@ -68,7 +68,7 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
     private ProcessInfo[] _lastResults = Array.Empty<ProcessInfo>();
     private bool _disposed;
 
-    /// <summary>プロセスのハンドルから作成時刻と CPU 時間（カーネル+ユーザー、100ns 単位）を読む。開けなければ <c>false</c>。</summary>
+    /// <summary>作成時刻と CPU 時間（カーネル+ユーザー、100ns 単位）を読む（テストで差し替える）。読めなければ <c>false</c>。</summary>
     internal delegate bool ProcessTimesReader(int pid, out ulong creation100ns, out ulong cpuTime100ns);
 
     // CPU 張り付きの警告（B-12）用。表示の上位 K 件に入らなくても、この使用率（全体を 100 とした %）以上のプロセスは
@@ -92,7 +92,7 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
     public IReadOnlyList<ProcessInfo> AlertCandidates => _alertCandidates.Count == 0 ? NoCandidates : _alertCandidates;
 
     /// <param name="list">プロセスの一覧。null なら <see cref="SystemProcessTable"/>（このプロバイダが所有して破棄する）。</param>
-    /// <param name="readTimes">CPU 時間の読み取り。null なら <c>OpenProcess</c> + <c>GetProcessTimes</c>。</param>
+    /// <param name="readTimes">CPU 時間の読み取り。null なら一覧（<see cref="IProcessList.CpuTime"/>）から読む（ハンドルを開かない）。</param>
     /// <param name="isElevated">昇格しているか。null ならトークンで判定する。</param>
     /// <param name="enableDebugPrivilege">SeDebugPrivilege を有効にする。null なら本物。昇格しているときだけ <see cref="Initialize"/> が 1 回呼ぶ。</param>
     internal ProcessProvider(
@@ -107,7 +107,7 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
         _alertMinCpuPercent = Math.Max(0.0, alertMinCpuPercent);
         _ownedTable = list is null ? new SystemProcessTable() : null;
         _table = list ?? _ownedTable!;
-        _readTimes = readTimes ?? ReadProcessTimes;
+        _readTimes = readTimes;
         _isElevated = isElevated ?? DebugPrivilege.IsProcessElevated;
         _enableDebugPrivilege = enableDebugPrivilege ?? DebugPrivilege.TryEnable;
         _heap = new PriorityQueue<ProcessCandidate, ProcessCandidate>(_topProcessCount, CandidateMinHeapComparer.Instance);
@@ -132,8 +132,8 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
         try
         {
             // 変更前は Process.GetProcesses() が .NET の ProcessManager 経由で、特権があれば SeDebugPrivilege を有効にしていた。
-            // 一覧を NtQuerySystemInformation へ替えても、昇格しているときは明示的に有効にして、OpenProcess が通る範囲
-            // （DACL の厳しいサービスなど）を変えない。非昇格では何もしない。
+            // CPU 時間も一覧から読むようになり（B-19）、この特権は計測の範囲に影響しなくなったが、外すかは B-36 で決める。
+            // 非昇格では何もしない。
             if (_isElevated())
             {
                 DebugPrivilegeEnabled = _enableDebugPrivilege();
@@ -215,11 +215,27 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
             int pid = _table.Pid(offset);
             double cpuPercent = 0.0;
 
-            // PROCESS_QUERY_LIMITED_INFORMATION は保護プロセス(System, Registry, csrss 等)に対しては
-            // それでも失敗しうる。その場合は CPU% は 0 のままになる。
-            // ハンドルの作成時刻が今回の一覧のものと違えば、一覧の取得とハンドルを開くあいだに PID が別のプロセスに
-            // 再利用されている。別個体の時間を混ぜないよう、CPU% は 0 とし、前回値にも積まない。
-            if (_readTimes(pid, out ulong creation100ns, out ulong cpuTime100ns) && creation100ns == _table.CreateTime(offset))
+            // CPU 時間は一覧（SYSTEM_PROCESS_INFORMATION の UserTime + KernelTime）から読む。以前の OpenProcess +
+            // GetProcessTimes は、非昇格では SYSTEM のサービスや昇格したプロセス（svchost、MsMpEng、vmmem、dwm など）で
+            // 拒否され、CPU% が 0 になって上位から落ちていた（B-19 の段階 0）。UI を非昇格で動かすため、ハンドルを使わない。
+            // PID 0（Idle）のカーネル時間はアイドル時間なので、CPU% は 0 のままにする。
+            // 差し替えた読み取り（テスト）では、作成時刻が一覧のものと違えば PID が再利用されているので、別個体の時間を
+            // 混ぜないよう CPU% は 0 とし、前回値にも積まない。
+            ulong creation100ns;
+            ulong cpuTime100ns;
+            bool timesRead;
+            if (_readTimes is null)
+            {
+                creation100ns = _table.CreateTime(offset);
+                cpuTime100ns = _table.CpuTime(offset);
+                timesRead = pid != 0;
+            }
+            else
+            {
+                timesRead = _readTimes(pid, out creation100ns, out cpuTime100ns) && creation100ns == _table.CreateTime(offset);
+            }
+
+            if (timesRead)
             {
                 cpuPercent = CalculateCpuPercent(
                     creation100ns,
@@ -284,38 +300,6 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
 
         _lastResults = results;
         return new ProcessSnapshot(results);
-    }
-
-    /// <summary>OpenProcess + GetProcessTimes。ハンドルは生の値で開閉する（SafeHandle を作らない）。例外は投げない。</summary>
-    private static bool ReadProcessTimes(int pid, out ulong creation100ns, out ulong cpuTime100ns)
-    {
-        creation100ns = 0;
-        cpuTime100ns = 0;
-        nint handle = Kernel32.OpenProcessHandle(Kernel32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (handle == 0)
-        {
-            return false;
-        }
-
-        try
-        {
-            if (!Kernel32.GetProcessTimes(handle, out FILETIME creation, out _, out FILETIME kernel, out FILETIME user))
-            {
-                return false;
-            }
-
-            creation100ns = creation.ToUInt64();
-            cpuTime100ns = kernel.ToUInt64() + user.ToUInt64();
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-        finally
-        {
-            Kernel32.CloseHandle(handle);
-        }
     }
 
     /// <summary>イメージ名が空のプロセスの名前。.NET の <c>Process.ProcessName</c> と同じく、PID 0 は "Idle"、
