@@ -542,6 +542,32 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     // ストレージセクション見出しの集約警告レベル。全 StorageRows（ディスク見出し行・ボリューム行・
     // ネットワーク行）が持つ AlertLevel の最大値（ApplyStorage で StorageRows 更新後に集計する）。
     private AlertLevel _storageAlertLevel;
+
+    /// <summary>
+    /// 全ての物理ディスクの見出し行を表示するか（<see cref="AppSettings.ShowAllDisks"/>）。false のときは、
+    /// ドライブ文字を持つボリュームが 1 つもない物理ディスクの見出し行を隠す。隠したディスクの警告は
+    /// 引き続き評価し、<see cref="StorageAlertLevel"/> に反映する。変更すると保存し、最新のスナップショットで行を作り直す。
+    /// </summary>
+    public bool ShowAllDisks
+    {
+        get => _settings.ShowAllDisks;
+        set
+        {
+            if (_settings.ShowAllDisks == value)
+            {
+                return;
+            }
+
+            _settings.ShowAllDisks = value;
+            PropertyChanged?.Invoke(this, GetPropertyChangedEventArgs(nameof(ShowAllDisks)));
+            _saveSettings(_settings);
+            if (_hub.Latest is MetricsSnapshot latest)
+            {
+                ApplyStorage(latest.Disk, latest.Volumes, latest.Thermal, structureOnly: true);
+            }
+        }
+    }
+
     public AlertLevel StorageAlertLevel { get => _storageAlertLevel; private set => SetProperty(ref _storageAlertLevel, value); }
 
     // 取得不能からの復帰の更新に加え、見出しのレベルの原因が Busy 継続警告の解除待ちだけのときも true。
@@ -943,9 +969,15 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     /// "#" 始まりの見出しキーとドライブレター（英字+":"）のボリュームキーは形が異なるため衝突しない。
     /// R/W・温度は物理ディスク見出し行に集約したので、複数ボリュームへの重複表示回避ロジックは不要になった。
     /// </summary>
-    private void ApplyStorage(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)
+    /// <param name="structureOnly">true なら、同じサンプルで行の出し入れだけをやり直す（<see cref="ShowAllDisks"/> の切替）。
+    /// 既存の行は更新せず（スパークラインへ同じサンプルを積まず、パルス抑止の状態も進めない）、新しく出す行だけを更新する。</param>
+    private void ApplyStorage(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal, bool structureOnly = false)
     {
-        StoragePulseSuppressed = ComputeStoragePulseSuppressed(disk, volumes, thermal);
+        if (!structureOnly)
+        {
+            StoragePulseSuppressed = ComputeStoragePulseSuppressed(disk, volumes, thermal);
+        }
+
         if (IsUnavailable(MetricSources.Thermal)) thermal = ThermalSnapshot.Empty;
         ulong totalCapacityBytes = 0;
         ulong usedCapacityBytes = 0;
@@ -1044,11 +1076,22 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         // 先に列挙する。後続の削除判定・行の並べ替えの両方で使うので、キー文字列の組み立てもここで1回だけ行う。
         _desiredStorageKeysBuffer.Clear();
 
+        bool showAllDisks = _settings.ShowAllDisks;
+        AlertLevel hiddenDiskAlertLevel = AlertLevel.None;
+
         foreach (DiskDeviceSnapshot d in _sortedDiskDevicesBuffer)
         {
+            _volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes);
+            if (!showAllDisks && (childVolumes is null || childVolumes.Count == 0))
+            {
+                // 行は出さないが、警告の評価は続けてセクション見出しに反映する。
+                hiddenDiskAlertLevel = MaxLevel(hiddenDiskAlertLevel, EvaluateDiskAlertLevel(d, thermal));
+                continue;
+            }
+
             _desiredStorageKeysBuffer.Add(BuildDiskRowKey(d.PhysicalDriveNumber));
 
-            if (_volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes))
+            if (childVolumes is not null)
             {
                 foreach (VolumeSnapshot v in childVolumes)
                 {
@@ -1081,20 +1124,26 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
         foreach (DiskDeviceSnapshot d in _sortedDiskDevicesBuffer)
         {
+            _volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes);
+            if (!showAllDisks && (childVolumes is null || childVolumes.Count == 0))
+            {
+                continue;
+            }
+
             StorageRowViewModel diskRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingDiskIndex);
-            ApplyDiskRow(diskRow, d, thermal);
+            if (!structureOnly || existingDiskIndex < 0) ApplyDiskRow(diskRow, d, thermal);
             diskRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(diskRow, existingDiskIndex, rowIndex);
             rowIndex++;
 
-            if (_volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes))
+            if (childVolumes is not null)
             {
                 // ツリー線（├ / └）のため、最後の子かどうかを添字で判定する。
                 for (int c = 0; c < childVolumes.Count; c++)
                 {
                     VolumeSnapshot v = childVolumes[c];
                     StorageRowViewModel volumeRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingVolumeIndex);
-                    ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
+                    if (!structureOnly || existingVolumeIndex < 0) ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
                     volumeRow.SetTreePosition(isInDiskGroup: true, isLastInGroup: c == childVolumes.Count - 1);
                     PlaceStorageRow(volumeRow, existingVolumeIndex, rowIndex);
                     rowIndex++;
@@ -1105,7 +1154,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         foreach (VolumeSnapshot v in _unresolvedVolumesBuffer)
         {
             StorageRowViewModel volumeRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingVolumeIndex);
-            ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
+            if (!structureOnly || existingVolumeIndex < 0) ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
             volumeRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(volumeRow, existingVolumeIndex, rowIndex);
             rowIndex++;
@@ -1114,7 +1163,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         foreach (VolumeSnapshot v in _networkVolumesBuffer)
         {
             StorageRowViewModel networkRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingNetworkIndex);
-            ApplyVolumeRow(networkRow, v, StorageRowKind.Network);
+            if (!structureOnly || existingNetworkIndex < 0) ApplyVolumeRow(networkRow, v, StorageRowKind.Network);
             networkRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(networkRow, existingNetworkIndex, rowIndex);
             rowIndex++;
@@ -1122,7 +1171,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
         // セクション見出しの集約警告レベル: 全行（ディスク見出し・ボリューム・ネットワーク）の最大。
         // 各行の AlertLevel は上の更新ループで StorageRows に反映済みなので、ここでまとめて読む。
-        AlertLevel storageAlertLevel = AlertLevel.None;
+        AlertLevel storageAlertLevel = hiddenDiskAlertLevel;
         foreach (StorageRowViewModel row in StorageRows)
         {
             storageAlertLevel = MaxLevel(storageAlertLevel, row.AlertLevel);
@@ -1193,6 +1242,17 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             && (temperatureLevel < level || temperatureSuppressed)
             && (busyLevel < level || busySuppressed)
             && (volumeLevel < level || volumeSuppressed);
+    }
+
+    /// <summary>物理ディスク1件の警告レベル（温度と Busy の高い方）。行を持たない（隠した）ディスクの評価に使う。
+    /// 行の更新（<see cref="ApplyDiskRow"/>）と同じ判定で、ディスク計測が不可なら None。</summary>
+    private AlertLevel EvaluateDiskAlertLevel(DiskDeviceSnapshot d, ThermalSnapshot thermal)
+    {
+        if (IsUnavailable(MetricSources.Disk)) return AlertLevel.None;
+        double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
+        return MaxLevel(
+            AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd),
+            d.BusyAlertLevel);
     }
 
     private AlertLevel EvaluateStorageAlertLevel(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)

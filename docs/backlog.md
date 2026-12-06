@@ -168,10 +168,11 @@
 - 種別: 保守性 / 規模: M
 - 根拠: MemoryProvider 704 行（SMBIOS・ページファイル・圧縮メモリが同居）、GpuProvider 641 行、NvidiaGpuSensors 600 行（catch 15 箇所）。サンプリング間隔（`MetricsHub.cs:11-22`）、`AppBarHost.cs:29` の `FullscreenPollInterval` などがコードに直書き。
 
-### B-11 使われていない設定項目（ShowAllDisks / 幅 / Edge）
+### ~~B-11 使われていない設定項目（ShowAllDisks / 幅 / Edge）~~ ✅ 対応済み（2026-12-06）
 - 種別: 保守性 / 規模: S
 - 根拠: `AppSettings.cs:17` の `ShowAllDisks` は定義だけで、どこからも参照されていない。幅は `SidebarWindow.xaml.cs:27-31` で 340 に固定され、`ThicknessDip` は毎回上書きされる。Edge は読み込まれるが UI から変更できない。
 - 対応案: 使うのか削除するのかを決める（要判断）。
+- 対応: 使う方に決めた。幅は 340 / 380 / 420 / 480 px から右クリックメニューで選べ（広げる方向のみ。340 未満・不正値は 340 に丸める）、Edge は左右のみ（Top / Bottom は Right に丸める）で、端の変更は AppBar を登録し直す。`ShowAllDisks=false`（メニューの「ボリュームのないディスクを隠す」）はボリュームのない物理ディスクの見出し行を隠し、そのディスクの警告はセクション見出しに反映する。
 
 ### B-12 Network / Process・使用率に警告がない
 - 種別: 機能 / 規模: M

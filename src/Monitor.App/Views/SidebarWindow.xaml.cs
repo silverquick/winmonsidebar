@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Controls;
 using Monitor.App.Diagnostics;
 using Monitor.App.Settings;
 using Monitor.App.Shell;
@@ -14,8 +15,6 @@ namespace Monitor.App.Views;
 /// </summary>
 public partial class SidebarWindow : AppBarWindow
 {
-    private const int FixedThicknessDip = 340;
-
     private readonly SidebarViewModel _viewModel;
     private readonly AppSettings _settings;
     private readonly bool _isElevated;
@@ -29,11 +28,11 @@ public partial class SidebarWindow : AppBarWindow
         _isElevated = isElevated;
         ApplyRestartAsAdminAvailability(isElevated, RestartAsAdminMenuItem, RestartAsAdminButton);
 
-        Edge = Enum.TryParse(settings.Edge, ignoreCase: true, out AppBarEdge edge) ? edge : AppBarEdge.Right;
-
-        // 幅は 340 DIP 固定（設定ファイルの値がどうであれ、この値を正とする）。
-        ThicknessDip = FixedThicknessDip;
-        settings.ThicknessDip = FixedThicknessDip;
+        // 端と幅は設定から復元する。不正な値（Top / Bottom・340 未満・選択肢にない幅）は丸める。
+        settings.Edge = AppSettings.NormalizeEdge(settings.Edge);
+        settings.ThicknessDip = AppSettings.NormalizeThicknessDip(settings.ThicknessDip);
+        Edge = ToAppBarEdge(settings.Edge);
+        ThicknessDip = settings.ThicknessDip;
 
         _viewModel = new SidebarViewModel(hub, Dispatcher, settings);
         DataContext = _viewModel;
@@ -70,10 +69,54 @@ public partial class SidebarWindow : AppBarWindow
         }
     }
 
-    private void OnResetWidthMenuItemClick(object sender, RoutedEventArgs e)
+    internal static AppBarEdge ToAppBarEdge(string edge) =>
+        string.Equals(edge, "Left", StringComparison.OrdinalIgnoreCase) ? AppBarEdge.Left : AppBarEdge.Right;
+
+    /// <summary>メニューを開くたびに、現在の幅・端・ディスク表示の状態をチェックに反映する。</summary>
+    private void OnContextMenuOpened(object sender, RoutedEventArgs e)
     {
-        ThicknessDip = FixedThicknessDip;
-        _settings.ThicknessDip = FixedThicknessDip;
+        foreach (object item in WidthMenuItem.Items)
+        {
+            if (item is MenuItem menuItem && int.TryParse(menuItem.Tag as string, out int dip))
+            {
+                menuItem.IsChecked = dip == _settings.ThicknessDip;
+            }
+        }
+
+        bool isLeft = ToAppBarEdge(_settings.Edge) == AppBarEdge.Left;
+        EdgeLeftMenuItem.IsChecked = isLeft;
+        EdgeRightMenuItem.IsChecked = !isLeft;
+        HideDisksWithoutVolumesMenuItem.IsChecked = !_settings.ShowAllDisks;
+    }
+
+    private void OnWidthMenuItemClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: string tag } && int.TryParse(tag, out int dip))
+        {
+            ApplyDock(_settings.Edge, dip);
+        }
+    }
+
+    private void OnResetWidthMenuItemClick(object sender, RoutedEventArgs e) =>
+        ApplyDock(_settings.Edge, AppSettings.DefaultThicknessDip);
+
+    private void OnEdgeMenuItemClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: string tag })
+        {
+            ApplyDock(tag, _settings.ThicknessDip);
+        }
+    }
+
+    private void OnHideDisksWithoutVolumesMenuItemClick(object sender, RoutedEventArgs e) =>
+        _viewModel.ShowAllDisks = !HideDisksWithoutVolumesMenuItem.IsChecked;
+
+    /// <summary>端と幅を設定へ保存し、AppBar へ反映する（端が変わるときは登録し直す）。</summary>
+    private void ApplyDock(string edge, int thicknessDip)
+    {
+        _settings.Edge = AppSettings.NormalizeEdge(edge);
+        _settings.ThicknessDip = AppSettings.NormalizeThicknessDip(thicknessDip);
+        ReapplyDock(ToAppBarEdge(_settings.Edge), _settings.ThicknessDip);
         // UI スレッドでの同期ファイル書き込みを避け、展開トグルと同じ debounce 経路で保存する。
         SettingsStore.SaveDebounced(_settings);
     }

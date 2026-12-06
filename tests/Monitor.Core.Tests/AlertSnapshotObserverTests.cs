@@ -44,6 +44,19 @@ public sealed class AlertSnapshotObserverTests
         StringAssert.Contains(lines[1], "解除 CPU");
     }
 
+    /// <summary>B-11: ボリュームを持たない物理ディスク（UI で隠せるディスク）の警告も、セクション単位の記録に入る。</summary>
+    [TestMethod]
+    public void Storage_IncludesDisksWithoutVolumes()
+    {
+        var volumeless = new DiskDeviceSnapshot { PhysicalDriveNumber = 1, Model = "Hidden", BusyAlertLevel = AlertLevel.Critical, TemperatureC = 30 };
+        var cool = volumeless with { BusyAlertLevel = AlertLevel.None };
+        List<string> lines = Run(
+            Snapshot(disk: DiskSnapshot.Empty with { Devices = [volumeless] }),
+            Snapshot(disk: DiskSnapshot.Empty with { Devices = [cool] }));
+        Assert.HasCount(2, lines.Where(l => l.Contains("Storage", StringComparison.Ordinal)).ToList());
+        StringAssert.Contains(lines[0], "発報 Storage");
+    }
+
     /// <summary>指摘 2: マザーボード温度を持たない構成でも、ファンが回れば冷却異常を解除できる。GPU もコアだけで解除できる。</summary>
     [TestMethod]
     public void NonexistentSensors_AreTreatedAsNone_SoSectionsCanClear()

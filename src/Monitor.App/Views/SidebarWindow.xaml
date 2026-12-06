@@ -12,10 +12,20 @@
     TextElement.Foreground="{StaticResource SidebarForegroundBrush}">
 
     <shell:AppBarWindow.ContextMenu>
-        <ContextMenu>
+        <ContextMenu Opened="OnContextMenuOpened">
             <MenuItem Header="最前面表示" Click="OnTopmostMenuItemClick" IsCheckable="True" IsChecked="True" />
             <MenuItem x:Name="RestartAsAdminMenuItem" Header="管理者で再起動" Click="OnRestartAsAdminMenuItemClick" />
+            <MenuItem x:Name="WidthMenuItem" Header="幅">
+                <MenuItem Header="340 px" Tag="340" Click="OnWidthMenuItemClick" />
+                <MenuItem Header="380 px" Tag="380" Click="OnWidthMenuItemClick" />
+                <MenuItem Header="420 px" Tag="420" Click="OnWidthMenuItemClick" />
+                <MenuItem Header="480 px" Tag="480" Click="OnWidthMenuItemClick" />
+            </MenuItem>
             <MenuItem Header="幅をリセット" Click="OnResetWidthMenuItemClick" />
+            <MenuItem x:Name="EdgeLeftMenuItem" Header="左端に表示" Tag="Left" Click="OnEdgeMenuItemClick" />
+            <MenuItem x:Name="EdgeRightMenuItem" Header="右端に表示" Tag="Right" Click="OnEdgeMenuItemClick" />
+            <MenuItem x:Name="HideDisksWithoutVolumesMenuItem" Header="ボリュームのないディスクを隠す"
+                      IsCheckable="True" Click="OnHideDisksWithoutVolumesMenuItemClick" />
             <Separator />
             <MenuItem Header="終了" Click="OnExitMenuItemClick" />
         </ContextMenu>

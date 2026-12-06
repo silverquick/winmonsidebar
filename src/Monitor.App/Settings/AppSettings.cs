@@ -7,18 +7,46 @@ namespace Monitor.App.Settings;
 /// </summary>
 public sealed class AppSettings
 {
-    public const int FixedThicknessDip = 340;
+    /// <summary>既定の幅（DIP）。これより狭くはできない（広げる方向だけに対応する）。</summary>
+    public const int DefaultThicknessDip = 340;
     public const int MinTopProcessCount = 1;
     public const int MaxTopProcessCount = 16;
     public const int MaxHiddenSensorsCount = 128;
 
-    public int ThicknessDip { get; set; } = FixedThicknessDip;
+    /// <summary>右クリックメニューで選べる幅（DIP）。</summary>
+    public static IReadOnlyList<int> ThicknessChoicesDip { get; } = new[] { DefaultThicknessDip, 380, 420, 480 };
 
+    /// <summary>サイドバーの幅（DIP）。<see cref="ThicknessChoicesDip"/> のいずれか。340 未満や選択肢にない値は 340 に丸める。</summary>
+    public int ThicknessDip { get; set; } = DefaultThicknessDip;
+
+    /// <summary>AppBar を登録する端。"Left" か "Right"。Top / Bottom など対応しない値は "Right" に丸める。</summary>
     public string Edge { get; set; } = "Right";
+
+    /// <summary>幅を選択肢のいずれかに丸める（選択肢にない値・340 未満は 340）。</summary>
+    public static int NormalizeThicknessDip(int value)
+    {
+        foreach (int choice in ThicknessChoicesDip)
+        {
+            if (choice == value)
+            {
+                return value;
+            }
+        }
+
+        return DefaultThicknessDip;
+    }
+
+    /// <summary>端の文字列を "Left" / "Right" に丸める（大文字小文字は問わない。それ以外は "Right"）。</summary>
+    public static string NormalizeEdge(string? edge) =>
+        string.Equals(edge, "Left", StringComparison.OrdinalIgnoreCase) ? "Left" : "Right";
 
     /// <summary>SectionExpander.SectionKey をキーとした展開状態（"cpu" → true など）。</summary>
     public Dictionary<string, bool> ExpandedSections { get; set; } = new();
 
+    /// <summary>
+    /// true（既定）なら全ての物理ディスクの見出し行を表示する。false ならドライブ文字を持つボリュームが
+    /// 1 つもない物理ディスクの見出し行を隠す。隠したディスクの警告の評価は続け、セクション見出しに反映する。
+    /// </summary>
     public bool ShowAllDisks { get; set; } = true;
 
     public int TopProcessCount { get; set; } = 8;
@@ -47,15 +75,8 @@ public sealed class AppSettings
     /// </summary>
     public void Normalize()
     {
-        ThicknessDip = FixedThicknessDip;
-
-        if (!string.Equals(Edge, "Left", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(Edge, "Top", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(Edge, "Right", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(Edge, "Bottom", StringComparison.OrdinalIgnoreCase))
-        {
-            Edge = "Right";
-        }
+        ThicknessDip = NormalizeThicknessDip(ThicknessDip);
+        Edge = NormalizeEdge(Edge);
 
         TopProcessCount = Math.Clamp(TopProcessCount, MinTopProcessCount, MaxTopProcessCount);
         ExpandedSections ??= new Dictionary<string, bool>();

@@ -57,6 +57,33 @@ public sealed class AppBarHost : IDisposable
     /// pixels at the target monitor's DPI whenever the position is (re)computed.</summary>
     public int ThicknessDip { get; set; } = 340;
 
+    /// <summary>
+    /// 端と幅を変えて AppBar に反映する。UI スレッドで呼ぶ。端が変わるときは、登録と解除の直列化
+    /// （<see cref="Unregister"/> / <see cref="Register"/>、B-20）を使ってシェルに登録し直す。幅だけが変わるときは
+    /// 位置の再計算（ABM_QUERYPOS / ABM_SETPOS）だけで足りる。登録していなければ値を持つだけで、次の <see cref="Register"/> で使う。
+    /// </summary>
+    public void Reapply(AppBarEdge edge, int thicknessDip)
+    {
+        bool edgeChanged = Edge != edge;
+        Edge = edge;
+        ThicknessDip = thicknessDip;
+
+        if (!IsRegistered)
+        {
+            return;
+        }
+
+        if (edgeChanged)
+        {
+            Unregister();
+            Register();
+        }
+        else
+        {
+            UpdatePosition();
+        }
+    }
+
     public bool IsRegistered => Volatile.Read(ref _registration) is not null;
 
     /// <summary>

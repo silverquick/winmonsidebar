@@ -176,7 +176,7 @@ public sealed class SettingsDebounceTests
             SettingsStore.SetFilePathForTest(path);
             AppSettings loaded = SettingsStore.Load();
 
-            Assert.AreEqual(AppSettings.FixedThicknessDip, loaded.ThicknessDip);
+            Assert.AreEqual(AppSettings.DefaultThicknessDip, loaded.ThicknessDip);
             Assert.AreEqual("Right", loaded.Edge);
             Assert.AreEqual(AppSettings.MaxTopProcessCount, loaded.TopProcessCount);
             Assert.IsNotNull(loaded.ExpandedSections);

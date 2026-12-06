@@ -58,6 +58,9 @@ public class AppBarWindow : Window
         set => _appBarHost.ThicknessDip = value;
     }
 
+    /// <summary>端と幅を変えて AppBar に反映する（<see cref="AppBarHost.Reapply"/>）。UI スレッドで呼ぶ。</summary>
+    public void ReapplyDock(AppBarEdge edge, int thicknessDip) => _appBarHost.Reapply(edge, thicknessDip);
+
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
