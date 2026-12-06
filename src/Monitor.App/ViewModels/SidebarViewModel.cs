@@ -10,16 +10,36 @@ namespace Monitor.App.ViewModels;
 /// <summary>
 /// サイドバー全体の表示状態。セクションごとの表示は <see cref="SectionViewModel"/> の派生（B-09）が持ち、
 /// ここは最新のスナップショットを各セクションへ配ることと、取得不能の情報源の管理、ヘッダーの時刻を受け持つ。
-/// UI スレッドのタイマーから最新スナップショットだけを反映するため、UI が一時的に詰まっても古い更新が Dispatcher キューに蓄積しない。
+/// <para>
+/// 画面の更新は Hub の公開に合わせる（B-14）。履歴を進めた公開（fast レーン、1 秒ごと）のたびに、UI スレッドへの反映を
+/// 1 回だけ予約する。予約が済んでいる間（UI が追いついていない間）に届いた公開は合体させ、反映するときに最新のスナップショット
+/// だけを読むので、UI が一時的に詰まっても古い更新が Dispatcher のキューに溜まらない。ほかのレーン（2 秒ごとのプロセス、
+/// 5 秒ごとの温度・ボリューム）の値は合成済みの最新のスナップショットに入っているので、次の fast の公開で一緒に反映する
+/// （以前の 1 秒ごとのタイマーと同じく、画面の更新は 1 秒に 1 回）。時計のタイマーは見張りとして残し、公開が途切れたとき
+/// （起動直後・fast レーンの停止）だけ時計を進めて最新のスナップショットを反映する。
+/// </para>
 /// </summary>
 public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 {
+    /// <summary>公開が届いている間は鳴らない見張りの間隔。fast の公開の間隔（1 秒）の揺れより長くする。</summary>
+    private static readonly TimeSpan WatchdogInterval = TimeSpan.FromMilliseconds(1250);
+
+    /// <summary>公開が途切れている間に時計を進める間隔。</summary>
+    private static readonly TimeSpan StalledClockInterval = TimeSpan.FromSeconds(1);
+
     private readonly MetricsHub _hub;
     private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _clockTimer;
     private readonly SidebarContext _context;
+    private readonly Action _applyScheduledCallback;
+    private readonly Action<MetricsSnapshot> _snapshotAvailableHandler;
     private bool _disposed;
     private DateTimeOffset _lastAppliedSnapshotTimestamp = DateTimeOffset.UnixEpoch;
+    private int _applyPending;
+    private long _lastScheduledAppendCount;
+
+    /// <summary>スナップショットを反映したときに呼ぶ（テスト用）。</summary>
+    internal Action<MetricsSnapshot>? SnapshotAppliedForTest { get; set; }
 
     public SidebarViewModel(MetricsHub hub, Dispatcher dispatcher, AppSettings settings)
         : this(hub, dispatcher, settings, SettingsStore.SaveDebounced)
@@ -43,17 +63,18 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         Process = new ProcessSectionViewModel(_context, Math.Max(1, settings.TopProcessCount));
         _context.AvailabilityChanged = OnAvailabilityChanged;
 
+        _applyScheduledCallback = ApplyScheduled;
+        _snapshotAvailableHandler = OnSnapshotAvailable;
         _clockTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
-            Interval = TimeSpan.FromSeconds(1),
+            Interval = WatchdogInterval,
         };
-        _clockTimer.Tick += (_, _) =>
-        {
-            HeaderTime = DateTime.Now.ToString("HH:mm:ss");
-            ApplyLatestSnapshot();
-        };
+        _clockTimer.Tick += OnClockTimerTick;
         _clockTimer.Start();
         HeaderTime = DateTime.Now.ToString("HH:mm:ss");
+
+        // 最初の反映より先に購読する（間に入った公開も、予約した反映で拾う）。
+        _hub.SnapshotAvailable += _snapshotAvailableHandler;
 
         if (_hub.TryGetLatest(out MetricsSnapshot latest, out AlertDetails details))
         {
@@ -104,6 +125,51 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         {
             Apply(latest, details);
             _lastAppliedSnapshotTimestamp = latest.Timestamp;
+            SnapshotAppliedForTest?.Invoke(latest);
+        }
+    }
+
+    /// <summary>Hub の公開（バックグラウンドのスレッド。複数のレーンから並行して呼ばれうる）。履歴を進めた公開のときだけ、
+    /// UI スレッドへの反映を 1 回予約する。予約が済んでいれば何もしない（合体）。</summary>
+    private void OnSnapshotAvailable(MetricsSnapshot snapshot)
+    {
+        long appended = _hub.History.AppendCount;
+        if (Interlocked.Exchange(ref _lastScheduledAppendCount, appended) == appended)
+        {
+            return; // 履歴を進めない公開（プロセス・温度・ボリューム）は、次の fast の公開で一緒に反映する
+        }
+
+        if (Interlocked.Exchange(ref _applyPending, 1) == 0)
+        {
+            _dispatcher.BeginInvoke(DispatcherPriority.Background, _applyScheduledCallback);
+        }
+    }
+
+    /// <summary>予約した反映（UI スレッド）。先に予約を解くので、反映中に届いた公開は次の 1 回として予約される。</summary>
+    private void ApplyScheduled()
+    {
+        Volatile.Write(ref _applyPending, 0);
+        if (_disposed)
+        {
+            return;
+        }
+
+        HeaderTime = DateTime.Now.ToString("HH:mm:ss");
+        ApplyLatestSnapshot();
+
+        // 公開が届いている間は見張りを延ばし、鳴らさない。動作中のタイマーの Interval を設定すると、期限が今から数え直される
+        // （Stop/Start と違って確保しない。Stop/Start は 1 回 約 440 B）。
+        _clockTimer.Interval = WatchdogInterval;
+    }
+
+    /// <summary>時計のタイマー。公開が途切れたときだけ鳴り、時計を進めて最新のスナップショット（ほかのレーンの公開を含む）を反映する。</summary>
+    private void OnClockTimerTick(object? sender, EventArgs e)
+    {
+        HeaderTime = DateTime.Now.ToString("HH:mm:ss");
+        ApplyLatestSnapshot();
+        if (_clockTimer.Interval != StalledClockInterval)
+        {
+            _clockTimer.Interval = StalledClockInterval;
         }
     }
 
@@ -141,6 +207,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _disposed = true;
+        _hub.SnapshotAvailable -= _snapshotAvailableHandler;
         _clockTimer.Stop();
     }
 }
