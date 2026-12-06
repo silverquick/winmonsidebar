@@ -68,6 +68,8 @@ public sealed class MetricsHub : IAsyncDisposable
     private readonly object _snapshotLock = new();
     private readonly DiskBusyAlertTracker _diskAlertTracker;
     private readonly AlertSnapshotObserver? _alertObserver;
+    private readonly NetworkLinkAlertTracker _networkAlertTracker;
+    private readonly ProcessCpuAlertTracker _processAlertTracker;
     private readonly object _alertWriteGate = new();
     private readonly FailureTracker _alertObserverFailures;
     private TimeSpan _diskElapsedSinceSuccess;
@@ -93,6 +95,8 @@ public sealed class MetricsHub : IAsyncDisposable
     private readonly FailureTracker _thermalFailures;
     private readonly FailureTracker _volumeFailures;
     private readonly FailureTracker _diskAlertFailures;
+    private readonly FailureTracker _networkAlertFailures;
+    private readonly FailureTracker _processAlertFailures;
     private readonly FailureTracker _subscriberFailures;
     private readonly FailureTracker _fastLaneFailures;
     private readonly FailureTracker _processLaneFailures;
@@ -119,6 +123,8 @@ public sealed class MetricsHub : IAsyncDisposable
             distributionLog: options.Log is null ? null : message => LogSafe(message, null),
             thresholds: options.Thresholds);
         _alertObserver = options.AlertLog is null ? null : new AlertSnapshotObserver(options.Thresholds);
+        _networkAlertTracker = new NetworkLinkAlertTracker(options.Thresholds);
+        _processAlertTracker = new ProcessCpuAlertTracker(options.Thresholds);
         _cpu = cpu;
         _memory = memory;
         _disk = disk;
@@ -141,6 +147,8 @@ public sealed class MetricsHub : IAsyncDisposable
         _volumeFailures = new FailureTracker(ProviderLabel(volumes), log);
         _alertObserverFailures = new FailureTracker("警告遷移の記録", log);
         _diskAlertFailures = new FailureTracker("DiskBusyAlertTracker の更新", log);
+        _networkAlertFailures = new FailureTracker("NetworkLinkAlertTracker の更新", log);
+        _processAlertFailures = new FailureTracker("ProcessCpuAlertTracker の更新", log);
         _subscriberFailures = new FailureTracker("SnapshotAvailable 購読者", log);
         _fastLaneFailures = new FailureTracker("fast レーン", log);
         _processLaneFailures = new FailureTracker("process レーン", log);
@@ -225,6 +233,8 @@ public sealed class MetricsHub : IAsyncDisposable
                     MemorySnapshot memory = SampleSafe(_memory, _memoryFailures, elapsed, _lastMemory);
                     DiskSnapshot disk = SampleDisk(elapsed);
                     NetworkSnapshot network = SampleSafe(_network, _networkFailures, elapsed, _lastNetwork);
+                    // 取得成功時だけリンク切断の警告を更新する。失敗時は前回の装飾済みスナップショットを保持する（B-12）。
+                    if (!_networkFailures.HasFailures) network = UpdateNetworkAlertSafe(network, elapsed);
                     GpuSnapshot gpu = SampleSafe(_gpu, _gpuFailures, elapsed, _lastGpu);
 
                     Publish(cpu: cpu, memory: memory, disk: disk, network: network, gpu: gpu, appendHistory: true,
@@ -266,6 +276,38 @@ public sealed class MetricsHub : IAsyncDisposable
         return _lastSuccessfulDisk;
     }
 
+    /// <summary>リンク切断のトラッカー自身の失敗では、警告なしの生値で公開を続ける。</summary>
+    private NetworkSnapshot UpdateNetworkAlertSafe(NetworkSnapshot raw, TimeSpan elapsed)
+    {
+        try
+        {
+            NetworkSnapshot decorated = _networkAlertTracker.Update(raw, elapsed);
+            _networkAlertFailures.RecordSuccess();
+            return decorated;
+        }
+        catch (Exception ex)
+        {
+            _networkAlertFailures.RecordFailure(ex);
+            return raw;
+        }
+    }
+
+    /// <summary>CPU 張り付きのトラッカー自身の失敗では、警告なしの生値で公開を続ける。</summary>
+    private ProcessSnapshot UpdateProcessAlertSafe(ProcessSnapshot raw, TimeSpan elapsed)
+    {
+        try
+        {
+            ProcessSnapshot decorated = _processAlertTracker.Update(raw, elapsed);
+            _processAlertFailures.RecordSuccess();
+            return decorated;
+        }
+        catch (Exception ex)
+        {
+            _processAlertFailures.RecordFailure(ex);
+            return raw;
+        }
+    }
+
     /// <summary>警告トラッカー自身の失敗では、警告なしの生値で公開を続ける。</summary>
     private DiskSnapshot UpdateDiskAlertsSafe(DiskSnapshot rawDisk, TimeSpan elapsed, TimeSpan measuredInterval)
     {
@@ -296,8 +338,14 @@ public sealed class MetricsHub : IAsyncDisposable
 
                 TimeSpan elapsed = stopwatch.Elapsed;
                 stopwatch.Restart();
-                bool enabled = Volatile.Read(ref _processSamplingEnabled) != 0;
-                if (enabled) last = SampleSafe(_processes, _processFailures, elapsed, last);
+                // 折りたたんだ間は計測を止めるが、CPU 張り付きの警告（B-12）は見出しに出すため、警告が有効なら折りたたんでも計測する。
+                bool enabled = Volatile.Read(ref _processSamplingEnabled) != 0 || _options.Thresholds.ProcessCpuAlertEnabled;
+                if (enabled)
+                {
+                    last = SampleSafe(_processes, _processFailures, elapsed, last);
+                    if (!_processFailures.HasFailures) last = UpdateProcessAlertSafe(last, elapsed);
+                }
+
                 Publish(processes: enabled ? last : ProcessSnapshot.Empty, updatedSources: MetricSources.Processes, unavailableSources: Unavailable(_processFailures, MetricSources.Processes));
                 _processLaneFailures.RecordSuccess();
             }

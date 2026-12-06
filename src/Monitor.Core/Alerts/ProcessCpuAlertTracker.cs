@@ -1,0 +1,147 @@
+using System.Runtime.InteropServices;
+using Monitor.Core.Models;
+
+namespace Monitor.Core.Alerts;
+
+/// <summary>
+/// 1 つのプロセスが CPU を張り付かせ続ける状態（B-12）を判定するステートフル部品。Hub のプロセスのレーンが、取得できた
+/// サンプルごとに <see cref="Update"/> を呼び、結果を <see cref="ProcessSnapshot.Alert"/> に付けて返す。
+/// 判定: プロセスの CPU 使用率を 1 コア分を 100 とした値（全体の % × 論理プロセッサ数）に直し、
+/// <see cref="AlertThresholdSet.ProcessCpuCorePercent"/> 以上が <see cref="AlertThresholdSet.ProcessCpuDuration"/> 続いたら注意。
+/// 基準を 1 コア分にした理由は <see cref="AlertThresholds.ProcessCpuCorePercent"/> のコメントを参照。
+/// 発報したあとは、閾値の <see cref="AlertThresholds.ProcessCpuReleaseRatio"/> を下回るまで維持する（境界でのちらつき防止）。
+/// プロセスは PID と名前の組で区別する（PID の再利用で別のプロセスの継続時間を引き継がない）。
+/// 追跡するのは、プロバイダが返す上位のプロセスの中で閾値以上のものだけ。固定の容量のリストを使い回し、
+/// 張り付いたプロセスが現れたとき以外は確保しない。スレッドセーフではない（プロセスのレーンから 1 つのスレッドでだけ呼ぶ）。
+/// </summary>
+public sealed class ProcessCpuAlertTracker
+{
+    public static readonly TimeSpan DefaultMaxSampleGap = TimeSpan.FromSeconds(10);
+
+    private struct Entry
+    {
+        public int Pid;
+        public string Name;
+        public TimeSpan Sustained;
+        public double LastCorePercent;
+        public bool Seen;
+    }
+
+    private readonly bool _enabled;
+    private readonly double _threshold;
+    private readonly double _release;
+    private readonly TimeSpan _duration;
+    private readonly int _logicalProcessors;
+    private readonly TimeSpan _maxSampleGap;
+    private readonly List<Entry> _entries = new();
+
+    /// <param name="logicalProcessors">論理プロセッサ数（既定は <see cref="Environment.ProcessorCount"/>）。
+    /// <see cref="ProcessInfo.CpuPercent"/> は全体を 100 とした値なので、この数を掛けて 1 コア分を 100 とした値に直す。</param>
+    public ProcessCpuAlertTracker(AlertThresholdSet? thresholds = null, int? logicalProcessors = null, TimeSpan? maxSampleGap = null)
+    {
+        AlertThresholdSet t = thresholds ?? AlertThresholdSet.Default;
+        _enabled = t.ProcessCpuAlertEnabled;
+        _threshold = t.ProcessCpuCorePercent;
+        _release = _threshold * AlertThresholds.ProcessCpuReleaseRatio;
+        _duration = t.ProcessCpuDuration;
+        _logicalProcessors = Math.Max(1, logicalProcessors ?? Environment.ProcessorCount);
+        _maxSampleGap = maxSampleGap ?? DefaultMaxSampleGap;
+    }
+
+    /// <param name="snapshot">取得できたプロセスのスナップショット（CPU 使用率の降順の上位）。</param>
+    /// <param name="elapsed">前回のサンプルからの経過時間。</param>
+    public ProcessSnapshot Update(ProcessSnapshot snapshot, TimeSpan elapsed)
+    {
+        if (!_enabled)
+        {
+            return snapshot;
+        }
+
+        if (elapsed <= TimeSpan.Zero || elapsed > _maxSampleGap)
+        {
+            // 長い空白（スリープ復帰など）をまたいだ継続は数えない。
+            _entries.Clear();
+            return snapshot;
+        }
+
+        Span<Entry> entries = CollectionsMarshal.AsSpan(_entries);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            entries[i].Seen = false;
+        }
+
+        IReadOnlyList<ProcessInfo> processes = snapshot.Processes;
+        for (int i = 0; i < processes.Count; i++)
+        {
+            ProcessInfo p = processes[i];
+            double corePercent = p.CpuPercent * _logicalProcessors;
+            if (corePercent < _release)
+            {
+                continue;
+            }
+
+            int index = Find(p);
+            if (index >= 0)
+            {
+                ref Entry entry = ref CollectionsMarshal.AsSpan(_entries)[index];
+                if (corePercent >= _threshold)
+                {
+                    entry.Sustained += elapsed;
+                }
+                else if (entry.Sustained < _duration)
+                {
+                    // 閾値を下回った。まだ発報していなければ、継続は途切れた（下の掃除で捨てる）。発報後は維持する。
+                    continue;
+                }
+
+                entry.LastCorePercent = corePercent;
+                entry.Seen = true;
+            }
+            else if (corePercent >= _threshold)
+            {
+                // 新しく閾値以上になった。この間隔の計測値が閾値以上だったので、継続はこの間隔から数える。
+                _entries.Add(new Entry { Pid = p.Pid, Name = p.Name, Sustained = elapsed, LastCorePercent = corePercent, Seen = true });
+            }
+        }
+
+        // 見えなくなった（閾値の維持の下限を下回った・上位から外れた・終了した）プロセスを捨てる。
+        for (int i = _entries.Count - 1; i >= 0; i--)
+        {
+            if (!_entries[i].Seen)
+            {
+                _entries.RemoveAt(i);
+            }
+        }
+
+        int worst = -1;
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (_entries[i].Sustained >= _duration && (worst < 0 || _entries[i].Sustained > _entries[worst].Sustained))
+            {
+                worst = i;
+            }
+        }
+
+        if (worst < 0)
+        {
+            return snapshot;
+        }
+
+        Entry w = _entries[worst];
+        return snapshot with { Alert = new ProcessAlert(AlertLevel.Caution, w.Pid, w.Name, w.LastCorePercent) };
+    }
+
+    private int Find(ProcessInfo p)
+    {
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            Entry e = _entries[i];
+            if (e.Pid == p.Pid && string.Equals(e.Name, p.Name, StringComparison.Ordinal))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+}

@@ -106,7 +106,8 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         _isProcessExpanded = GetExpanded("process");
         _hub.SetProcessSamplingEnabled(_isProcessExpanded);
 
-        ProcessSummary = string.Create(CultureInfo.InvariantCulture, $"上位 {_topProcessCount} 件");
+        _defaultProcessSummary = string.Create(CultureInfo.InvariantCulture, $"上位 {_topProcessCount} 件");
+        ProcessSummary = _defaultProcessSummary;
 
         _clockTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
@@ -365,11 +366,32 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private string _networkSummary = string.Empty;
     public string NetworkSummary { get => _networkSummary; private set => SetProperty(ref _networkSummary, value); }
 
+    // ネットワークのリンク切断の警告（B-12）。セクション見出し用。パルスの抑止は B-29 と同じ規則（取得不能の間と復帰の最初の更新）。
+    private AlertLevel _networkAlertLevel;
+    public AlertLevel NetworkAlertLevel { get => _networkAlertLevel; private set => SetProperty(ref _networkAlertLevel, value); }
+
+    private bool _networkPulseSuppressed;
+    private bool _networkWasUnavailable = true; // 最初の更新は、すでにある警告を初めて見るだけなので発報としない
+    public bool NetworkPulseSuppressed { get => _networkPulseSuppressed; private set => SetProperty(ref _networkPulseSuppressed, value); }
+
     private string _thermalSummary = string.Empty;
     public string ThermalSummary { get => _thermalSummary; private set => SetProperty(ref _thermalSummary, value); }
 
     private string _processSummary = string.Empty;
     public string ProcessSummary { get => _processSummary; private set => SetProperty(ref _processSummary, value); }
+
+    // プロセスの CPU 張り付きの警告（B-12）。セクション見出し用。
+    private AlertLevel _processAlertLevel;
+    public AlertLevel ProcessAlertLevel { get => _processAlertLevel; private set => SetProperty(ref _processAlertLevel, value); }
+
+    private bool _processPulseSuppressed;
+    private bool _processWasUnavailable = true; // 最初の更新は、すでにある警告を初めて見るだけなので発報としない
+    public bool ProcessPulseSuppressed { get => _processPulseSuppressed; private set => SetProperty(ref _processPulseSuppressed, value); }
+
+    // 通常の要約（"上位 N 件"）と、警告中の要約に使っているプロセス。警告の対象が変わったときだけ文字列を作る。
+    private readonly string _defaultProcessSummary;
+    private int _processAlertSummaryPid = -1;
+    private string? _processAlertSummaryName;
 
     // ----- CPU -----
     private string _cpuModelText = string.Empty;
@@ -694,7 +716,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         if ((changed & MetricSources.Thermal) != 0) _lastThermal = null;
         if ((changed & MetricSources.Processes) != 0) _lastProcesses = null;
         if ((changed & MetricSources.Processes) != 0)
-            ProcessSummary = IsUnavailable(MetricSources.Processes) ? "—" : string.Create(CultureInfo.InvariantCulture, $"上位 {_topProcessCount} 件");
+        {
+            ProcessSummary = IsUnavailable(MetricSources.Processes) ? "—" : _defaultProcessSummary;
+            _processAlertSummaryPid = -1;
+            _processAlertSummaryName = null;
+        }
     }
 
     private void Apply(MetricsSnapshot s)
@@ -705,6 +731,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         ApplyMemory(s.Memory);
         ApplyStorage(s.Disk, s.Volumes, s.Thermal);
         ApplyNetwork(s.Network);
+        ApplyProcessAlert(s.Processes.Alert);
 
         // モジュール、ページファイル、温度、プロセスは低頻度プロバイダが返す同じリスト/インスタンスを
         // fast tick にそのまま載せている。参照が変わった時だけ行 VM を作り直す。
@@ -1552,8 +1579,45 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         return numberText + ShortRateUnits[unitIndex];
     }
 
+    private const string NetworkLinkDownSummary = "リンク切断";
+
+    /// <summary>プロセスの CPU 張り付きの警告を見出しに反映する（折りたたみ中も更新）。要約は警告の対象のプロセスに替える。</summary>
+    private void ApplyProcessAlert(ProcessAlert alert)
+    {
+        bool unavailable = IsUnavailable(MetricSources.Processes);
+        ProcessPulseSuppressed = NextPulseSuppressed(unavailable, ref _processWasUnavailable);
+        if (unavailable)
+        {
+            // 要約の "—" は UpdateAvailability が出す。
+            ProcessAlertLevel = AlertLevel.None;
+            return;
+        }
+
+        ProcessAlertLevel = alert.Level;
+        if (alert.Level == AlertLevel.None)
+        {
+            if (_processAlertSummaryPid >= 0)
+            {
+                _processAlertSummaryPid = -1;
+                _processAlertSummaryName = null;
+                ProcessSummary = _defaultProcessSummary;
+            }
+
+            return;
+        }
+
+        if (_processAlertSummaryPid != alert.Pid || !string.Equals(_processAlertSummaryName, alert.Name, StringComparison.Ordinal))
+        {
+            _processAlertSummaryPid = alert.Pid;
+            _processAlertSummaryName = alert.Name;
+            ProcessSummary = string.Create(CultureInfo.InvariantCulture, $"{alert.Name} が CPU を占有");
+        }
+    }
+
     private void ApplyNetwork(NetworkSnapshot network)
     {
+        NetworkPulseSuppressed = NextPulseSuppressed(IsUnavailable(MetricSources.Network), ref _networkWasUnavailable);
+        NetworkAlertLevel = IsUnavailable(MetricSources.Network) ? AlertLevel.None : network.LinkAlertLevel;
         if (IsUnavailable(MetricSources.Network))
         {
             NetworkSummary = NetworkAllSummary = NetworkNicName = NetworkDownText = NetworkUpText = "—";
@@ -1565,7 +1629,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
         string downText = TextInterner.Concat("↓ ", ByteFormatter.Bits(network.TotalReceiveBytesPerSec));
         string upText = TextInterner.Concat("↑ ", ByteFormatter.Bits(network.TotalSendBytesPerSec));
-        NetworkSummary = TextInterner.Concat(downText, " ", upText);
+        NetworkSummary = network.LinkAlertLevel != AlertLevel.None
+            ? NetworkLinkDownSummary
+            : TextInterner.Concat(downText, " ", upText);
 
         if (!IsNetworkExpanded)
         {

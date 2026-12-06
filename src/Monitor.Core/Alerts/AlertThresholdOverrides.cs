@@ -69,6 +69,30 @@ public sealed class DiskMediaOverride
     public double? BusyRecoverySeconds { get; set; }
 }
 
+/// <summary>プロセスの CPU 張り付き警告（B-12）。</summary>
+public sealed class ProcessCpuOverride
+{
+    /// <summary>false にすると警告しない（折りたたんだ間のプロセスの計測も止まる）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Enabled { get; set; }
+
+    /// <summary>1 コア分を 100 とした CPU 使用率（%）。これ以上が <see cref="Seconds"/> 続いたら注意。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CorePercent { get; set; }
+
+    /// <summary>注意になるまでに <see cref="CorePercent"/> 以上が続く時間（秒）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Seconds { get; set; }
+}
+
+/// <summary>ネットワークのリンク切断警告（B-12）。</summary>
+public sealed class NetworkLinkOverride
+{
+    /// <summary>false にすると警告しない。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Enabled { get; set; }
+}
+
 /// <summary>settings.json の警告閾値の上書き。省略した項目は既定値。</summary>
 public sealed class AlertThresholdOverrides
 {
@@ -111,4 +135,12 @@ public sealed class AlertThresholdOverrides
     /// <summary>NVMe の閾値。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DiskMediaOverride? Nvme { get; set; }
+
+    /// <summary>プロセスの CPU 張り付き警告。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessCpuOverride? ProcessCpu { get; set; }
+
+    /// <summary>ネットワークのリンク切断警告。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NetworkLinkOverride? NetworkLink { get; set; }
 }

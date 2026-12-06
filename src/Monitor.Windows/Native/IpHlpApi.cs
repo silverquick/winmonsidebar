@@ -101,6 +101,10 @@ public unsafe struct MIB_IF_ROW2
         return span.SequenceEqual(value);
     }
 
+    /// <summary>InterfaceAndOperStatusFlags の bit0 (0x01)。立っていれば物理（ハードウェア）のインターフェース。
+    /// Hyper-V の仮想スイッチなどソフトウェアだけのインターフェースでは立たない。</summary>
+    public readonly bool IsHardwareInterface => (InterfaceAndOperStatusFlags & 0x01) != 0;
+
     /// <summary>InterfaceAndOperStatusFlags の bit1 (0x02)。立っていれば WFP 等のフィルタ用疑似 IF。</summary>
     public readonly bool IsFilterInterface => (InterfaceAndOperStatusFlags & 0x02) != 0;
 }
@@ -109,6 +113,8 @@ public static partial class IpHlpApi
 {
     public const int IfOperStatusUp = 1;
     public const int IF_TYPE_SOFTWARE_LOOPBACK = 24;
+    public const uint IF_TYPE_ETHERNET_CSMACD = 6;
+    public const uint IF_TYPE_IEEE80211 = 71;
 
     [LibraryImport("iphlpapi.dll")]
     private static partial uint GetIfTable2(out IntPtr table);

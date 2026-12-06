@@ -24,7 +24,35 @@ public sealed class NetworkProvider : IMetricProvider<NetworkSnapshot>
     private readonly List<NetworkInterfaceSnapshot> _interfacesBuffer = new();
     private readonly Dictionary<ulong, NicText> _nicTextCache = new();
 
-    private readonly record struct NicText(string Alias, string Description);
+    private readonly record struct NicText(string Alias, string Description, bool IsPhysical);
+
+    // 説明にこれらを含むアダプターは、ハードウェアのフラグが立っていても仮想として扱う（VM・VPN・トンネルなど）。
+    // 仮想スイッチ類は「ハードウェアのインターフェース」のフラグで落ちるが、フラグを立てて見える仮想のドライバーがあるため。
+    private static readonly string[] VirtualAdapterHints =
+    {
+        "virtual", "hyper-v", "vmware", "virtualbox", "vethernet", "tap-", "wintun", "wireguard",
+        "tailscale", "zerotier", "vpn", "loopback", "pseudo",
+    };
+
+    /// <summary>リンク切断の警告（B-12）の対象になる物理のアダプターか。有線 LAN（Ethernet）か Wi-Fi で、
+    /// ハードウェアのインターフェースのフラグが立ち、説明が仮想のアダプターを示していないもの。</summary>
+    internal static bool IsPhysicalAdapter(uint type, bool isHardwareInterface, string description)
+    {
+        if (!isHardwareInterface || (type != IpHlpApi.IF_TYPE_ETHERNET_CSMACD && type != IpHlpApi.IF_TYPE_IEEE80211))
+        {
+            return false;
+        }
+
+        foreach (string hint in VirtualAdapterHints)
+        {
+            if (description.Contains(hint, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     public string Name => "Network";
 
@@ -110,9 +138,12 @@ public sealed class NetworkProvider : IMetricProvider<NetworkSnapshot>
                 string description = hasCachedText && row.DescriptionEquals(cachedText.Description)
                     ? cachedText.Description
                     : row.GetDescription();
+                bool isPhysical = hasCachedText && ReferenceEquals(alias, cachedText.Alias) && ReferenceEquals(description, cachedText.Description)
+                    ? cachedText.IsPhysical
+                    : IsPhysicalAdapter(row.Type, row.IsHardwareInterface, description);
                 if (!hasCachedText || !ReferenceEquals(alias, cachedText.Alias) || !ReferenceEquals(description, cachedText.Description))
                 {
-                    _nicTextCache[row.InterfaceLuid] = new NicText(alias, description);
+                    _nicTextCache[row.InterfaceLuid] = new NicText(alias, description, isPhysical);
                 }
 
                 _seenLuidsBuffer.Add(row.InterfaceLuid);
@@ -148,7 +179,8 @@ public sealed class NetworkProvider : IMetricProvider<NetworkSnapshot>
                     LinkSpeedBitsPerSec: linkSpeed,
                     ReceiveBytesPerSec: receiveBytesPerSec,
                     SendBytesPerSec: sendBytesPerSec,
-                    IsUp: true));
+                    IsUp: true,
+                    IsPhysical: isPhysical));
             }
 
             // フィルタで除外されなくなった (抜けた) インターフェースの前回値は捨てておく。

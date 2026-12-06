@@ -58,6 +58,9 @@ public sealed class AlertThresholdSet
     private const double MinSeconds = 1.0;
     private const double MaxSeconds = 3600.0;
     private const double MaxTemperatureMarginC = 100.0;
+    private const double MinProcessCorePercent = 10.0;
+    private const double MaxProcessCorePercent = 6400.0;
+    private const double MinProcessSeconds = 5.0;
 
     private readonly DiskMediaThresholds _hdd;
     private readonly DiskMediaThresholds _ssd;
@@ -99,6 +102,12 @@ public sealed class AlertThresholdSet
         DiskTempCriticalFallbackMarginC = Pick(
             o?.DiskTemperatureCriticalMargin, AlertThresholds.DiskTempCriticalFallbackMarginC, 0, MaxTemperatureMarginC);
 
+        ProcessCpuAlertEnabled = o?.ProcessCpu?.Enabled ?? true;
+        ProcessCpuCorePercent = Pick(o?.ProcessCpu?.CorePercent, AlertThresholds.ProcessCpuCorePercent, MinProcessCorePercent, MaxProcessCorePercent);
+        ProcessCpuDuration = TimeSpan.FromSeconds(Pick(
+            o?.ProcessCpu?.Seconds, AlertThresholds.ProcessCpuDuration.TotalSeconds, MinProcessSeconds, MaxSeconds));
+        NetworkLinkAlertEnabled = o?.NetworkLink?.Enabled ?? true;
+
         _hdd = ResolveMedia(o?.Hdd, AlertThresholds.DiskTempDefaultHddCautionC, AlertThresholds.DiskTempDefaultHddCriticalC);
         _ssd = ResolveMedia(o?.Ssd, AlertThresholds.DiskTempDefaultSsdCautionC, AlertThresholds.DiskTempDefaultSsdCriticalC);
         // NVMe の既定値は SSD と同じ（実機に NVMe 専用の基準値が無いため。値を分けたい利用者が上書きできる）。
@@ -131,6 +140,19 @@ public sealed class AlertThresholdSet
     public double GpuHotspotTempCriticalC { get; }
     public double MotherboardTempCautionC { get; }
     public double DiskTempCriticalFallbackMarginC { get; }
+
+    // プロセスの CPU 張り付き（B-12）
+    /// <summary>false なら警告せず、折りたたんだ間のプロセス計測も止める（従来どおり）。</summary>
+    public bool ProcessCpuAlertEnabled { get; }
+
+    /// <summary>1 コア分を 100 とした CPU 使用率（%）。</summary>
+    public double ProcessCpuCorePercent { get; }
+
+    /// <summary>この使用率以上が続いたら注意にする時間。</summary>
+    public TimeSpan ProcessCpuDuration { get; }
+
+    // ネットワークのリンク切断（B-12）
+    public bool NetworkLinkAlertEnabled { get; }
 
     /// <summary>媒体ごとの閾値。</summary>
     public DiskMediaThresholds ForMedia(DiskMedia media) => media switch

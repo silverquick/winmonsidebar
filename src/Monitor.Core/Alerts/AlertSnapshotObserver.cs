@@ -30,6 +30,8 @@ public sealed class AlertSnapshotObserver
             ObserveMemory(snapshot);
             ObserveThermal(snapshot);
             ObserveStorage(snapshot);
+            ObserveNetwork(snapshot);
+            ObserveProcess(snapshot);
             return _lines.Count == 0 ? null : _lines.ToArray();
         }
     }
@@ -108,6 +110,32 @@ public sealed class AlertSnapshotObserver
             cpuHot
                 ? new AlertCause(AlertCauseKind.CoolingFaultCpu, 0, null, cpu!.Value)
                 : new AlertCause(AlertCauseKind.CoolingFaultMotherboard, 0, null, board ?? double.NaN)));
+    }
+
+    private void ObserveNetwork(MetricsSnapshot s)
+    {
+        if (IsUnavailable(s, MetricSources.Network))
+        {
+            return;
+        }
+
+        // リンク切断の判定は Hub のサンプルごとに NetworkLinkAlertTracker が付けたレベルを使う（状態を持つため、ここでは再判定しない）。
+        Add(_log.Update(
+            AlertSection.Network, s.Network.LinkAlertLevel, true,
+            new AlertCause(AlertCauseKind.NetworkLinkDown, 0, s.Network.LinkLostName, double.NaN)));
+    }
+
+    private void ObserveProcess(MetricsSnapshot s)
+    {
+        if (IsUnavailable(s, MetricSources.Processes))
+        {
+            return;
+        }
+
+        ProcessAlert alert = s.Processes.Alert;
+        Add(_log.Update(
+            AlertSection.Process, alert.Level, true,
+            new AlertCause(AlertCauseKind.ProcessCpu, alert.Pid, alert.Name, alert.CorePercent)));
     }
 
     private void ObserveStorage(MetricsSnapshot s)

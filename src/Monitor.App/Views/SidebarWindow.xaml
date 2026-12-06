@@ -437,6 +437,7 @@
             <!-- ネットワーク -->
             <controls:SectionExpander SectionKey="network" SectionTitle="ネットワーク" AccentBrush="{StaticResource NetAccentBrush}"
                                        SectionSummary="{Binding NetworkSummary}" IsExpanded="{Binding IsNetworkExpanded}"
+                                       controls:AlertPulse.IsSuppressed="{Binding NetworkPulseSuppressed}" AlertLevel="{Binding NetworkAlertLevel}"
                                        Margin="12,0,12,0">
                 <StackPanel>
                     <TextBlock Text="{Binding NetworkNicName}" Style="{StaticResource SubTextStyle}" Margin="0,0,0,2"
@@ -561,6 +562,7 @@
             <!-- プロセス -->
             <controls:SectionExpander SectionKey="process" SectionTitle="プロセス" AccentBrush="{StaticResource CpuAccentBrush}"
                                        SectionSummary="{Binding ProcessSummary}" IsExpanded="{Binding IsProcessExpanded}"
+                                       controls:AlertPulse.IsSuppressed="{Binding ProcessPulseSuppressed}" AlertLevel="{Binding ProcessAlertLevel}"
                                        Margin="12,0,12,6">
                 <StackPanel>
                     <Grid Margin="0,0,0,2">

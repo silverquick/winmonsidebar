@@ -11,6 +11,8 @@ public enum AlertSection
     Memory,
     Storage,
     Thermal,
+    Network,
+    Process,
 }
 
 /// <summary>セクションのレベルを決めている項目の種別。</summary>
@@ -27,6 +29,8 @@ public enum AlertCauseKind
     DiskBusy,
     VolumeCapacity,
     NetworkDrive,
+    NetworkLinkDown,
+    ProcessCpu,
 }
 
 /// <summary>セクションの最高レベルを出している項目。確保しない値型で、名前は既存の文字列（型番・ドライブ文字）を指すだけ。
@@ -40,8 +44,9 @@ public readonly record struct AlertCause(AlertCauseKind Kind, int Number, string
 /// </summary>
 public sealed class AlertTransitionLog
 {
-    private readonly AlertLevel[] _levels = new AlertLevel[5];
-    private readonly AlertCause[] _lastCauses = new AlertCause[5];
+    private const int SectionCount = 7;
+    private readonly AlertLevel[] _levels = new AlertLevel[SectionCount];
+    private readonly AlertCause[] _lastCauses = new AlertCause[SectionCount];
 
     public AlertLevel LevelOf(AlertSection section) => _levels[(int)section];
 
@@ -88,6 +93,8 @@ public sealed class AlertTransitionLog
             AlertSection.Gpu => "GPU",
             AlertSection.Memory => "Memory",
             AlertSection.Storage => "Storage",
+            AlertSection.Network => "Network",
+            AlertSection.Process => "Process",
             _ => "Thermal",
         };
         return string.Create(
@@ -110,6 +117,8 @@ public sealed class AlertTransitionLog
             AlertCauseKind.DiskBusy => string.Create(CultureInfo.InvariantCulture, $"disk #{cause.Number} busy ({cause.Name}) {value}%"),
             AlertCauseKind.VolumeCapacity => $"volume {cause.Name} capacity {value}%",
             AlertCauseKind.NetworkDrive => $"network drive {cause.Name} disconnected",
+            AlertCauseKind.NetworkLinkDown => $"network link down (last in use: {cause.Name ?? "n/a"})",
+            AlertCauseKind.ProcessCpu => string.Create(CultureInfo.InvariantCulture, $"process {cause.Name} (pid {cause.Number}) sustained CPU {value}% of one core"),
             _ => "n/a",
         };
     }

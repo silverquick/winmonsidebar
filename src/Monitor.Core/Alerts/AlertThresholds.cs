@@ -68,4 +68,23 @@ public static class AlertThresholds
 
     public const double DiskBusyRecoveryPercent = 85.0;
     public static readonly TimeSpan DiskBusyRecoveryDuration = TimeSpan.FromSeconds(15);
+
+    // ===== 観測警告: プロセスの CPU 張り付き（B-12） =====
+    // 1 つのプロセスが 1 コア分（100%）近くを使い続けたら、プロセスのセクションを注意にする。
+    // 基準を「CPU 全体の 90%」ではなく「1 コア分」にした理由: 暴走（無限ループ）したプロセスは通常 1 スレッドだけが
+    // 1 コアを使い切り、全体では論理プロセッサ数の分の 1（16 スレッドで約 6%）にしかならない。全体の 90% を基準にすると
+    // この典型的な張り付きを見逃す。逆に、1 コア分を超えて並列に使う負荷（ビルド・エンコード）も 1 コア分の基準を超えるので、
+    // 全体 90% 以上は 1 コア分以上に含まれる（論理プロセッサ 2 つ以上のとき）。危険は設けない（高い CPU 使用は異常と断定できない）。
+    // 値は「1 コア分を 100 とした %」で、既定は 95。カーネルの CPU 時間は約 15.6ms 刻みで、2 秒間隔の計測では張り付いた
+    // スレッドでも 99% 前後に揺れるため、100 ちょうどにすると継続が途切れる。その誤差の余裕として 5% を見込む。
+    // 継続は 30 秒（1 つのスパイクや短いビルドで鳴らさない）。発報後は、閾値の 80% を下回るまで維持する（境界でのちらつき防止）。
+    public const double ProcessCpuCorePercent = 95.0;
+    public static readonly TimeSpan ProcessCpuDuration = TimeSpan.FromSeconds(30);
+    public const double ProcessCpuReleaseRatio = 0.8;
+
+    // ===== 障害: ネットワークのリンク切断（B-12） =====
+    // 使っていた物理アダプターがすべて落ちたら注意にする。レベルは注意だけ（危険は設けない）: 抜線・機内モード・
+    // スリープ復帰などの意図した切断と区別できず、ネットワークドライブの切断（障害・注意）と同じ扱いにそろえるため。
+    // 一瞬の切れ（ローミング）では鳴らさないよう、連続したこのサンプル数だけ落ちていたら発報する（1 秒間隔で 3 秒）。
+    public const int NetworkLinkDownSamples = 3;
 }
