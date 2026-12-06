@@ -14,7 +14,6 @@
     <shell:AppBarWindow.ContextMenu>
         <ContextMenu Opened="OnContextMenuOpened">
             <MenuItem Header="最前面表示" Click="OnTopmostMenuItemClick" IsCheckable="True" IsChecked="True" />
-            <MenuItem x:Name="RestartAsAdminMenuItem" Header="管理者で再起動" Click="OnRestartAsAdminMenuItemClick" />
             <MenuItem x:Name="WidthMenuItem" Header="幅">
                 <MenuItem Header="340 px" Tag="340" Click="OnWidthMenuItemClick" />
                 <MenuItem Header="380 px" Tag="380" Click="OnWidthMenuItemClick" />

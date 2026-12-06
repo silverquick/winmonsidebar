@@ -20,8 +20,8 @@ internal enum SingleInstanceResult
 /// 単一インスタンスのミューテックス。<see cref="UnauthorizedAccessException"/>（昇格したインスタンスが作った
 /// ミューテックスを通常の権限から開けない場合など、B-31）は「別のインスタンスが既にある」とみなす。
 /// どちらの権限が先に起動していても 2 つ目は起動しない。
-/// 将来の権限分離で昇格起動するセンサーのホスト（<c>--sensor-host</c>）は、呼び出し側が <see cref="Acquire"/> を
-/// 呼ばないことで判定の対象外にできる（<see cref="IsExempt"/>）。
+/// 権限分離（B-19）で昇格して起動するセンサー ホスト（<c>--sensor-host</c>）は、判定の対象外（<see cref="IsExempt"/>）。
+/// <c>Program.Main</c> が同じ判定でホストへ分岐するので、UI の起動処理には来ない。
 /// </summary>
 internal sealed class SingleInstanceGuard : IDisposable
 {
@@ -58,7 +58,7 @@ internal sealed class SingleInstanceGuard : IDisposable
     }
 
     /// <summary>
-    /// ミューテックスを取得する。<paramref name="wait"/> は「管理者で再起動」で旧プロセスの終了を待つ上限。
+    /// ミューテックスを取得する。<paramref name="wait"/> は、「終了」の直後に起動し直したときに旧プロセスの終了を待つ上限。
     /// <paramref name="create"/> は既定で <c>new Mutex(false, name)</c>（テストでアクセス拒否などを注入する）。
     /// </summary>
     public static SingleInstanceGuard Acquire(string name, TimeSpan wait, Func<string, Mutex>? create = null, TimeSpan? deniedRetryInterval = null)

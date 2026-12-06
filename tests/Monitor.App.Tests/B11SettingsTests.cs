@@ -454,7 +454,7 @@ public sealed class B11SettingsTests
             settings.ExpandedSections[key] = true;
         }
 
-        var window = new SidebarWindow(hub, settings, isElevated: true, sensorHost: null);
+        var window = new SidebarWindow(hub, settings, sensorHost: null);
         try
         {
             var content = (ScrollViewer)window.Content;
@@ -514,7 +514,7 @@ public sealed class B11SettingsTests
                 hiddenSettings.ExpandedSections[key] = true;
             }
 
-            var hiddenWindow = new SidebarWindow(hub, hiddenSettings, isElevated: true, sensorHost: null);
+            var hiddenWindow = new SidebarWindow(hub, hiddenSettings, sensorHost: null);
             try
             {
                 var hiddenContent = (ScrollViewer)hiddenWindow.Content;

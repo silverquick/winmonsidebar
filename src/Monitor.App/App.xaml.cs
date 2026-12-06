@@ -25,8 +25,8 @@ public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Global\WinMonSidebar_SingleInstance";
 
-    /// <summary>単一インスタンスのミューテックスを待つ時間。「管理者で再起動」では旧プロセスの終了
-    /// （Hub 2 秒 + 設定 2 秒 + ログ 1 秒が上限）より長くする。</summary>
+    /// <summary>単一インスタンスのミューテックスを待つ時間。「終了」の直後に起動し直したとき（<c>out\</c> の差し替えなど）に、
+    /// 旧プロセスの終了（Hub 2 秒 + 設定 2 秒 + 設定 2 秒 + ログ 1 秒が上限）を待てる長さにする。</summary>
     private static readonly TimeSpan MutexWait = TimeSpan.FromSeconds(15);
 
     /// <summary>終了時に設定の書き出しを待つ上限。</summary>
@@ -55,21 +55,16 @@ public partial class App : Application
 
         // AppBar が二重登録されると作業領域が二重に削られるため、多重起動は許さない。
         //
-        // ただし単純に「取れなければ即終了」にすると「管理者で再起動」が競合で失敗する。
-        // 旧インスタンスは Process.Start(runas) の直後に Shutdown() するが、昇格した新プロセスの
-        // .NET/WPF 起動には 1 秒近くかかる一方、Process.Start はプロセス生成時点で戻るため、
-        // 新旧どちらが先にミューテックスへ到達するかはタイミング次第になる。新プロセスが先に
-        // 見に行くと「既に起動中」と判断して即終了し、その後で旧プロセスも終了するので、
-        // 「UAC を承認したのにアプリが消える（または昇格しないまま残る）」という結果になる。
-        // そこで旧プロセスの終了の上限（Hub 2 秒 + 設定 2 秒 + ログ 1 秒）より長く待ってから諦める。真の多重起動ではこの待ち時間のあと終了する。
+        // ただし「取れなければ即終了」にはしない。「終了」の直後に起動し直すと、旧プロセスがまだ終了処理の途中で
+        // ミューテックスを持っていることがある。旧プロセスの終了の上限より長く待ってから諦める。真の多重起動ではこの待ち時間のあと終了する。
         // アクセス拒否（昇格した側が作ったミューテックスを通常の権限から開けない）は「既に起動中」とみなす（B-31）。
-        // 将来のセンサーのホスト（--sensor-host）は判定の対象外。
+        // センサー ホスト（--sensor-host）は Program.Main で分岐するので、ここには来ない（念のため判定の対象外にしておく）。
         if (!SingleInstanceGuard.IsExempt(e.Args))
         {
             _singleInstance = SingleInstanceGuard.Acquire(SingleInstanceMutexName, MutexWait);
             if (_singleInstance.Result == SingleInstanceResult.AlreadyRunning)
             {
-                // startup: begin より前に抜けるが、「管理者で再起動」の競合で新旧どちらも消える場合を見分けられるよう残す。
+                // startup: begin より前に抜けるが、起動したのに消えた場合を見分けられるよう残す。
                 ShutdownTrace.Current.Log("startup: 既に起動中のインスタンスがミューテックスを保持しているため終了する（15 秒待機後）");
                 ShutdownTrace.Current.TrySetReason(ShutdownReason.MutexNotAcquired);
                 Shutdown();
@@ -158,7 +153,7 @@ public partial class App : Application
 
         try
         {
-            _window = new SidebarWindow(_hub, settings, isElevated, _sensorHost);
+            _window = new SidebarWindow(_hub, settings, _sensorHost);
             _window.Show();
             _startupCompleted = true;
             AppLog.Write("startup: window shown");
@@ -184,10 +179,8 @@ public partial class App : Application
     }
 
     /// <summary>終了の開始を一度だけ確保し、ウィンドウの入力を止める（設定がこれ以上変わらないように）。
-    /// 確保できなければ false（すでに終了中。2 回目以降の呼び出しや別の入口からは何もしない）。
-    /// 昇格プロセスの起動のように、成功するまで終了を確定できない処理は、この前に呼び、
-    /// 失敗したら <see cref="CancelShutdown"/> で戻す。</summary>
-    internal static bool TryBeginShutdown()
+    /// 確保できなければ false（すでに終了中。2 回目以降の呼び出しや別の入口からは何もしない）。</summary>
+    private static bool TryBeginShutdown()
     {
         if (Current is not App app)
         {
@@ -207,22 +200,8 @@ public partial class App : Application
         return true;
     }
 
-    /// <summary><see cref="TryBeginShutdown"/> で確保した終了を取り消し、入力を戻す（UAC のキャンセルなど）。</summary>
-    internal static void CancelShutdown()
-    {
-        if (Current is App app)
-        {
-            if (app._window is { } window)
-            {
-                window.IsEnabled = true;
-            }
-
-            Interlocked.Exchange(ref app._shutdownRequested, 0);
-        }
-    }
-
     /// <summary><see cref="TryBeginShutdown"/> で確保したあと、終了を進める。</summary>
-    internal static void CompleteShutdown(int exitCode = 0)
+    private static void CompleteShutdown(int exitCode = 0)
     {
         if (Current is App app)
         {

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using Monitor.App.Diagnostics;
@@ -18,19 +17,18 @@ public partial class SidebarWindow : AppBarWindow
 {
     private readonly SidebarViewModel _viewModel;
     private readonly AppSettings _settings;
-    private readonly bool _isElevated;
     private readonly RemoteThermalProvider? _sensorHost;
 
-    /// <param name="isElevated">管理者として昇格して動いているか。昇格しているときは「管理者で再起動」を出さない。</param>
-    /// <param name="sensorHost">温度を受け取るセンサー ホスト（B-19）。非昇格のときだけ渡す。null なら「管理者で温度を取得」を出さない。</param>
-    internal SidebarWindow(MetricsHub hub, AppSettings settings, bool isElevated, RemoteThermalProvider? sensorHost)
+    /// <param name="sensorHost">
+    /// 温度を受け取るセンサー ホスト（B-19）。非昇格で起動したときだけ渡す。null（アプリ全体が昇格して起動され、同じプロセスの中で
+    /// LHM を使うとき）なら「管理者で温度を取得」を出さない。
+    /// </param>
+    internal SidebarWindow(MetricsHub hub, AppSettings settings, RemoteThermalProvider? sensorHost)
     {
         InitializeComponent();
 
         _settings = settings;
-        _isElevated = isElevated;
         _sensorHost = sensorHost;
-        ApplyRestartAsAdminAvailability(isElevated, RestartAsAdminMenuItem);
         ApplySensorHostButtonAvailability(sensorHost is not null, StartSensorHostButton);
 
         // 端と幅は設定から復元する。不正な値（Top / Bottom・340 未満・選択肢にない幅）は丸める。
@@ -100,25 +98,6 @@ public partial class SidebarWindow : AppBarWindow
         App.RequestShutdown();
     }
 
-    /// <summary>
-    /// 昇格しているときは「管理者で再起動」の入口（右クリックメニュー）を隠して押せなくする。
-    /// 昇格した状態で選ぶと UAC を出さずに新しいプロセスを起動し、旧プロセスの終了が新プロセスのミューテックス待ち（15 秒）を
-    /// 超えると新旧どちらも消えるため、そもそも選べないようにする。
-    /// </summary>
-    internal static void ApplyRestartAsAdminAvailability(bool isElevated, params UIElement?[] entryPoints)
-    {
-        foreach (UIElement? element in entryPoints)
-        {
-            if (element is null)
-            {
-                continue;
-            }
-
-            element.Visibility = isElevated ? Visibility.Collapsed : Visibility.Visible;
-            element.IsEnabled = !isElevated;
-        }
-    }
-
     internal static AppBarEdge ToAppBarEdge(string edge) =>
         string.Equals(edge, "Left", StringComparison.OrdinalIgnoreCase) ? AppBarEdge.Left : AppBarEdge.Right;
 
@@ -174,60 +153,6 @@ public partial class SidebarWindow : AppBarWindow
 
         // UI スレッドでの同期ファイル書き込みを避け、展開トグルと同じ debounce 経路で保存する。
         SettingsStore.SaveDebounced(_settings);
-    }
-
-    private void OnRestartAsAdminMenuItemClick(object sender, RoutedEventArgs e)
-    {
-        RestartAsAdmin("menu");
-    }
-
-    /// <summary>
-    /// 自身を管理者権限で起動し直し、現在のインスタンスを終了する。<see cref="AppBarWindow.OnClosed"/>
-    /// 経由で AppBar の解除処理が走ってから終了するよう、<see cref="App.RequestShutdown"/>（最後に Shutdown() を呼ぶ）を使う（プロセスを直接殺さない）。
-    /// 新プロセスの起動自体に失敗した場合（UAC 拒否含む）は現在のインスタンスを終了させない。
-    /// </summary>
-    private void RestartAsAdmin(string source)
-    {
-        ShutdownTrace.Current.Log($"menu: 「管理者で再起動」を選択 source={source} elevated={_isElevated}");
-        if (_isElevated)
-        {
-            // 入口は隠しているが、念のため昇格済みなら何もしない。
-            return;
-        }
-
-        // 終了の開始を昇格プロセスの起動より前に一度だけ確保する（2 回目以降や別の入口からの押下は無視。入力も止まる）。
-        if (!App.TryBeginShutdown())
-        {
-            return;
-        }
-
-        try
-        {
-            string? exePath = Process.GetCurrentProcess().MainModule?.FileName;
-            if (string.IsNullOrEmpty(exePath))
-            {
-                App.CancelShutdown();
-                return;
-            }
-
-            var startInfo = new ProcessStartInfo(exePath)
-            {
-                UseShellExecute = true,
-                Verb = "runas",
-            };
-
-            Process.Start(startInfo);
-        }
-        catch (Exception ex)
-        {
-            // UAC のキャンセルや起動失敗はここで握りつぶし、現在のインスタンスは動作を継続する。
-            ShutdownTrace.Current.Log($"restart: 管理者での起動に失敗したため継続する exception={ex.GetType().Name}");
-            App.CancelShutdown();
-            return;
-        }
-
-        ShutdownTrace.Current.TrySetReason(ShutdownReason.RestartAsAdmin);
-        App.CompleteShutdown();
     }
 
     protected override void OnClosed(EventArgs e)

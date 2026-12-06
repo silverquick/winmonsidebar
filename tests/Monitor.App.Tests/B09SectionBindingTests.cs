@@ -67,7 +67,7 @@ public sealed class B09SectionBindingTests
                 settings.ExpandedSections[key] = expanded;
             }
 
-            var window = new SidebarWindow(hub, settings, isElevated: true, sensorHost: null);
+            var window = new SidebarWindow(hub, settings, sensorHost: null);
             try
             {
                 var content = (ScrollViewer)window.Content;

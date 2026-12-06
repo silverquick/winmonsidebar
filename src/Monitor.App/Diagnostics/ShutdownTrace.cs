@@ -11,9 +11,6 @@ public enum ShutdownReason
     /// <summary>右クリックメニューの「終了」。</summary>
     ExitMenu,
 
-    /// <summary>「管理者で再起動」で新しいプロセスを起動し、自分は終了した。</summary>
-    RestartAsAdmin,
-
     /// <summary>単一インスタンスのミューテックスを取れずに終了した（多重起動）。</summary>
     MutexNotAcquired,
 
@@ -96,7 +93,6 @@ public sealed class ShutdownTrace
     public static string ToId(ShutdownReason reason) => reason switch
     {
         ShutdownReason.ExitMenu => "exit-menu",
-        ShutdownReason.RestartAsAdmin => "restart-as-admin",
         ShutdownReason.MutexNotAcquired => "mutex-not-acquired",
         ShutdownReason.StartupFailure => "startup-failure",
         ShutdownReason.LastWindowClosed => "last-window-closed",

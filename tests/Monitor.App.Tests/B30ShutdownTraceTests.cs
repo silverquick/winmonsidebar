@@ -11,7 +11,8 @@ using Monitor.App.Views;
 namespace Monitor.App.Tests;
 
 /// <summary>
-/// B-30: 管理者起動後の終了経路を app.log に残すことと、昇格しているときは「管理者で再起動」を出さないことの検証。
+/// B-30: 管理者起動後の終了経路を app.log に残すことの検証。「管理者で再起動」は B-19 の段階 5 で外し、温度欄の
+/// 「管理者で温度を取得」（センサー ホストの起動）に置き換えた。
 /// ログはメモリ上の sink か、テスト用に一時フォルダへ差し替えた AppLog にだけ書く。
 /// </summary>
 [TestClass]
@@ -29,7 +30,6 @@ public sealed class B30ShutdownTraceTests
     public void 終了経路の識別子は経路ごとに決まった値になる()
     {
         Assert.AreEqual("exit-menu", ShutdownTrace.ToId(ShutdownReason.ExitMenu));
-        Assert.AreEqual("restart-as-admin", ShutdownTrace.ToId(ShutdownReason.RestartAsAdmin));
         Assert.AreEqual("mutex-not-acquired", ShutdownTrace.ToId(ShutdownReason.MutexNotAcquired));
         Assert.AreEqual("startup-failure", ShutdownTrace.ToId(ShutdownReason.StartupFailure));
         Assert.AreEqual("last-window-closed", ShutdownTrace.ToId(ShutdownReason.LastWindowClosed));
@@ -53,7 +53,6 @@ public sealed class B30ShutdownTraceTests
 
     [TestMethod]
     [DataRow(ShutdownReason.ExitMenu, "exit-menu")]
-    [DataRow(ShutdownReason.RestartAsAdmin, "restart-as-admin")]
     [DataRow(ShutdownReason.MutexNotAcquired, "mutex-not-acquired")]
     [DataRow(ShutdownReason.StartupFailure, "startup-failure")]
     [DataRow(ShutdownReason.LastWindowClosed, "last-window-closed")]
@@ -99,14 +98,14 @@ public sealed class B30ShutdownTraceTests
 
         var passed = new List<string>();
         var normal = new ShutdownTrace(passed.Add, processId: 4);
-        normal.TrySetReason(ShutdownReason.RestartAsAdmin);
+        normal.TrySetReason(ShutdownReason.ExitMenu);
         normal.LogExit(0);
         normal.LogProcessExit();
         CollectionAssert.AreEqual(
             new[]
             {
-                "exit: OnExit pid=4 code=0 reason=restart-as-admin",
-                "exit: ProcessExit pid=4 onExit=passed reason=restart-as-admin",
+                "exit: OnExit pid=4 code=0 reason=exit-menu",
+                "exit: ProcessExit pid=4 onExit=passed reason=exit-menu",
             },
             passed);
     }
@@ -170,28 +169,6 @@ public sealed class B30ShutdownTraceTests
             AppBarWindow.DescribeCloseMessage(WM_DESTROY, IntPtr.Zero, IntPtr.Zero));
     }
 
-    [STATestMethod]
-    public void 昇格しているときは管理者で再起動のメニューを隠して押せなくする()
-    {
-        var menuItem = new MenuItem { Header = "管理者で再起動" };
-
-        SidebarWindow.ApplyRestartAsAdminAvailability(isElevated: true, menuItem);
-
-        Assert.AreEqual(Visibility.Collapsed, menuItem.Visibility);
-        Assert.IsFalse(menuItem.IsEnabled);
-    }
-
-    [STATestMethod]
-    public void 昇格していないときは管理者で再起動のメニューを出す()
-    {
-        var menuItem = new MenuItem { Header = "管理者で再起動", Visibility = Visibility.Collapsed, IsEnabled = false };
-
-        SidebarWindow.ApplyRestartAsAdminAvailability(isElevated: false, menuItem, null);
-
-        Assert.AreEqual(Visibility.Visible, menuItem.Visibility);
-        Assert.IsTrue(menuItem.IsEnabled);
-    }
-
     /// <summary>B-19: 温度欄のボタンは「管理者で温度を取得」（センサー ホストの起動）。センサー ホストを使うとき（非昇格）だけ出し、
     /// 押せるかはバインド（<c>Thermal.CanStartSensorHost</c>）に任せる（IsEnabled のローカル値でバインドを壊さない）。</summary>
     [STATestMethod]
@@ -205,29 +182,26 @@ public sealed class B30ShutdownTraceTests
         Assert.IsFalse(button.ReadLocalValue(UIElement.IsEnabledProperty) is bool, "IsEnabled のローカル値を設定しない");
     }
 
+    /// <summary>B-19 の段階 5: 「管理者で再起動」（アプリ全体の昇格）の入口は外した。昇格は温度欄のボタンからセンサー ホストだけ。</summary>
     [TestMethod]
-    public void 管理者で再起動と管理者で温度を取得の入口はすべて名前付きでSidebarWindowから操作できる()
+    public void 管理者で再起動の入口はなく管理者で温度を取得のボタンが名前付きでSidebarWindowから操作できる()
     {
         XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
         var document = XDocument.Load(Path.Combine(AppContext.BaseDirectory, "TestData", "SidebarWindow.xaml"));
 
-        // 右クリックメニューの「管理者で再起動」。新しい入口を足したら、ここと SidebarWindow の呼び出しを揃える。
-        var restartEntries = document.Descendants()
-            .Where(e => (string?)e.Attribute("Header") == "管理者で再起動" || (string?)e.Attribute("Content") == "管理者で再起動")
-            .Select(e => (e.Name.LocalName, Name: (string?)e.Attribute(xaml + "Name")))
-            .ToArray();
-        CollectionAssert.AreEqual(new[] { ("MenuItem", (string?)"RestartAsAdminMenuItem") }, restartEntries);
+        Assert.IsFalse(
+            document.Descendants().Any(e => ((string?)e.Attribute("Header"))?.Contains("再起動") == true ||
+                                            ((string?)e.Attribute("Content"))?.Contains("再起動") == true),
+            "「管理者で再起動」の入口を残さない");
+        Assert.IsNull(typeof(SidebarWindow).GetField("RestartAsAdminMenuItem", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public));
+        Assert.IsFalse(Enum.GetNames<ShutdownReason>().Contains("RestartAsAdmin"));
 
         // 温度欄のボタン（B-19）。押せるかはバインドで決める。
         XElement button = document.Descendants().Single(e => (string?)e.Attribute("Content") == "管理者で温度を取得");
         Assert.AreEqual("StartSensorHostButton", (string?)button.Attribute(xaml + "Name"));
         Assert.AreEqual("{Binding Thermal.CanStartSensorHost}", (string?)button.Attribute("IsEnabled"));
-
-        foreach (string field in new[] { "RestartAsAdminMenuItem", "StartSensorHostButton" })
-        {
-            Assert.IsNotNull(
-                typeof(SidebarWindow).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
-                $"SidebarWindow に {field} のフィールドがあること");
-        }
+        Assert.IsNotNull(
+            typeof(SidebarWindow).GetField("StartSensorHostButton", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
+            "SidebarWindow に StartSensorHostButton のフィールドがあること");
     }
 }
