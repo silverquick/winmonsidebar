@@ -280,7 +280,8 @@
                              警告は左端のマーカーと、原因の値（Busy% / 温度）のバッジで示す（行全体の枠は持たない）。
                              各スタイルの詳細は Themes/Dark.xaml の「ストレージ一覧の物理ディスク見出し行」を参照。 -->
                         <DataTemplate x:Key="StorageDiskRowTemplate">
-                            <Grid Margin="0,1,0,0" ToolTip="{Binding TooltipText}">
+                            <Grid Margin="0,1,0,0" ToolTip="{Binding TooltipText}"
+                                  Visibility="{Binding IsHiddenByFilter, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                                 <!-- 背景（枠なし）と左端 3px のマーカー。マーカーはパルスで不透明度が動くため、
                                      文字やスパークラインとは別の要素（同階層）にする。 -->
                                 <Border Style="{StaticResource StorageDiskHeaderStyle}" Margin="0" />

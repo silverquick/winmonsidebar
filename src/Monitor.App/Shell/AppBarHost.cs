@@ -74,6 +74,11 @@ public sealed class AppBarHost : IDisposable
             // 前回の再登録に失敗した（ABM_NEW が拒否された）あとなどは、有効な HWND があれば登録をやり直す。
             // HWND がまだ無い（SourceInitialized 前）ときや破棄済みのときは Register が何もせず、次の Register で値を使う。
             Register();
+            if (IsRegistered)
+            {
+                RestoreZOrderAfterReregister();
+            }
+
             return IsRegistered;
         }
 

@@ -30,7 +30,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private bool _disposed;
     private MetricSources _unavailableSources;
     private bool IsUnavailable(MetricSources source) => (_unavailableSources & source) != 0;
-    private MetricsSnapshot? _lastAppliedSnapshot;
     private DateTimeOffset _lastAppliedSnapshotTimestamp = DateTimeOffset.UnixEpoch;
     private IReadOnlyList<MemoryModuleInfo>? _lastMemoryModules;
     private IReadOnlyList<PageFileInfo>? _lastPageFiles;
@@ -562,11 +561,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             _settings.ShowAllDisks = value;
             PropertyChanged?.Invoke(this, GetPropertyChangedEventArgs(nameof(ShowAllDisks)));
             _saveSettings(_settings);
-            // Hub の最新ではなく、画面に最後に反映したサンプルで行だけを組み替える。未反映のサンプルを混ぜると、
-            // 見出しの警告とパルス抑止・取得可否が別のサンプルのものになり、次の更新で昇格のパルスを落とす。
-            if (_lastAppliedSnapshot is MetricsSnapshot applied)
+            // 行の一覧と警告・パルス・スパークラインには触れない。各ディスク行の表示だけを計算し直す。
+            for (int i = 0; i < StorageRows.Count; i++)
             {
-                ApplyStorage(applied.Disk, applied.Volumes, applied.Thermal, structureOnly: true);
+                StorageRows[i].UpdateFilter(StorageRows[i].IsHideCandidate, value);
             }
         }
     }
@@ -669,7 +667,6 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
     private void Apply(MetricsSnapshot s)
     {
-        _lastAppliedSnapshot = s;
         UpdateAvailability(s);
         ApplyCpu(s.Cpu, s.Thermal);
         ApplyGpu(s.Gpu);
@@ -973,14 +970,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     /// "#" 始まりの見出しキーとドライブレター（英字+":"）のボリュームキーは形が異なるため衝突しない。
     /// R/W・温度は物理ディスク見出し行に集約したので、複数ボリュームへの重複表示回避ロジックは不要になった。
     /// </summary>
-    /// <param name="structureOnly">true なら、同じサンプルで行の出し入れだけをやり直す（<see cref="ShowAllDisks"/> の切替）。
-    /// 既存の行は更新せず（スパークラインへ同じサンプルを積まず、パルス抑止の状態も進めない）、新しく出す行だけを更新する。</param>
-    private void ApplyStorage(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal, bool structureOnly = false)
+    private void ApplyStorage(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)
     {
-        if (!structureOnly)
-        {
-            StoragePulseSuppressed = ComputeStoragePulseSuppressed(disk, volumes, thermal);
-        }
+        StoragePulseSuppressed = ComputeStoragePulseSuppressed(disk, volumes, thermal);
 
         if (IsUnavailable(MetricSources.Thermal)) thermal = ThermalSnapshot.Empty;
         ulong totalCapacityBytes = 0;
@@ -1080,23 +1072,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         // 先に列挙する。後続の削除判定・行の並べ替えの両方で使うので、キー文字列の組み立てもここで1回だけ行う。
         _desiredStorageKeysBuffer.Clear();
 
-        bool showAllDisks = _settings.ShowAllDisks;
-        bool associationUnknown = !showAllDisks && HasUnresolvedLocalVolume();
-        AlertLevel hiddenDiskAlertLevel = AlertLevel.None;
-
         foreach (DiskDeviceSnapshot d in _sortedDiskDevicesBuffer)
         {
-            _volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes);
-            if (!showAllDisks && IsDiskWithoutVolumes(d, childVolumes, associationUnknown))
-            {
-                // 行は出さないが、警告の評価は続けてセクション見出しに反映する。
-                hiddenDiskAlertLevel = MaxLevel(hiddenDiskAlertLevel, EvaluateDiskAlertLevel(d, thermal));
-                continue;
-            }
-
             _desiredStorageKeysBuffer.Add(BuildDiskRowKey(d.PhysicalDriveNumber));
 
-            if (childVolumes is not null)
+            if (_volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes))
             {
                 foreach (VolumeSnapshot v in childVolumes)
                 {
@@ -1127,16 +1107,16 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
         int rowIndex = 0;
 
+        bool showAllDisks = _settings.ShowAllDisks;
+        bool associationUnknown = HasUnclaimedLocalVolume(_sortedDiskDevicesBuffer);
+
         foreach (DiskDeviceSnapshot d in _sortedDiskDevicesBuffer)
         {
             _volumesByDiskBuffer.TryGetValue(d.PhysicalDriveNumber, out List<VolumeSnapshot>? childVolumes);
-            if (!showAllDisks && IsDiskWithoutVolumes(d, childVolumes, associationUnknown))
-            {
-                continue;
-            }
-
             StorageRowViewModel diskRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingDiskIndex);
-            if (!structureOnly || existingDiskIndex < 0) ApplyDiskRow(diskRow, d, thermal);
+            ApplyDiskRow(diskRow, d, thermal);
+            // 隠す候補: このサンプルのボリュームとの対応付けで、ボリュームが 1 つもないと言えるディスク。
+            diskRow.UpdateFilter(!associationUnknown && !HasVolumes(d, childVolumes), showAllDisks);
             diskRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(diskRow, existingDiskIndex, rowIndex);
             rowIndex++;
@@ -1148,7 +1128,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
                 {
                     VolumeSnapshot v = childVolumes[c];
                     StorageRowViewModel volumeRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingVolumeIndex);
-                    if (!structureOnly || existingVolumeIndex < 0) ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
+                    ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
                     volumeRow.SetTreePosition(isInDiskGroup: true, isLastInGroup: c == childVolumes.Count - 1);
                     PlaceStorageRow(volumeRow, existingVolumeIndex, rowIndex);
                     rowIndex++;
@@ -1159,7 +1139,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         foreach (VolumeSnapshot v in _unresolvedVolumesBuffer)
         {
             StorageRowViewModel volumeRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingVolumeIndex);
-            if (!structureOnly || existingVolumeIndex < 0) ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
+            ApplyVolumeRow(volumeRow, v, StorageRowKind.Volume);
             volumeRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(volumeRow, existingVolumeIndex, rowIndex);
             rowIndex++;
@@ -1168,7 +1148,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         foreach (VolumeSnapshot v in _networkVolumesBuffer)
         {
             StorageRowViewModel networkRow = FindOrCreateStorageRow(_desiredStorageKeysBuffer[rowIndex], out int existingNetworkIndex);
-            if (!structureOnly || existingNetworkIndex < 0) ApplyVolumeRow(networkRow, v, StorageRowKind.Network);
+            ApplyVolumeRow(networkRow, v, StorageRowKind.Network);
             networkRow.SetTreePosition(isInDiskGroup: false, isLastInGroup: false);
             PlaceStorageRow(networkRow, existingNetworkIndex, rowIndex);
             rowIndex++;
@@ -1176,7 +1156,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
         // セクション見出しの集約警告レベル: 全行（ディスク見出し・ボリューム・ネットワーク）の最大。
         // 各行の AlertLevel は上の更新ループで StorageRows に反映済みなので、ここでまとめて読む。
-        AlertLevel storageAlertLevel = hiddenDiskAlertLevel;
+        AlertLevel storageAlertLevel = AlertLevel.None;
         foreach (StorageRowViewModel row in StorageRows)
         {
             storageAlertLevel = MaxLevel(storageAlertLevel, row.AlertLevel);
@@ -1250,23 +1230,21 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    /// 物理ディスクが「ボリュームを持たない」（ShowAllDisks=false で隠す対象）か。ボリュームとの対応付けは、
-    /// ボリューム側の物理ディスク番号（<paramref name="childVolumes"/>）と、ディスク側が持つ割り当て
-    /// （<see cref="DiskDeviceSnapshot.Volumes"/>）のどちらかで見つかればあるものとする。ドライブ文字を持つ
-    /// ボリュームの対応付けが取れていない（<paramref name="associationUnknown"/>）ときは、どのディスクのものか
-    /// 分からないので、取得失敗を「ボリュームがない」と扱わず隠さない。
+    /// 物理ディスクにボリュームがあるか。ボリューム側の物理ディスク番号（<paramref name="childVolumes"/>）で見つかればあり。
+    /// 番号が取れなかったボリューム（<see cref="_unresolvedVolumesBuffer"/>）は、ディスク側の割り当て
+    /// （<see cref="DiskDeviceSnapshot.Volumes"/>）に同じドライブ文字があるときだけ、そのディスクのものとして数える。
+    /// ディスク側の割り当ては古いことがあるので、いまのボリューム一覧にない文字は根拠にしない。
     /// </summary>
-    private static bool IsDiskWithoutVolumes(DiskDeviceSnapshot d, List<VolumeSnapshot>? childVolumes, bool associationUnknown) =>
-        !associationUnknown && (childVolumes is null || childVolumes.Count == 0) && d.Volumes.Count == 0;
-
-    /// <summary>ディスクへ結び付けられなかったローカルのボリューム（固定ディスク、またはメディアのあるリムーバブル）があるか。
-    /// 光学ドライブや、メディアのないカードリーダーは対応付けが無くて普通なので数えない。</summary>
-    private bool HasUnresolvedLocalVolume()
+    private bool HasVolumes(DiskDeviceSnapshot d, List<VolumeSnapshot>? childVolumes)
     {
-        for (int i = 0; i < _unresolvedVolumesBuffer.Count; i++)
+        if (childVolumes is not null && childVolumes.Count > 0)
         {
-            VolumeSnapshot v = _unresolvedVolumesBuffer[i];
-            if (v.Kind == VolumeKind.Fixed || (v.Kind == VolumeKind.Removable && v.IsReady))
+            return true;
+        }
+
+        for (int i = 0; i < d.Volumes.Count; i++)
+        {
+            if (FindUnresolvedVolume(d.Volumes[i].DriveLetter))
             {
                 return true;
             }
@@ -1275,15 +1253,56 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         return false;
     }
 
-    /// <summary>物理ディスク1件の警告レベル（温度と Busy の高い方）。行を持たない（隠した）ディスクの評価に使う。
-    /// 行の更新（<see cref="ApplyDiskRow"/>）と同じ判定で、ディスク計測が不可なら None。</summary>
-    private AlertLevel EvaluateDiskAlertLevel(DiskDeviceSnapshot d, ThermalSnapshot thermal)
+    private bool FindUnresolvedVolume(string driveLetter)
     {
-        if (IsUnavailable(MetricSources.Disk)) return AlertLevel.None;
-        double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
-        return MaxLevel(
-            AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd),
-            d.BusyAlertLevel);
+        for (int i = 0; i < _unresolvedVolumesBuffer.Count; i++)
+        {
+            if (string.Equals(_unresolvedVolumesBuffer[i].DriveLetter, driveLetter, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// どのディスクのものか分からないローカルのボリューム（物理ディスク番号が null の固定ディスク、またはメディアのある
+    /// リムーバブルで、どのディスクの割り当てにも載っていないもの）があるか。あれば取得失敗を「ボリュームがない」と
+    /// 扱わないよう、どのディスクも隠さない。番号は分かるがディスク一覧にまだ無いボリューム、光学ドライブ、
+    /// メディアのないカードリーダーは対応付けが無くて普通なので数えない。
+    /// </summary>
+    private bool HasUnclaimedLocalVolume(List<DiskDeviceSnapshot> devices)
+    {
+        for (int i = 0; i < _unresolvedVolumesBuffer.Count; i++)
+        {
+            VolumeSnapshot v = _unresolvedVolumesBuffer[i];
+            if (v.PhysicalDriveNumber is not null || !(v.Kind == VolumeKind.Fixed || (v.Kind == VolumeKind.Removable && v.IsReady)))
+            {
+                continue;
+            }
+
+            bool claimed = false;
+            for (int j = 0; j < devices.Count && !claimed; j++)
+            {
+                IReadOnlyList<LogicalVolumeSnapshot> mapped = devices[j].Volumes;
+                for (int k = 0; k < mapped.Count; k++)
+                {
+                    if (string.Equals(mapped[k].DriveLetter, v.DriveLetter, StringComparison.OrdinalIgnoreCase))
+                    {
+                        claimed = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!claimed)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private AlertLevel EvaluateStorageAlertLevel(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)

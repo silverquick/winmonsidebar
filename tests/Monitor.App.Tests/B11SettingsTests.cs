@@ -120,6 +120,7 @@ public sealed class B11SettingsTests
         using (vm)
         {
             CollectionAssert.AreEqual(new[] { "#0", "C:", "#1", "#2" }, vm.StorageRows.Select(r => r.Key).ToArray());
+            Assert.IsTrue(vm.StorageRows.All(r => !r.IsHiddenByFilter));
         }
     }
 
@@ -129,7 +130,9 @@ public sealed class B11SettingsTests
         var (_, vm, _) = CreateViewModel(showAllDisks: false, expanded: true);
         using (vm)
         {
-            CollectionAssert.AreEqual(new[] { "#0", "C:" }, vm.StorageRows.Select(r => r.Key).ToArray());
+            // 行は常に全ディスク分ある。ボリュームのないディスクだけが隠れる（Collapsed になる）。
+            CollectionAssert.AreEqual(new[] { "#0", "C:", "#1", "#2" }, vm.StorageRows.Select(r => r.Key).ToArray());
+            CollectionAssert.AreEqual(new[] { "#0", "C:" }, VisibleKeys(vm));
             Assert.IsTrue(vm.StorageRows[1].IsInDiskGroup);
             Assert.IsTrue(vm.StorageRows[1].IsLastInGroup);
         }
@@ -146,17 +149,26 @@ public sealed class B11SettingsTests
         hub.PublishSnapshotForTest(snapshot);
         var settings = Settings(showAllDisks: false, expanded: true);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
-        CollectionAssert.AreEqual(new[] { "#0", "C:", "Z:" }, vm.StorageRows.Select(r => r.Key).ToArray());
+        CollectionAssert.AreEqual(new[] { "#0", "C:", "Z:" }, VisibleKeys(vm));
     }
 
     [STATestMethod]
-    public void ShowAllDisks_Toggle_SavesAndRebuildsRows()
+    public void ShowAllDisks_Toggle_SavesAndOnlyFlipsRowVisibility()
     {
         var (_, vm, saved) = CreateViewModel(showAllDisks: true, expanded: true);
         using (vm)
         {
+            StorageRowViewModel[] rows = vm.StorageRows.ToArray();
+            StorageRowViewModel disk0 = rows[0], disk1 = rows[2];
+            AlertLevel level = vm.StorageAlertLevel;
+            bool suppressed = vm.StoragePulseSuppressed;
+            List<string> vmChanges = Track(vm);
+            List<string> rowChanges = Track(disk1);
+
             vm.ShowAllDisks = false;
-            Assert.AreEqual(2, vm.StorageRows.Count);
+            CollectionAssert.AreEqual(rows, vm.StorageRows.ToArray(), "行の一覧と並びは変わらない。");
+            CollectionAssert.AreEqual(new[] { "#0", "C:" }, VisibleKeys(vm));
+            Assert.IsTrue(disk1.IsHiddenByFilter);
             Assert.AreEqual(1, saved.Count);
             Assert.IsFalse(saved[0].ShowAllDisks);
 
@@ -164,35 +176,31 @@ public sealed class B11SettingsTests
             Assert.AreEqual(1, saved.Count);
 
             vm.ShowAllDisks = true;
-            Assert.AreEqual(4, vm.StorageRows.Count);
+            Assert.IsFalse(disk1.IsHiddenByFilter);
+            Assert.AreEqual(4, VisibleKeys(vm).Length);
             Assert.AreEqual(2, saved.Count);
-        }
-    }
 
-    [STATestMethod]
-    public void ShowAllDisks_Toggle_DoesNotDuplicateSparklineSamples_OrTouchExistingRows()
-    {
-        var (_, vm, _) = CreateViewModel(showAllDisks: true, expanded: true);
-        using (vm)
-        {
-            StorageRowViewModel disk0 = vm.StorageRows.Single(r => r.Key == "#0");
-            StorageRowViewModel disk1 = vm.StorageRows.Single(r => r.Key == "#1");
+            // 警告・パルス・スパークラインには触れない。通知は表示切替（と設定の ShowAllDisks）だけ。
+            Assert.AreEqual(level, vm.StorageAlertLevel);
+            Assert.AreEqual(suppressed, vm.StoragePulseSuppressed);
             Assert.AreEqual(1, disk0.WriteHistory.Length);
-            bool pulseSuppressed = vm.StoragePulseSuppressed;
-
-            vm.ShowAllDisks = false;
-            Assert.AreSame(disk0, vm.StorageRows.Single(r => r.Key == "#0"), "既存の行はそのまま。");
-            Assert.AreEqual(1, disk0.WriteHistory.Length, "切り替えで同じサンプルを積まない。");
-
-            vm.ShowAllDisks = true;
-            Assert.AreSame(disk0, vm.StorageRows.Single(r => r.Key == "#0"));
-            Assert.AreEqual(1, disk0.WriteHistory.Length, "再表示でも積まない。");
-            StorageRowViewModel shown = vm.StorageRows.Single(r => r.Key == "#1");
-            Assert.AreNotSame(disk1, shown, "隠していた行は作り直す。");
-            Assert.AreEqual("Test Disk 1", shown.ModelText, "新しく出す行は値が入っている。");
-            Assert.AreEqual(pulseSuppressed, vm.StoragePulseSuppressed);
+            Assert.AreEqual(1, disk1.WriteHistory.Length);
+            CollectionAssert.AreEquivalent(new[] { nameof(SidebarViewModel.ShowAllDisks), nameof(SidebarViewModel.ShowAllDisks) }, vmChanges);
+            CollectionAssert.AreEqual(new[] { nameof(StorageRowViewModel.IsHiddenByFilter), nameof(StorageRowViewModel.IsHiddenByFilter) }, rowChanges);
         }
     }
+
+    private static List<string> Track(System.ComponentModel.INotifyPropertyChanged source)
+    {
+        var changes = new List<string>();
+        source.PropertyChanged += (_, e) => changes.Add(e.PropertyName ?? "");
+        return changes;
+    }
+
+    private static IEnumerable<StorageRowViewModel> VisibleRows(SidebarViewModel vm) => vm.StorageRows.Where(r => !r.IsHiddenByFilter);
+
+    private static string[] VisibleKeys(SidebarViewModel vm) =>
+        vm.StorageRows.Where(r => !r.IsHiddenByFilter).Select(r => r.Key).ToArray();
 
     // ----- レビュー指摘の修正 -----
 
@@ -219,6 +227,27 @@ public sealed class B11SettingsTests
         }
     }
 
+    /// <summary>展開した直後（Hub の最新を直接反映した直後）の切替でも、警告やパルスは巻き戻らない。</summary>
+    [STATestMethod]
+    public void ShowAllDisks_Toggle_RightAfterExpanding_KeepsCriticalAndPulse()
+    {
+        var hub = MetricsHub.CreateForTest();
+        hub.PublishSnapshotForTest(Snapshot(AlertLevel.Caution, 75));
+        var settings = Settings(showAllDisks: true, expanded: false);
+        using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
+
+        hub.PublishSnapshotForTest(Snapshot(AlertLevel.Caution, 85) with { Timestamp = DateTimeOffset.UtcNow.AddSeconds(1) });
+        vm.IsStorageExpanded = true; // 次の UI 更新の前に、最新サンプルを直接反映する。
+        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
+        bool suppressed = vm.StoragePulseSuppressed;
+
+        vm.ShowAllDisks = false;
+        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel, "危険が古いレベルに戻らない。");
+        Assert.AreEqual(suppressed, vm.StoragePulseSuppressed);
+        vm.ApplyLatestSnapshot();
+        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
+    }
+
     [STATestMethod]
     public void ShowAllDisks_False_DoesNotHideDisksThatHaveVolumes_OfAnyKind()
     {
@@ -237,8 +266,19 @@ public sealed class B11SettingsTests
             Disk = new DiskSnapshot { Devices = new[] { Disk(0), withMapping, Disk(2) } },
             Volumes = new[] { Volume("C:", 0), Volume("E:", null, kind: VolumeKind.Removable) },
         };
-        mapped = mapped with { Volumes = new[] { Volume("C:", 0) } };
-        Assert.AreEqual("#0,C:,#1", RowKeys(mapped));
+        Assert.AreEqual("#0,C:,#1,E:", RowKeys(mapped));
+
+        // ディスク側の割り当ては古いことがある。いまのボリューム一覧にない文字（取り外した E:）は根拠にしない。
+        MetricsSnapshot stale = Snapshot() with
+        {
+            Disk = new DiskSnapshot { Devices = new[] { Disk(0), withMapping, Disk(2) } },
+            Volumes = new[] { Volume("C:", 0) },
+        };
+        Assert.AreEqual("#0,C:", RowKeys(stale));
+
+        // 物理番号は取れているが、ディスク一覧にまだ無い USB（#3）を挿しても、無関係なディスクは再表示しない。
+        MetricsSnapshot newUsb = Snapshot() with { Volumes = new[] { Volume("C:", 0), Volume("E:", 3, kind: VolumeKind.Removable) } };
+        Assert.AreEqual("#0,C:,E:", RowKeys(newUsb));
 
         // 光学ドライブやメディアのないリムーバブルは、対応付けが無くて普通なので、ディスクを隠すのを妨げない。
         MetricsSnapshot cdRom = Snapshot() with
@@ -257,7 +297,7 @@ public sealed class B11SettingsTests
         var hub = MetricsHub.CreateForTest();
         hub.PublishSnapshotForTest(snapshot);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(showAllDisks: false, expanded: true), _ => { });
-        return string.Join(",", vm.StorageRows.Select(r => r.Key));
+        return string.Join(",", VisibleKeys(vm));
     }
 
     [STATestMethod]
@@ -289,6 +329,32 @@ public sealed class B11SettingsTests
             Assert.AreEqual(AppBarEdge.Left, host.Edge);
             Assert.AreEqual(420, host.ThicknessDip);
             CollectionAssert.Contains(messages, Shell32.ABM_NEW);
+        }
+        finally
+        {
+            host.Unregister();
+            window.Close();
+        }
+    }
+
+    [STATestMethod]
+    public void Reapply_RetryAfterFailure_RestoresTopmostOrder()
+    {
+        var window = new Window { Topmost = true };
+        IntPtr hwnd = new WindowInteropHelper(window).EnsureHandle();
+        using var host = new AppBarHost(window);
+        bool rejectNew = false;
+        host.ShellMessageForTest = (message, _) => message == Shell32.ABM_NEW && rejectNew ? UIntPtr.Zero : (UIntPtr)1;
+        try
+        {
+            host.Register();
+            User32.SetWindowPos(hwnd, User32.HWND_BOTTOM, 0, 0, 0, 0, User32.SWP_NOMOVE | User32.SWP_NOSIZE | User32.SWP_NOACTIVATE);
+            rejectNew = true;
+            Assert.IsFalse(host.Reapply(AppBarEdge.Left, 340));
+            rejectNew = false;
+            Assert.IsTrue(host.Reapply(AppBarEdge.Left, 340), "同じ端を選び直して登録できる。");
+            Assert.AreNotEqual(0, (long)User32.GetWindowLongPtrW(hwnd, User32.GWL_EXSTYLE) & User32.WS_EX_TOPMOST,
+                "再試行で登録できたときも、最前面へ戻る。");
         }
         finally
         {
@@ -336,8 +402,9 @@ public sealed class B11SettingsTests
             Assert.AreEqual(expected[0], vm.StorageAlertLevel);
             if (expanded)
             {
-                Assert.IsFalse(vm.StorageRows.Any(r => r.Key == "#1"), "行は隠れている。");
-                Assert.IsTrue(vm.StorageRows.All(r => r.AlertLevel == AlertLevel.None), "表示中の行に警告はない。");
+                Assert.IsTrue(vm.StorageRows.Single(r => r.Key == "#1").IsHiddenByFilter, "行は隠れている。");
+                CollectionAssert.AreEqual(new[] { "#0", "C:" }, VisibleKeys(vm));
+                Assert.IsTrue(VisibleRows(vm).All(r => r.AlertLevel == AlertLevel.None), "表示中の行に警告はない。");
             }
         }
     }
@@ -439,6 +506,33 @@ public sealed class B11SettingsTests
             Assert.AreEqual(0, wide.OverflowCount, "480px で右端からはみ出す要素がある。");
 
             Assert.IsTrue(narrow.PngBytes > 0 && wide.PngBytes > 0, "オフスクリーン描画ができる。");
+
+            // ボリュームのないディスクを隠すと、その行は Collapsed になり高さを取らない。幅を変えても高さは同じ。
+            var hiddenSettings = Settings(showAllDisks: false, expanded: true);
+            foreach (string key in new[] { "cpu", "gpu", "memory", "network", "network-all", "thermal", "process" })
+            {
+                hiddenSettings.ExpandedSections[key] = true;
+            }
+
+            var hiddenWindow = new SidebarWindow(hub, hiddenSettings, isElevated: true);
+            try
+            {
+                var hiddenContent = (ScrollViewer)hiddenWindow.Content;
+                LayoutResult hiddenNarrow = LayoutAt(hiddenContent, 340);
+                LayoutResult hiddenWide = LayoutAt(hiddenContent, 480);
+                Assert.IsTrue(hiddenNarrow.ExtentHeight < narrow.ExtentHeight - 20, $"隠した 2 行分だけ低くなる（{narrow.ExtentHeight} → {hiddenNarrow.ExtentHeight}）。");
+                Assert.AreEqual(hiddenNarrow.ExtentHeight, hiddenWide.ExtentHeight, 0.5);
+                Assert.AreEqual(0, hiddenNarrow.OverflowCount);
+                Assert.AreEqual(0, hiddenWide.OverflowCount);
+
+                // 表示に戻すと、元の高さに戻る。
+                ((SidebarViewModel)hiddenWindow.DataContext).ShowAllDisks = true;
+                Assert.AreEqual(narrow.ExtentHeight, LayoutAt(hiddenContent, 340).ExtentHeight, 0.5);
+            }
+            finally
+            {
+                hiddenWindow.Close();
+            }
         }
         finally
         {

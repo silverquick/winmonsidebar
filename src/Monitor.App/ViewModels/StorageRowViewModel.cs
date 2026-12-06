@@ -261,6 +261,22 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         IsMarkerPulseSuppressed = IsBusyPulseSuppressed = IsTemperaturePulseSuppressed = true;
     }
 
+    private bool _isHideCandidate;
+    private bool _isHiddenByFilter;
+
+    /// <summary>ボリュームのないディスクとして、「ボリュームのないディスクを隠す」の対象になりうるか（通常の更新が計算する）。</summary>
+    internal bool IsHideCandidate => _isHideCandidate;
+
+    /// <summary>「ボリュームのないディスクを隠す」で行を隠すか。行は常に作り、表示だけを切り替える（警告・パルス・履歴は変えない）。</summary>
+    public bool IsHiddenByFilter { get => _isHiddenByFilter; private set => SetProperty(ref _isHiddenByFilter, value); }
+
+    /// <summary>隠す候補かどうかと設定から <see cref="IsHiddenByFilter"/> を計算し直す。値が変わったときだけ通知する。</summary>
+    internal void UpdateFilter(bool hideCandidate, bool showAllDisks)
+    {
+        _isHideCandidate = hideCandidate;
+        IsHiddenByFilter = hideCandidate && !showAllDisks;
+    }
+
     /// <summary>物理ディスク見出し行として更新する。</summary>
     public void UpdateAsDisk(
         string modelText,
