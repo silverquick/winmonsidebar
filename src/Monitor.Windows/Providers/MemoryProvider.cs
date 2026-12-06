@@ -55,12 +55,18 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     // 2秒に1回だけ更新する情報。
     private DateTime _lastSlowRefreshUtc = DateTime.MinValue;
     private ulong _compressedBytes;
+    // 圧縮メモリを探すためのプロセス一覧。毎回作って捨てると、前回のバッファの容量を失って確保と再照会を繰り返すので、
+    // プロバイダの寿命のあいだ使い回す（容量は初回の拡張のあと変わらない）。
+    private readonly SystemProcessTable _processTable = new();
     private IReadOnlyList<PageFileInfo> _pageFiles = Array.Empty<PageFileInfo>();
 
     internal delegate bool ReadMemoryStatusFunc(ref MEMORYSTATUSEX status);
     internal ReadMemoryStatusFunc? ReadMemoryStatusForTest { get; set; }
     internal Func<(PERFORMANCE_INFORMATION Info, bool Ok, ulong PageSize)>? ReadPerformanceInfoForTest { get; set; }
     internal Func<ulong, IReadOnlyList<PageFileInfo>>? ReadPageFilesNativeForTest { get; set; }
+
+    /// <summary>圧縮メモリの探索に使う一覧（容量と確保回数の確認用）。</summary>
+    internal SystemProcessTable ProcessTableForTest => _processTable;
 
     private bool _lastCollectionFailed;
     private string? _nativeFailureReason;
@@ -307,6 +313,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
         }
 
         _disposed = true;
+        _processTable.Dispose();
         _pdhQuery?.Dispose();
         _pdhQuery = null;
         _committedBytesCounter = null;
@@ -385,9 +392,9 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
     /// 環境（プロセスが存在しない）では 0 を返す。<c>Process.GetProcessesByName</c> は呼び出しのたびに
     /// プロセスとスレッドのマネージドオブジェクトを作るので、全プロセスの一覧を使い回しのネイティブの
     /// バッファに読んで探す（B-07）。</summary>
-    private static ulong ReadCompressedBytes()
+    private ulong ReadCompressedBytes()
     {
-        using var table = new SystemProcessTable();
+        SystemProcessTable table = _processTable;
         if (!table.Refresh())
         {
             return 0;

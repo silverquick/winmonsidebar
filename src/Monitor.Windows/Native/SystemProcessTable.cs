@@ -13,7 +13,7 @@ namespace Monitor.Windows.Native;
 /// <see cref="Refresh"/> までの間だけ有効で、スレッドセーフではない（呼び出し側が 1 スレッドで使う）。
 /// </para>
 /// </summary>
-internal sealed unsafe class SystemProcessTable : IDisposable
+internal sealed unsafe class SystemProcessTable : IProcessList, IDisposable
 {
     private const int SystemProcessInformationClass = 5;
     private const uint StatusInfoLengthMismatch = 0xC0000004;
@@ -26,6 +26,12 @@ internal sealed unsafe class SystemProcessTable : IDisposable
     private int _capacity;
     private int _length;
     private bool _disposed;
+
+    /// <summary>ネイティブバッファを確保した回数（初回と、容量が足りなかったときの拡張）。使い回しの確認用。</summary>
+    internal int AllocationCount { get; private set; }
+
+    /// <summary>現在のバッファの容量（バイト）。</summary>
+    internal int Capacity => _capacity;
 
     /// <summary>直近の <see cref="Refresh"/> が読み込んだバイト数（走査の範囲）。</summary>
     internal int Length => _length;
@@ -62,7 +68,7 @@ internal sealed unsafe class SystemProcessTable : IDisposable
                 }
 
                 // 取得の間にスレッドが増えることがあるので、必要量に余裕を足して取り直す。
-                long wanted = Math.Max((long)needed + (64 << 10), (long)_capacity * 2);
+                long wanted = Math.Max((long)needed + (128 << 10), (long)_capacity + (64 << 10));
                 if (wanted > MaxCapacity)
                 {
                     return false;
@@ -163,6 +169,7 @@ internal sealed unsafe class SystemProcessTable : IDisposable
     private void Allocate(int capacity)
     {
         byte* previous = _buffer;
+        AllocationCount++;
         _buffer = (byte*)NativeMemory.Alloc((nuint)capacity);
         _capacity = capacity;
         _length = 0;
@@ -184,4 +191,22 @@ internal sealed unsafe class SystemProcessTable : IDisposable
         _capacity = 0;
         _length = 0;
     }
+}
+
+/// <summary>プロセスの一覧を位置（オフセット）で走査する入口。本番は <see cref="SystemProcessTable"/>。テストは固定の一覧に差し替える。</summary>
+internal interface IProcessList
+{
+    bool Refresh();
+
+    int First { get; }
+
+    int Next(int offset);
+
+    int Pid(int offset);
+
+    ulong CreateTime(int offset);
+
+    ulong WorkingSetBytes(int offset);
+
+    ReadOnlySpan<char> ShortName(int offset);
 }

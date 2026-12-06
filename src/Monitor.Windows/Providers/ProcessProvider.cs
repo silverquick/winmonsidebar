@@ -55,20 +55,49 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
     // 毎回作り直さず、前回の辞書と交互に使う（B-07）。今回生きているプロセスの分だけを積み直すので、終了済みの
     // エントリは自然に消える。
     private Dictionary<int, PrevSample> _nextPrevSamples = new();
-    private readonly SystemProcessTable _table = new();
+    private readonly IProcessList _table;
+    private readonly SystemProcessTable? _ownedTable;
+    private readonly ProcessTimesReader _readTimes;
+    private readonly Func<bool> _isElevated;
+    private readonly Func<bool> _enableDebugPrivilege;
     private readonly PriorityQueue<ProcessCandidate, ProcessCandidate> _heap;
     private readonly ProcessCandidate[] _topBuffer;
     private ProcessInfo[] _lastResults = Array.Empty<ProcessInfo>();
     private bool _disposed;
 
+    /// <summary>プロセスのハンドルから作成時刻と CPU 時間（カーネル+ユーザー、100ns 単位）を読む。開けなければ <c>false</c>。</summary>
+    internal delegate bool ProcessTimesReader(int pid, out ulong creation100ns, out ulong cpuTime100ns);
+
     public ProcessProvider(int topProcessCount = 8)
+        : this(topProcessCount, null, null, null, null)
+    {
+    }
+
+    /// <param name="list">プロセスの一覧。null なら <see cref="SystemProcessTable"/>（このプロバイダが所有して破棄する）。</param>
+    /// <param name="readTimes">CPU 時間の読み取り。null なら <c>OpenProcess</c> + <c>GetProcessTimes</c>。</param>
+    /// <param name="isElevated">昇格しているか。null ならトークンで判定する。</param>
+    /// <param name="enableDebugPrivilege">SeDebugPrivilege を有効にする。null なら本物。昇格しているときだけ <see cref="Initialize"/> が 1 回呼ぶ。</param>
+    internal ProcessProvider(
+        int topProcessCount,
+        IProcessList? list,
+        ProcessTimesReader? readTimes,
+        Func<bool>? isElevated,
+        Func<bool>? enableDebugPrivilege)
     {
         _topProcessCount = Math.Max(1, topProcessCount);
+        _ownedTable = list is null ? new SystemProcessTable() : null;
+        _table = list ?? _ownedTable!;
+        _readTimes = readTimes ?? ReadProcessTimes;
+        _isElevated = isElevated ?? DebugPrivilege.IsProcessElevated;
+        _enableDebugPrivilege = enableDebugPrivilege ?? DebugPrivilege.TryEnable;
         _heap = new PriorityQueue<ProcessCandidate, ProcessCandidate>(_topProcessCount, CandidateMinHeapComparer.Instance);
         _topBuffer = new ProcessCandidate[_topProcessCount];
     }
 
     public int TopProcessCount => _topProcessCount;
+
+    /// <summary>昇格していて、SeDebugPrivilege を有効にできたか（<see cref="Initialize"/> の結果）。</summary>
+    internal bool DebugPrivilegeEnabled { get; private set; }
 
     internal IReadOnlyDictionary<int, PrevSample> PrevSamples => _prevSamples;
 
@@ -80,6 +109,21 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
 
     public void Initialize()
     {
+        try
+        {
+            // 変更前は Process.GetProcesses() が .NET の ProcessManager 経由で、特権があれば SeDebugPrivilege を有効にしていた。
+            // 一覧を NtQuerySystemInformation へ替えても、昇格しているときは明示的に有効にして、OpenProcess が通る範囲
+            // （DACL の厳しいサービスなど）を変えない。非昇格では何もしない。
+            if (_isElevated())
+            {
+                DebugPrivilegeEnabled = _enableDebugPrivilege();
+            }
+        }
+        catch
+        {
+            DebugPrivilegeEnabled = false;
+        }
+
         try
         {
             // プロセス一覧は NtQuerySystemInformation で読み、失敗しても例外にはしないため、
@@ -137,34 +181,19 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
 
             // PROCESS_QUERY_LIMITED_INFORMATION は保護プロセス(System, Registry, csrss 等)に対しては
             // それでも失敗しうる。その場合は CPU% は 0 のままになる。
-            nint handle = Kernel32.OpenProcessHandle(Kernel32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-            if (handle != 0)
+            // ハンドルの作成時刻が今回の一覧のものと違えば、一覧の取得とハンドルを開くあいだに PID が別のプロセスに
+            // 再利用されている。別個体の時間を混ぜないよう、CPU% は 0 とし、前回値にも積まない。
+            if (_readTimes(pid, out ulong creation100ns, out ulong cpuTime100ns) && creation100ns == _table.CreateTime(offset))
             {
-                try
-                {
-                    if (Kernel32.GetProcessTimes(handle, out FILETIME creation, out _, out FILETIME kernel, out FILETIME user))
-                    {
-                        ulong creation100ns = creation.ToUInt64();
-                        ulong cpuTime100ns = kernel.ToUInt64() + user.ToUInt64();
-                        cpuPercent = CalculateCpuPercent(
-                            creation100ns,
-                            cpuTime100ns,
-                            pid,
-                            _prevSamples,
-                            elapsedSeconds,
-                            processorCount);
+                cpuPercent = CalculateCpuPercent(
+                    creation100ns,
+                    cpuTime100ns,
+                    pid,
+                    _prevSamples,
+                    elapsedSeconds,
+                    processorCount);
 
-                        nextPrevSamples[pid] = new PrevSample(creation100ns, cpuTime100ns);
-                    }
-                }
-                catch
-                {
-                    // 取得できなければ CPU% は 0 のまま。
-                }
-                finally
-                {
-                    Kernel32.CloseHandle(handle);
-                }
+                nextPrevSamples[pid] = new PrevSample(creation100ns, cpuTime100ns);
             }
 
             AddCandidate(heap, new ProcessCandidate(offset, pid, cpuPercent), _topProcessCount);
@@ -192,12 +221,53 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
         return new ProcessSnapshot(results);
     }
 
+    /// <summary>OpenProcess + GetProcessTimes。ハンドルは生の値で開閉する（SafeHandle を作らない）。例外は投げない。</summary>
+    private static bool ReadProcessTimes(int pid, out ulong creation100ns, out ulong cpuTime100ns)
+    {
+        creation100ns = 0;
+        cpuTime100ns = 0;
+        nint handle = Kernel32.OpenProcessHandle(Kernel32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!Kernel32.GetProcessTimes(handle, out FILETIME creation, out _, out FILETIME kernel, out FILETIME user))
+            {
+                return false;
+            }
+
+            creation100ns = creation.ToUInt64();
+            cpuTime100ns = kernel.ToUInt64() + user.ToUInt64();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Kernel32.CloseHandle(handle);
+        }
+    }
+
+    /// <summary>イメージ名が空のプロセスの名前。.NET の <c>Process.ProcessName</c> と同じく、PID 0 は "Idle"、
+    /// システムプロセス（PID 4）は "System"、それ以外は PID の数値。</summary>
+    internal static string FallbackName(int pid) => pid switch
+    {
+        0 => "Idle",
+        4 => "System",
+        _ => pid.ToString(System.Globalization.CultureInfo.InvariantCulture),
+    };
+
     /// <summary>名前の文字列。前回の上位に同じ PID・同じ名前があれば、その文字列を返して確保しない。</summary>
     private string NameOf(int pid, ReadOnlySpan<char> name)
     {
         if (name.IsEmpty)
         {
-            return string.Empty;
+            name = FallbackName(pid);
         }
 
         ProcessInfo[] previous = _lastResults;
@@ -302,6 +372,6 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
         }
 
         _disposed = true;
-        _table.Dispose();
+        _ownedTable?.Dispose();
     }
 }

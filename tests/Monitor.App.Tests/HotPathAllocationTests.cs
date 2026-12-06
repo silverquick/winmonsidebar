@@ -39,21 +39,236 @@ public sealed unsafe class HotPathAllocationTests
 
     // ================= プロバイダ =================
 
-    /// <summary>プロセス一覧（2 秒ごと）。対応前は <c>Process.GetProcesses()</c> が全プロセス・全スレッドのオブジェクトを作り、
-    /// 約 500 プロセスで 1 回 約 900,000 B。対応後は上位 K 件の結果だけ（約 600 B）で、プロセス数に依存しない。</summary>
+    /// <summary>固定の一覧（実機の列挙・ハンドルに依存しない）。</summary>
+    private sealed class FakeProcessList(int count) : IProcessList
+    {
+        public readonly Dictionary<int, ulong> CreateTimes = new();
+
+        public bool Refresh() => true;
+
+        public int First => count > 0 ? 0 : -1;
+
+        public int Next(int offset) => offset + 1 < count ? offset + 1 : -1;
+
+        public int Pid(int offset) => 100 + offset * 4;
+
+        public ulong CreateTime(int offset) => CreateTimes.TryGetValue(offset, out ulong v) ? v : 1_000_000UL + (ulong)offset;
+
+        public ulong WorkingSetBytes(int offset) => (ulong)(offset + 1) * 1_048_576UL;
+
+        public ReadOnlySpan<char> ShortName(int offset) => offset == count - 1 ? default : FakeNames[offset % FakeNames.Length];
+
+        private static readonly string[] FakeNames = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa"];
+    }
+
+    /// <summary>プロセス一覧（2 秒ごと）の上限。対応前は <c>Process.GetProcesses()</c> が全プロセス・全スレッドのオブジェクトを作り、
+    /// 約 500 プロセスで 1 回 約 900,000 B。固定の一覧（600 プロセス）で測り、対応後は上位 K 件の結果だけ（約 600 B）。
+    /// 前回値の辞書は 2 つを交互に使うので、容量が決まるまでウォームアップしてから測る。</summary>
     [TestMethod]
-    public void ProcessProvider_Sample_AllocatesOnlyTheTopKResult_NotPerProcess()
+    public void ProcessProvider_Sample_FixedList_AllocatesOnlyTheTopKResult()
+    {
+        var list = new FakeProcessList(600);
+        long ticks = 0;
+        using var provider = new ProcessProvider(
+            8,
+            list,
+            (int pid, out ulong creation, out ulong cpu) =>
+            {
+                creation = 1_000_000UL + (ulong)((pid - 100) / 4);
+                cpu = (ulong)(Interlocked.Increment(ref ticks) % 7) * 1_000UL + (ulong)pid * 100_000UL;
+                return true;
+            },
+            () => false,
+            () => false);
+        provider.Initialize();
+        ProcessSnapshot snapshot = default;
+
+        long average = Measure(() => snapshot = provider.Sample(TimeSpan.FromSeconds(2)), warmup: 6, iterations: 20);
+
+        Assert.IsFalse(provider.LastSampleFailed);
+        Assert.AreEqual(8, snapshot.Processes.Count);
+        Assert.IsTrue(average < 2_000, $"600 プロセスで {average} B/回（上限 2,000 B）");
+    }
+
+    /// <summary>実機のプロセス一覧でも、確保はプロセス数に比例しない（対応前は約 500 プロセスで 900,000 B）。
+    /// 辞書の容量の拡張が入りうるので上限は広く、固定の一覧のテストで厳密に見る。</summary>
+    [TestMethod]
+    public void ProcessProvider_Sample_RealProcesses_DoesNotScaleWithProcessCount()
     {
         using var provider = new ProcessProvider(8);
         provider.Initialize();
         int processCount = Process.GetProcesses().Length;
         ProcessSnapshot snapshot = default;
 
-        long average = Measure(() => snapshot = provider.Sample(TimeSpan.FromSeconds(2)), warmup: 3, iterations: 10);
+        long average = Measure(() => snapshot = provider.Sample(TimeSpan.FromSeconds(2)), warmup: 5, iterations: 10);
 
         Assert.IsFalse(provider.LastSampleFailed);
         Assert.IsTrue(snapshot.Processes.Count is > 0 and <= 8);
-        Assert.IsTrue(average < 4_000, $"プロセス {processCount} 件で {average} B/回（上限 4,000 B）");
+        Assert.IsTrue(average < 100_000, $"プロセス {processCount} 件で {average} B/回（上限 100,000 B）");
+    }
+
+    /// <summary>同じサンプルの中で PID が別のプロセスに再利用された（一覧の作成時刻とハンドルの作成時刻が違う）とき、
+    /// 別個体の CPU 時間を混ぜない: CPU% は 0 で、前回値にも積まない。</summary>
+    [TestMethod]
+    public void ProcessProvider_Sample_PidReusedWithinTheSample_IsNotMixedIn()
+    {
+        var list = new FakeProcessList(3);
+        ulong cpuNow = 0;
+        using var provider = new ProcessProvider(
+            8,
+            list,
+            (int pid, out ulong creation, out ulong cpu) =>
+            {
+                // pid 104（offset 1）だけ、ハンドルを開いたときには一覧と別のプロセス（作成時刻が違う）になっている。
+                creation = pid == 104 ? 9_999_999UL : 1_000_000UL + (ulong)((pid - 100) / 4);
+                cpu = cpuNow;
+                return true;
+            },
+            () => false,
+            () => false);
+        provider.Initialize();
+        provider.Sample(TimeSpan.FromSeconds(1));
+        cpuNow = 10_000_000UL; // 1 秒に 1 コア分
+        ProcessSnapshot snapshot = provider.Sample(TimeSpan.FromSeconds(1));
+
+        Assert.IsTrue(provider.PrevSamples.ContainsKey(100));
+        Assert.IsFalse(provider.PrevSamples.ContainsKey(104), "別個体の時間は前回値に積まない");
+        ProcessInfo reused = snapshot.Processes.Single(p => p.Pid == 104);
+        Assert.AreEqual(0.0, reused.CpuPercent);
+        ProcessInfo normal = snapshot.Processes.Single(p => p.Pid == 100);
+        Assert.IsTrue(normal.CpuPercent > 0, "作成時刻が一致するプロセスは通常どおり計算する");
+    }
+
+    /// <summary>空のイメージ名は .NET の <c>Process.ProcessName</c> と同じ規則で補う（PID 0 は Idle、4 は System、それ以外は数値）。</summary>
+    [TestMethod]
+    public void ProcessProvider_Sample_EmptyImageName_FallsBackLikeDotNet()
+    {
+        Assert.AreEqual("Idle", ProcessProvider.FallbackName(0));
+        Assert.AreEqual("System", ProcessProvider.FallbackName(4));
+        Assert.AreEqual("1234", ProcessProvider.FallbackName(1234));
+
+        // FakeProcessList は最後のプロセスの名前を空にする（pid = 100 + 2 * 4 = 108）。
+        var list = new FakeProcessList(3);
+        using var provider = new ProcessProvider(8, list, (int pid, out ulong c, out ulong u) => { c = 1; u = 0; return false; }, () => false, () => false);
+        provider.Initialize();
+        ProcessSnapshot snapshot = provider.Sample(TimeSpan.FromSeconds(1));
+        Assert.AreEqual("108", snapshot.Processes.Single(p => p.Pid == 108).Name);
+        Assert.AreEqual("alpha", snapshot.Processes.Single(p => p.Pid == 100).Name);
+    }
+
+    /// <summary>昇格しているときだけ SeDebugPrivilege を有効にする（変更前は .NET の ProcessManager が暗黙にしていた）。
+    /// 非昇格では呼ばない。呼ぶのは <c>Initialize</c> の 1 回だけで、失敗しても例外にしない。</summary>
+    [TestMethod]
+    public void ProcessProvider_Initialize_EnablesDebugPrivilegeOnlyWhenElevated()
+    {
+        int calls = 0;
+        using (var elevated = new ProcessProvider(8, new FakeProcessList(1), null, () => true, () => { calls++; return true; }))
+        {
+            elevated.Initialize();
+            elevated.Sample(TimeSpan.FromSeconds(1));
+            Assert.AreEqual(1, calls);
+            Assert.IsTrue(elevated.DebugPrivilegeEnabled);
+        }
+
+        calls = 0;
+        using (var normal = new ProcessProvider(8, new FakeProcessList(1), null, () => false, () => { calls++; return true; }))
+        {
+            normal.Initialize();
+            Assert.AreEqual(0, calls, "非昇格では何もしない");
+            Assert.IsFalse(normal.DebugPrivilegeEnabled);
+        }
+
+        using var failing = new ProcessProvider(8, new FakeProcessList(1), null, () => true, () => throw new InvalidOperationException("x"));
+        failing.Initialize();
+        Assert.IsTrue(failing.IsAvailable);
+        Assert.IsFalse(failing.DebugPrivilegeEnabled);
+    }
+
+    /// <summary>実際の特権の有効化は例外を投げない。非昇格のテスト実行では特権がトークンにないので <c>false</c>、昇格していれば <c>true</c>。</summary>
+    [TestMethod]
+    public void DebugPrivilege_TryEnable_MatchesTheElevationAndDoesNotThrow()
+    {
+        bool elevated = DebugPrivilege.IsProcessElevated();
+        bool enabled = DebugPrivilege.TryEnable();
+        if (!elevated)
+        {
+            Assert.IsFalse(enabled, "非昇格のトークンには SeDebugPrivilege がない");
+        }
+    }
+
+    /// <summary>一覧のプロセスのうち、ハンドルから読んだ作成時刻が一覧の作成時刻と一致する（PID 再利用の照合が通常は通る）。</summary>
+    [TestMethod]
+    public void RealProcessTimes_CreationTimeMatchesTheListedCreateTime()
+    {
+        using var table = new SystemProcessTable();
+        Assert.IsTrue(table.Refresh());
+        int opened = 0;
+        int mismatched = 0;
+        for (int offset = table.First; offset >= 0; offset = table.Next(offset))
+        {
+            nint handle = Kernel32.OpenProcessHandle(Kernel32.PROCESS_QUERY_LIMITED_INFORMATION, false, table.Pid(offset));
+            if (handle == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (Kernel32.GetProcessTimes(handle, out FILETIME creation, out _, out _, out _))
+                {
+                    opened++;
+                    if (creation.ToUInt64() != table.CreateTime(offset))
+                    {
+                        mismatched++;
+                    }
+                }
+            }
+            finally
+            {
+                Kernel32.CloseHandle(handle);
+            }
+        }
+
+        Assert.IsTrue(opened > 20, $"opened={opened}");
+        Assert.IsTrue(mismatched <= 2, $"作成時刻の不一致 {mismatched} / {opened}");
+    }
+
+    /// <summary>圧縮メモリの探索の一覧は、プロバイダの寿命のあいだ使い回す（毎回作って捨てると、前回のバッファの容量を失い、
+    /// 確保と長さ不足の再照会を繰り返す）。初回の拡張のあとは、ネイティブのバッファを確保し直さない。</summary>
+    [TestMethod]
+    public void MemoryProvider_SlowRefresh_ReusesTheNativeProcessBuffer()
+    {
+        using var provider = new MemoryProvider();
+        provider.Initialize();
+        System.Reflection.FieldInfo field = typeof(MemoryProvider).GetField(
+            "_lastSlowRefreshUtc", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        void ForceRefresh()
+        {
+            field.SetValue(provider, DateTime.MinValue);
+            provider.Sample(TimeSpan.FromSeconds(1));
+        }
+
+        ForceRefresh();
+        ForceRefresh();
+        int allocations = provider.ProcessTableForTest.AllocationCount;
+        int capacity = provider.ProcessTableForTest.Capacity;
+        Assert.IsTrue(allocations >= 1 && capacity > 0);
+        for (int i = 0; i < 10; i++) ForceRefresh();
+
+        Assert.AreEqual(allocations, provider.ProcessTableForTest.AllocationCount, "確保し直さない");
+        Assert.AreEqual(capacity, provider.ProcessTableForTest.Capacity);
+    }
+
+    /// <summary>プロセス一覧の表も、初回の拡張のあとは確保し直さない（ProcessProvider）。</summary>
+    [TestMethod]
+    public void SystemProcessTable_Refresh_KeepsItsCapacityAfterTheFirstGrowth()
+    {
+        using var table = new SystemProcessTable();
+        Assert.IsTrue(table.Refresh());
+        Assert.IsTrue(table.Refresh());
+        int allocations = table.AllocationCount;
+        for (int i = 0; i < 20; i++) Assert.IsTrue(table.Refresh());
+        Assert.AreEqual(allocations, table.AllocationCount);
     }
 
     /// <summary>ネイティブのプロセス一覧が <c>Process.GetProcesses()</c> と同じ PID・名前・作成時刻を返す（名前の短縮規則を含む）。</summary>
