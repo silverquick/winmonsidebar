@@ -43,7 +43,7 @@ internal sealed class RemoteThermalProvider : IThermalProvider, IThermalProvider
     {
         public TimeProvider Time { get; init; } = TimeProvider.System;
 
-        /// <summary><c>Process.Start</c> が戻ってから接続を待つ上限。</summary>
+        /// <summary><c>Process.Start</c> が戻ってから接続を待つ上限。接続してから <c>Hello</c> が届くまでの上限にも使う。</summary>
         public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
         /// <summary>接続済みで、新しいフレームがこの時間を超えて届かなければ失敗に数える。</summary>
@@ -261,7 +261,9 @@ internal sealed class RemoteThermalProvider : IThermalProvider, IThermalProvider
         public SensorNameList Names { get; } = new();
         public ISensorHostProcess? Process { get; set; }
         public bool Launched { get; set; }
-        public bool HelloReceived { get; set; }
+        private volatile bool _helloReceived;
+        public bool HelloReceived { get => _helloReceived; set => _helloReceived = value; }
+        public volatile bool HelloTimedOut;
         public bool Mismatch { get; set; }
         public bool FirstSampleLogged { get; set; }
         public SensorHostExitCode? Goodbye { get; set; }
@@ -321,8 +323,27 @@ internal sealed class RemoteThermalProvider : IThermalProvider, IThermalProvider
                 return;
             }
 
-            FrameReadStatus result = await session.Channel.RunReceiveLoopAsync(session).ConfigureAwait(false);
-            if (result == FrameReadStatus.Invalid)
+            // 接続しても Hello が届かなければ（相手が黙っている）、上限で切断する。起動中のまま止まらないようにする。
+            FrameReadStatus result;
+            using (_options.Time.CreateTimer(static state =>
+                   {
+                       var s = (Session)state!;
+                       if (!s.HelloReceived)
+                       {
+                           s.HelloTimedOut = true;
+                           s.Channel.Dispose();
+                       }
+                   }, session, _options.ConnectTimeout, Timeout.InfiniteTimeSpan))
+            {
+                result = await session.Channel.RunReceiveLoopAsync(session).ConfigureAwait(false);
+            }
+
+            if (session.HelloTimedOut)
+            {
+                LogSafe(string.Create(CultureInfo.InvariantCulture,
+                    $"sensor-host: 接続してから {_options.ConnectTimeout.TotalSeconds:0} 秒以内に Hello が届かないため切断する"));
+            }
+            else if (result == FrameReadStatus.Invalid)
             {
                 LogSafe("sensor-host: 壊れたフレームを受け取ったため切断する");
             }

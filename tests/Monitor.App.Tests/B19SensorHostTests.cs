@@ -142,7 +142,7 @@ public sealed class B19SensorHostTests
         }
     }
 
-    private sealed class LogSink
+    internal sealed class LogSink
     {
         public readonly ConcurrentQueue<string> Lines = new();
         public void Write(string line) => Lines.Enqueue(line);
