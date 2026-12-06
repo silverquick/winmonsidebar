@@ -45,6 +45,23 @@ internal static partial class Nvml
     [LibraryImport(Dll, EntryPoint = "nvmlDeviceGetHandleByIndex_v2")]
     public static partial NvmlReturn NvmlDeviceGetHandleByIndex(uint index, out nint device);
 
+    /// <summary>nvml.h の nvmlPciInfo_t（nvmlDeviceGetPciInfo_v3 の構造体）。PCI の識別に使うのは Bus だけだが、
+    /// 書き込まれる領域の大きさを合わせるため全体を定義する。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct NvmlPciInfo
+    {
+        public fixed byte BusIdLegacy[16];
+        public uint Domain;
+        public uint Bus;
+        public uint Device;
+        public uint PciDeviceId;
+        public uint PciSubSystemId;
+        public fixed byte BusId[32];
+    }
+
+    [LibraryImport(Dll, EntryPoint = "nvmlDeviceGetPciInfo_v3")]
+    public static partial NvmlReturn NvmlDeviceGetPciInfo(nint device, out NvmlPciInfo pci);
+
     [LibraryImport(Dll, EntryPoint = "nvmlDeviceGetPowerUsage")]
     public static partial NvmlReturn NvmlDeviceGetPowerUsage(nint device, out uint milliwatts);
 
@@ -62,6 +79,15 @@ internal interface INvmlApi
     Nvml.NvmlReturn GetHandleByIndex(uint index, out nint device);
     Nvml.NvmlReturn GetPowerUsage(nint device, out uint milliwatts);
     Nvml.NvmlReturn GetPowerManagementLimit(nint device, out uint milliwatts);
+
+    /// <summary>デバイスの PCI のドメインとバス番号（B-32）。NVAPI のバス番号との照合に使う。
+    /// 既定は未対応（識別子なし）で、そのときは従来どおりデバイス数が一致するときだけ列挙順で対応付ける。</summary>
+    Nvml.NvmlReturn GetPciBus(nint device, out uint domain, out uint bus)
+    {
+        domain = 0;
+        bus = 0;
+        return Nvml.NvmlReturn.NotSupported;
+    }
 }
 
 /// <summary>nvml.dll を直接呼ぶ実装。</summary>
@@ -75,4 +101,12 @@ internal sealed class NativeNvmlApi : INvmlApi
     public Nvml.NvmlReturn GetHandleByIndex(uint index, out nint device) => Nvml.NvmlDeviceGetHandleByIndex(index, out device);
     public Nvml.NvmlReturn GetPowerUsage(nint device, out uint milliwatts) => Nvml.NvmlDeviceGetPowerUsage(device, out milliwatts);
     public Nvml.NvmlReturn GetPowerManagementLimit(nint device, out uint milliwatts) => Nvml.NvmlDeviceGetPowerManagementLimit(device, out milliwatts);
+
+    public Nvml.NvmlReturn GetPciBus(nint device, out uint domain, out uint bus)
+    {
+        Nvml.NvmlReturn status = Nvml.NvmlDeviceGetPciInfo(device, out Nvml.NvmlPciInfo info);
+        domain = info.Domain;
+        bus = info.Bus;
+        return status;
+    }
 }

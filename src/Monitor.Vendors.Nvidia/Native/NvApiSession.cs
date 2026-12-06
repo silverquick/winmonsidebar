@@ -21,6 +21,14 @@ internal interface INvApiSession
 
     /// <summary>Calls NvAPI_EnumPhysicalGPUs. May throw.</summary>
     NvApi.NvStatus EnumPhysicalGpus(NvApi.NvPhysicalGpuHandle[] handles, out int count);
+
+    /// <summary>GPU の PCI バス番号（NvAPI_GPU_GetBusId。B-32）。取れなければ false。NVML のデバイスとの対応付けに使う。
+    /// 既定は取れない扱いで、そのときは従来どおり列挙順で対応付ける。</summary>
+    bool TryGetBusId(int index, NvApi.NvPhysicalGpuHandle handle, out uint busId)
+    {
+        busId = 0;
+        return false;
+    }
 }
 
 /// <summary>The real driver-backed session.</summary>
@@ -55,5 +63,12 @@ internal sealed class NativeNvApiSession : INvApiSession
         }
 
         return enumPhysicalGpus(handles, out count);
+    }
+
+    public bool TryGetBusId(int index, NvApi.NvPhysicalGpuHandle handle, out uint busId)
+    {
+        busId = 0;
+        NvApi.NvAPI_GPU_GetBusIdDelegate? getBusId = NvApi.GpuGetBusId;
+        return getBusId is not null && getBusId(handle, out busId) == NvApi.NvStatus.Ok;
     }
 }

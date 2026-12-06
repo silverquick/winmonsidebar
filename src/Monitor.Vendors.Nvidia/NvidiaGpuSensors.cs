@@ -59,8 +59,9 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// first successful read and reused afterwards. -1 until discovered.</summary>
     private int _clockVersion = -1;
 
-    /// <summary>NVML のデバイスハンドル（NVAPI の列挙順と 1:1）。NVML と NVAPI はデバイス列挙順が独立
-    /// なので、両方のデバイス数が一致するときだけ対応付けを信頼する（不一致は恒久的に NVML 未使用）。
+    /// <summary>NVML のデバイスハンドル（NVAPI の GPU の添字ごと。0 は対応する NVML のデバイスなし）。
+    /// NVML と NVAPI はデバイスの列挙順が独立なので、PCI のバス番号で対応付ける（B-32、<see cref="PairByPciBus"/>）。
+    /// 識別子が取れないときだけ、両方のデバイス数が一致する場合に列挙順で対応付ける（不一致は恒久的に NVML 未使用）。
     /// 初期化に成功して参照を 1 つ持っている間だけ非 null。バックグラウンドの再初期化が公開する。</summary>
     private volatile NvmlState? _nvml;
 
@@ -68,6 +69,10 @@ public sealed class NvidiaGpuSensors : IDisposable
     {
         public readonly nint[] Handles = handles;
     }
+
+    /// <summary>NVAPI 側の PCI バス番号（GPU の添字ごと）。全 GPU で取れて重複がないときだけ非 null。起動時に 1 回だけ読み、
+    /// NVML の再初期化（B-24）でも同じ値で対応付け直す。</summary>
+    private readonly uint[]? _busIds;
 
     private readonly INvmlApi? _nvmlApi;
     private readonly TimeProvider _time;
@@ -94,8 +99,9 @@ public sealed class NvidiaGpuSensors : IDisposable
     internal bool NvmlReady => _nvml is not null;
 
     private NvidiaGpuSensors(NvApi.NvAPI_UnloadDelegate unload, NvApi.NvPhysicalGpuHandle[] handles, string?[] names, ulong?[] dedicatedTotalBytes, string? driverVersion,
-        INvmlApi? nvmlApi, NvmlState? nvml, bool nvmlPending, bool nvmlShutdownFailed, TimeProvider time)
+        INvmlApi? nvmlApi, NvmlState? nvml, uint[]? busIds, bool nvmlPending, bool nvmlShutdownFailed, TimeProvider time)
     {
+        _busIds = busIds;
         _unload = unload;
         _handles = handles;
         _names = names;
@@ -231,15 +237,17 @@ public sealed class NvidiaGpuSensors : IDisposable
             NvmlState? nvmlState = null;
             bool nvmlPending = false;
             nvmlShutdownFailed = false;
+            uint[]? busIds = null;
             if (nvmlApi is not null)
             {
-                NvmlOutcome outcome = TryInitNvml(nvmlApi, count, ref nvmlShutdownFailed, out nint[]? nvmlHandles);
+                busIds = ReadBusIds(session, handles);
+                NvmlOutcome outcome = TryInitNvml(nvmlApi, count, busIds, ref nvmlShutdownFailed, out nint[]? nvmlHandles);
                 nvmlState = outcome == NvmlOutcome.Ready ? new NvmlState(nvmlHandles!) : null;
                 nvmlPending = outcome == NvmlOutcome.Transient;
                 nvmlOwned = nvmlState is not null;
             }
 
-            var sensors = new NvidiaGpuSensors(unload!, handles, names, dedicatedTotalBytes, driverVersion, nvmlApi, nvmlState, nvmlPending, nvmlShutdownFailed, time ?? TimeProvider.System);
+            var sensors = new NvidiaGpuSensors(unload!, handles, names, dedicatedTotalBytes, driverVersion, nvmlApi, nvmlState, busIds, nvmlPending, nvmlShutdownFailed, time ?? TimeProvider.System);
             nvmlOwned = false;
             ownsReference = false;
             failure = default;
@@ -365,7 +373,7 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// (released by Dispose). Every other exit has released the reference it took (exactly one
     /// nvmlShutdown per successful nvmlInit). Missing nvml.dll / entry point is unsupported; a device-count
     /// mismatch with NVAPI is permanent (pairing cannot be trusted); other failures are transient.</summary>
-    private static NvmlOutcome TryInitNvml(INvmlApi api, int nvApiGpuCount, ref bool shutdownFailed, out nint[]? handles)
+    private static NvmlOutcome TryInitNvml(INvmlApi api, int nvApiGpuCount, uint[]? nvApiBusIds, ref bool shutdownFailed, out nint[]? handles)
     {
         handles = null;
         bool initialized = false;
@@ -396,7 +404,8 @@ public sealed class NvidiaGpuSensors : IDisposable
                 return FromNvmlStatus(status);
             }
 
-            if (nvmlCount != (uint)nvApiGpuCount)
+            // 識別子（PCI のバス番号）がなければ、従来どおりデバイス数が一致するときだけ列挙順で対応付ける。
+            if (nvmlCount != (uint)nvApiGpuCount && nvApiBusIds is null)
             {
                 return NvmlOutcome.Unsupported;
             }
@@ -409,6 +418,25 @@ public sealed class NvidiaGpuSensors : IDisposable
                 {
                     return FromNvmlStatus(status);
                 }
+            }
+
+            // 両方が 1 台のときは対応付けに迷いがないので、識別子を見ない。
+            if (nvApiBusIds is not null && !(nvApiGpuCount == 1 && nvmlCount == 1)
+                && PairByPciBus(api, nvApiBusIds, result, out nint[]? paired, out int matched))
+            {
+                if (matched == 0)
+                {
+                    return NvmlOutcome.Unsupported; // どの GPU とも一致しない: 対応付けを信頼できない
+                }
+
+                handles = paired;
+                initialized = false; // ownership handed to the caller
+                return NvmlOutcome.Ready;
+            }
+
+            if (nvmlCount != (uint)nvApiGpuCount)
+            {
+                return NvmlOutcome.Unsupported;
             }
 
             handles = result;
@@ -429,6 +457,75 @@ public sealed class NvidiaGpuSensors : IDisposable
             {
                 shutdownFailed = true;
             }
+        }
+    }
+
+    /// <summary>NVAPI の各 GPU の PCI バス番号と同じバス番号を持つ NVML のデバイスを探して、NVAPI の添字の順に並べる（B-32）。
+    /// NVML の列挙順は NVAPI と対応しない（NVIDIA が明記している）ため、列挙順では別の GPU の電力を拾いうる。
+    /// 一致が 1 つに定まらない GPU（同じバス番号のデバイスが複数。ドメイン違い）と、一致しない GPU は 0（電力なし）にする。
+    /// NVML の全デバイスで PCI 情報が取れなかったとき（識別子なし）は false を返し、呼び出し側が従来の対応付けへ戻す。</summary>
+    internal static bool PairByPciBus(INvmlApi api, uint[] nvApiBusIds, nint[] nvmlHandles, out nint[]? paired, out int matched)
+    {
+        paired = null;
+        matched = 0;
+        var buses = new uint[nvmlHandles.Length];
+        for (int j = 0; j < nvmlHandles.Length; j++)
+        {
+            if (api.GetPciBus(nvmlHandles[j], out _, out buses[j]) != Nvml.NvmlReturn.Success)
+            {
+                return false;
+            }
+        }
+
+        var result = new nint[nvApiBusIds.Length];
+        for (int i = 0; i < nvApiBusIds.Length; i++)
+        {
+            int found = -1;
+            int hits = 0;
+            for (int j = 0; j < buses.Length; j++)
+            {
+                if (buses[j] == nvApiBusIds[i])
+                {
+                    found = j;
+                    hits++;
+                }
+            }
+
+            if (hits == 1)
+            {
+                result[i] = nvmlHandles[found];
+                matched++;
+            }
+        }
+
+        paired = result;
+        return true;
+    }
+
+    /// <summary>NVAPI の各 GPU の PCI バス番号を読む。1 台でも取れない、または重複があるときは null（NVML との照合には使えない）。</summary>
+    private static uint[]? ReadBusIds(INvApiSession session, NvApi.NvPhysicalGpuHandle[] handles)
+    {
+        try
+        {
+            var ids = new uint[handles.Length];
+            for (int i = 0; i < handles.Length; i++)
+            {
+                if (!session.TryGetBusId(i, handles[i], out ids[i]))
+                {
+                    return null;
+                }
+
+                for (int k = 0; k < i; k++)
+                {
+                    if (ids[k] == ids[i]) return null;
+                }
+            }
+
+            return ids;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -481,7 +578,7 @@ public sealed class NvidiaGpuSensors : IDisposable
                     return;
                 }
 
-                NvmlOutcome outcome = TryInitNvml(_nvmlApi, _handles.Length, ref _nvmlShutdownFailed, out nint[]? handles);
+                NvmlOutcome outcome = TryInitNvml(_nvmlApi, _handles.Length, _busIds, ref _nvmlShutdownFailed, out nint[]? handles);
                 if (outcome == NvmlOutcome.Ready)
                 {
                     _nvml = new NvmlState(handles!);
@@ -830,7 +927,7 @@ public sealed class NvidiaGpuSensors : IDisposable
     /// return milliwatts directly - the same quantities nvidia-smi's power.draw/power.limit report -
     /// so this project uses NVML for this one metric instead of guessing at NVAPI's baseline. Null
     /// (both values) if NVML failed to initialize, the device-count pairing with NVAPI didn't line
-    /// up (see <see cref="TryInitNvml"/>), or the call itself fails.
+    /// up (PCI バス番号 or デバイス数による対応付け。see <see cref="TryInitNvml"/>), or the call itself fails.
     /// </summary>
     private (double? Watts, double? LimitWatts) TryGetPowerWatts(int index)
     {
@@ -843,6 +940,10 @@ public sealed class NvidiaGpuSensors : IDisposable
         try
         {
             nint device = state.Handles[index];
+            if (device == 0)
+            {
+                return (null, null); // この GPU に対応する NVML のデバイスがない（B-32）
+            }
 
             double? watts = null;
             if (_nvmlApi.GetPowerUsage(device, out uint usageMw) == Native.Nvml.NvmlReturn.Success)

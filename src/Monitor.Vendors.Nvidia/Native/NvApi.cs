@@ -57,6 +57,7 @@ internal static partial class NvApi
         public const uint GPU_GetAllClockFrequencies = 0xDCB616C3;
         public const uint GPU_GetDynamicPstatesInfoEx = 0x60DED2ED;
         public const uint GPU_GetMemoryInfoEx = 0xC0599498;
+        public const uint GPU_GetBusId = 0x1BE0B8E5; // nvapi_interface.h の NvAPI_GPU_GetBusId（PCI のバス番号。B-32）
 
         // Private/undocumented - not in NVIDIA's public nvapi_interface.h. Cross-checked between
         // LibreHardwareMonitor and falahati/NvAPIWrapper only. Resolved defensively at runtime.
@@ -360,6 +361,9 @@ internal static partial class NvApi
     public delegate NvStatus NvAPI_GPU_GetMemoryInfoExDelegate(NvPhysicalGpuHandle gpuHandle, ref NvMemoryInfoEx info);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate NvStatus NvAPI_GPU_GetBusIdDelegate(NvPhysicalGpuHandle gpuHandle, out uint busId);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     public delegate NvStatus NvAPI_GPU_GetCoolerSettingsDelegate(NvPhysicalGpuHandle gpuHandle, NvCoolerTarget target, ref NvCoolerSettings settings);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -395,6 +399,8 @@ internal static partial class NvApi
     public static NvAPI_GPU_GetDynamicPstatesInfoExDelegate? GpuGetDynamicPstatesInfoEx => Volatile.Read(ref s_gpuGetDynamicPstatesInfoEx);
     private static NvAPI_GPU_GetMemoryInfoExDelegate? s_gpuGetMemoryInfoEx;
     public static NvAPI_GPU_GetMemoryInfoExDelegate? GpuGetMemoryInfoEx => Volatile.Read(ref s_gpuGetMemoryInfoEx);
+    private static NvAPI_GPU_GetBusIdDelegate? s_gpuGetBusId;
+    public static NvAPI_GPU_GetBusIdDelegate? GpuGetBusId => Volatile.Read(ref s_gpuGetBusId);
     private static NvAPI_GPU_GetCoolerSettingsDelegate? s_gpuGetCoolerSettings;
     public static NvAPI_GPU_GetCoolerSettingsDelegate? GpuGetCoolerSettings => Volatile.Read(ref s_gpuGetCoolerSettings);
     private static NvAPI_GPU_ClientFanCoolersGetStatusDelegate? s_gpuClientFanCoolersGetStatus;
@@ -571,6 +577,7 @@ internal static partial class NvApi
         ResolveOnce(ref s_gpuGetAllClockFrequencies, FunctionId.GPU_GetAllClockFrequencies, out _);
         ResolveOnce(ref s_gpuGetDynamicPstatesInfoEx, FunctionId.GPU_GetDynamicPstatesInfoEx, out _);
         ResolveOnce(ref s_gpuGetMemoryInfoEx, FunctionId.GPU_GetMemoryInfoEx, out _);
+        ResolveOnce(ref s_gpuGetBusId, FunctionId.GPU_GetBusId, out _);
         ResolveOnce(ref s_gpuGetCoolerSettings, FunctionId.GPU_GetCoolerSettings, out _);
         ResolveOnce(ref s_gpuClientFanCoolersGetStatus, FunctionId.GPU_ClientFanCoolersGetStatus, out _);
         ResolveOnce(ref s_gpuClientPowerTopologyGetStatus, FunctionId.GPU_ClientPowerTopologyGetStatus, out _);
