@@ -136,7 +136,7 @@ public sealed class AlertThresholdSettingsTests
         Assert.AreEqual(AlertLevel.None, defaultVm.MemoryAlertLevel);
     }
 
-    // ----- B-33: 型違いの値は、その項目だけを既定値に戻す -----
+    // ----- B-34: 型違いの値は、その項目だけを既定値に戻す -----
 
     [TestMethod]
     public void Lenient_OneWrongTypedThreshold_KeepsEveryOtherSetting()

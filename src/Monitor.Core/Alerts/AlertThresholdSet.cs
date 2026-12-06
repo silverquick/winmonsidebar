@@ -143,7 +143,7 @@ public sealed class AlertThresholdSet
 
     // プロセスの CPU 張り付き（B-12）
     /// <summary>true にすると警告し、折りたたんでもプロセスを計測する。既定は false（従来どおり、折りたたみ中は計測しない）。
-    /// 有効にすると、計測のためのヒープ確保が折りたたみ中も 2 秒ごとに約 1 MB（開発機の実測）増える。</summary>
+    /// 有効にすると、折りたたみ中も 2 秒ごとに計測する（確保の増加は小さい。README の閾値表の注記 6）。</summary>
     public bool ProcessCpuAlertEnabled { get; }
 
     /// <summary>1 コア分を 100 とした CPU 使用率（%）。</summary>
