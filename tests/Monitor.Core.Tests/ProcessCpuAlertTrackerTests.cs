@@ -131,7 +131,7 @@ public sealed class ProcessCpuAlertTrackerTests
         ProcessCpuAlertTracker tracker = Tracker();
         Run(tracker, L(P(1, "a", 99)), 14);
         tracker.Invalidate();
-        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 99)), 14), "失敗の前の 28 秒は引き継がない");
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 99)), 15), "失敗の前の 28 秒は引き継がず、回復の最初の 1 回は数えない");
         Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 1));
         tracker.Invalidate();
         Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 1), "発報済みは保つ");
@@ -203,5 +203,38 @@ public sealed class ProcessCpuAlertTrackerTests
         }
 
         Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before, "正常のときも確保しない");
+    }
+
+    [TestMethod]
+    public void FirstSampleAfterAGap_IsAnAverageOverTheGap_AndDoesNotStartANewCount()
+    {
+        // 回帰: 欠測をはさんだ最初の平均（直前の区間を単独では判定できない）を、新しい継続に足して 28 秒で発報していた。
+        ProcessCpuAlertTracker tracker = Tracker();
+        tracker.Invalidate();
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 99)), 15), "回復の平均 + 続く 28 秒でも発報しない");
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 1), "両端がそろった区間から 30 秒");
+    }
+
+    [TestMethod]
+    public void FirstSampleAfterAGap_DoesNotDisturbAnAlertingProcess()
+    {
+        ProcessCpuAlertTracker tracker = Tracker();
+        Run(tracker, L(P(1, "a", 99)), 15);
+        tracker.Invalidate();
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 1));
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 3));
+    }
+
+    [TestMethod]
+    public void Current_IsAnImmutableValue_ReplacedOnlyWhenTheTargetOrUsageMoves()
+    {
+        ProcessCpuAlertTracker tracker = Tracker();
+        Run(tracker, L(P(1, "a", 99)), 15);
+        ProcessAlertInfo first = tracker.Current!;
+        Run(tracker, L(P(1, "a", 99)), 3);
+        Assert.AreSame(first, tracker.Current, "同じ対象・同じ使用率なら作り直さない");
+        Run(tracker, L(P(1, "a", 90)), 1);
+        Assert.AreNotSame(first, tracker.Current);
+        Assert.AreEqual(99.0, first.CorePercent, 1e-9, "渡した値は後から変わらない");
     }
 }

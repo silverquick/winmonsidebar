@@ -36,6 +36,7 @@ public sealed class ProcessCpuAlertTracker
     private readonly TimeSpan _maxSampleGap;
     private readonly List<Entry> _entries = new();
     private volatile ProcessAlertInfo? _current;
+    private bool _afterGap;
 
     /// <param name="logicalProcessors">論理プロセッサ数（既定は <see cref="Environment.ProcessorCount"/>）。
     /// <see cref="ProcessInfo.CpuPercent"/> は全体を 100 とした値なので、この数を掛けて 1 コア分を 100 とした値に直す。</param>
@@ -57,6 +58,9 @@ public sealed class ProcessCpuAlertTracker
     /// 発報済みの警告は、次の有効な判定まで保つ。</summary>
     public void Invalidate()
     {
+        // 回復後の最初のサンプルの使用率は、欠測をはさんだ平均（直前の区間を単独では判定できない）。表示には使えるが、
+        // 警告の新しい継続には数えない。次の 1 回は、継続を進めず新しく作りもしない。
+        _afterGap = true;
         for (int i = _entries.Count - 1; i >= 0; i--)
         {
             if (_entries[i].Sustained < _duration)
@@ -84,16 +88,18 @@ public sealed class ProcessCpuAlertTracker
             return AlertLevel.None;
         }
 
+        bool baselineOnly = _afterGap;
+        _afterGap = false;
         Span<Entry> entries = CollectionsMarshal.AsSpan(_entries);
         for (int i = 0; i < entries.Length; i++)
         {
             entries[i].Seen = false;
         }
 
-        Observe(top, elapsed);
+        Observe(top, elapsed, baselineOnly);
         if (extra is not null)
         {
-            Observe(extra, elapsed);
+            Observe(extra, elapsed, baselineOnly);
         }
 
         // 見えなくなった（閾値の維持の下限を下回った・候補から外れた・終了した）プロセスを捨てる。
@@ -122,19 +128,17 @@ public sealed class ProcessCpuAlertTracker
 
         Entry w = _entries[worst];
         ProcessAlertInfo? current = _current;
-        if (current is null || current.Pid != w.Pid || !string.Equals(current.Name, w.Name, StringComparison.Ordinal))
+        if (current is null || current.Pid != w.Pid || !string.Equals(current.Name, w.Name, StringComparison.Ordinal)
+            || Math.Abs(current.CorePercent - w.LastCorePercent) >= 1.0)
         {
+            // 対象が変わったか、使用率が 1 ポイント以上動いたときだけ作る（変更しない値。公開と一緒に受け渡すため）。
             _current = new ProcessAlertInfo(w.Pid, w.Name, w.LastCorePercent);
-        }
-        else
-        {
-            current.CorePercent = w.LastCorePercent;
         }
 
         return AlertLevel.Caution;
     }
 
-    private void Observe(IReadOnlyList<ProcessInfo> processes, TimeSpan elapsed)
+    private void Observe(IReadOnlyList<ProcessInfo> processes, TimeSpan elapsed, bool baselineOnly)
     {
         for (int i = 0; i < processes.Count; i++)
         {
@@ -151,7 +155,10 @@ public sealed class ProcessCpuAlertTracker
                 ref Entry entry = ref CollectionsMarshal.AsSpan(_entries)[index];
                 if (corePercent >= _threshold)
                 {
-                    entry.Sustained += elapsed;
+                    if (!baselineOnly)
+                    {
+                        entry.Sustained += elapsed;
+                    }
                 }
                 else if (entry.Sustained < _duration)
                 {
@@ -162,7 +169,7 @@ public sealed class ProcessCpuAlertTracker
                 entry.LastCorePercent = corePercent;
                 entry.Seen = true;
             }
-            else if (corePercent >= _threshold)
+            else if (corePercent >= _threshold && !baselineOnly)
             {
                 // 新しく閾値以上になった。この間隔の計測値が閾値以上だったので、継続はこの間隔から数える。
                 _entries.Add(new Entry { Pid = p.Pid, Name = p.Name, Sustained = elapsed, LastCorePercent = corePercent, Seen = true });

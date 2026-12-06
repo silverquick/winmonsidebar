@@ -198,4 +198,40 @@ public sealed class AlertThresholdSettingsTests
     }
 
     private static string? AppSettingsCanBeSerialized(AppSettings s) => JsonSerializer.Serialize(s, AppSettingsJsonContext.Default.AppSettings);
+
+    [TestMethod]
+    public void Lenient_DuplicateKeys_AreResolvedLikeTheNormalReader_NotDroppedAsAWhole()
+    {
+        // 回帰: 重複キーと型違いが同居すると、救済中の ArgumentException で全設定が既定値に戻っていた。
+        string json = """
+            {
+              "TopProcessCount": 3,
+              "TopProcessCount": 4,
+              "AlertThresholds": { "CpuTemperature": { "Caution": "80", "Critical": 90, "Critical": 91 } }
+            }
+            """;
+        AppSettings plain = JsonSerializer.Deserialize("""{ "TopProcessCount": 3, "TopProcessCount": 4 }""", AppSettingsJsonContext.Default.AppSettings)!;
+        AppSettings? settings = SettingsStore.ParseLeniently(json);
+        Assert.IsNotNull(settings);
+        settings.Normalize();
+        Assert.AreEqual(plain.TopProcessCount, settings.TopProcessCount, "通常の読み込みと同じく最後のキーを採用する");
+        Assert.AreEqual(4, settings.TopProcessCount);
+        AlertThresholdSet t = settings.ResolveAlertThresholds();
+        Assert.AreEqual(85.0, t.CpuTempCautionC, "型違いの項目だけが既定値");
+        Assert.AreEqual(91.0, t.CpuTempCriticalC);
+    }
+
+    [TestMethod]
+    public void Lenient_NullsCommentsAndNestedArrays_AreReadAsTheNormalReaderDoes()
+    {
+        AppSettings? settings = SettingsStore.ParseLeniently("""
+            { // コメント
+              "HiddenSensors": ["a", "b"], "SensorAliases": { "x": "y" }, "Edge": null,
+              "AlertThresholds": { "Hdd": { "TemperatureCaution": "bad" } },
+            }
+            """);
+        Assert.IsNotNull(settings);
+        Assert.HasCount(2, settings.HiddenSensors);
+        Assert.AreEqual("y", settings.SensorAliases["x"]);
+    }
 }

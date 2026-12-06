@@ -110,13 +110,15 @@ public sealed class B12NetworkProcessAlertTests
     private static MetricsHub ProcessHub() => MetricsHub.CreateForTest(new MetricsHubOptions { Thresholds = ProcessAlertEnabled });
 
     /// <summary>トラッカーに 1 コア分の張り付きを 30 秒入力して、警告中の対象を作る。</summary>
-    private static void Peg(MetricsHub hub, int pid, string name)
+    private static ProcessAlertInfo Peg(MetricsHub hub, int pid, string name)
     {
         ProcessInfo[] top = [Proc(pid, name, 99.0 / Environment.ProcessorCount)];
         for (int i = 0; i < 16; i++)
         {
             hub.ProcessAlertTrackerForTest.Update(top, null, TimeSpan.FromSeconds(2));
         }
+
+        return hub.ProcessAlertTrackerForTest.Current!;
     }
 
     [STATestMethod]
@@ -129,16 +131,16 @@ public sealed class B12NetworkProcessAlertTests
         Assert.AreEqual(AlertLevel.None, vm.ProcessAlertLevel);
         Assert.AreEqual("上位 8 件", vm.ProcessSummary);
 
-        Peg(hub, 4242, "stuck");
+        ProcessAlertInfo info = Peg(hub, 4242, "stuck");
         var stuck = normal with { Timestamp = normal.Timestamp.AddSeconds(1), ProcessAlertLevel = AlertLevel.Caution };
-        hub.PublishSnapshotForTest(stuck);
+        hub.PublishSnapshotForTest(stuck, processInfo: info);
         vm.ApplyLatestSnapshot();
         Assert.AreEqual(AlertLevel.Caution, vm.ProcessAlertLevel);
         Assert.AreEqual("stuck が CPU を占有", vm.ProcessSummary);
         Assert.IsFalse(vm.ProcessPulseSuppressed);
 
         string summary = vm.ProcessSummary;
-        hub.PublishSnapshotForTest(stuck with { Timestamp = normal.Timestamp.AddSeconds(2) });
+        hub.PublishSnapshotForTest(stuck with { Timestamp = normal.Timestamp.AddSeconds(2) }, processInfo: info);
         vm.ApplyLatestSnapshot();
         Assert.AreSame(summary, vm.ProcessSummary, "同じプロセスの間は文字列を作り直さない");
 
@@ -152,20 +154,20 @@ public sealed class B12NetworkProcessAlertTests
     public void Process_Collapsed_StillShowsTheWarning_AndUnavailableShowsDash()
     {
         MetricsHub hub = ProcessHub();
-        Peg(hub, 7, "loop");
+        ProcessAlertInfo info = Peg(hub, 7, "loop");
         var stuck = MetricsSnapshot.Empty with { ProcessAlertLevel = AlertLevel.Caution };
-        hub.PublishSnapshotForTest(stuck);
+        hub.PublishSnapshotForTest(stuck, processInfo: info);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(processExpanded: false), _ => { });
         Assert.AreEqual(AlertLevel.Caution, vm.ProcessAlertLevel);
         Assert.AreEqual("loop が CPU を占有", vm.ProcessSummary);
 
-        hub.PublishSnapshotForTest(stuck with { Timestamp = stuck.Timestamp.AddSeconds(1), UnavailableSources = MetricSources.Processes });
+        hub.PublishSnapshotForTest(stuck with { Timestamp = stuck.Timestamp.AddSeconds(1), UnavailableSources = MetricSources.Processes }, processInfo: info);
         vm.ApplyLatestSnapshot();
         Assert.AreEqual(AlertLevel.None, vm.ProcessAlertLevel);
         Assert.AreEqual("—", vm.ProcessSummary);
         Assert.IsTrue(vm.ProcessPulseSuppressed);
 
-        hub.PublishSnapshotForTest(stuck with { Timestamp = stuck.Timestamp.AddSeconds(2) });
+        hub.PublishSnapshotForTest(stuck with { Timestamp = stuck.Timestamp.AddSeconds(2) }, processInfo: info);
         vm.ApplyLatestSnapshot();
         Assert.AreEqual("loop が CPU を占有", vm.ProcessSummary);
         Assert.IsTrue(vm.ProcessPulseSuppressed, "復帰の最初の更新はパルスしない");
@@ -234,7 +236,7 @@ public sealed class B12NetworkProcessAlertTests
         finally { await hub.DisposeAsync(); }
 
         Assert.AreEqual(AlertLevel.Caution, hub.Latest!.NetworkAlertLevel);
-        Assert.AreEqual("Ethernet", hub.NetworkLinkLostName);
+        Assert.AreEqual("Ethernet", hub.LatestAlertDetails.NetworkLinkName);
         string[] logged = lines.ToArray();
         Assert.AreEqual(1, logged.Count(l => l.Contains("発報 Network", StringComparison.Ordinal)));
         StringAssert.Contains(logged.Single(l => l.Contains("Network", StringComparison.Ordinal)), "last in use: Ethernet");
@@ -327,5 +329,41 @@ public sealed class B12NetworkProcessAlertTests
         }
 
         Assert.Inconclusive("5 秒のあいだ、上位 1 件の外に CPU を使うプロセスが見つからなかった。");
+    }
+
+    // ----- B-13: 遷移ログの原因は、レベルと同じ公開で確定する -----
+
+    [TestMethod]
+    public void Hub_ReleaseLog_NamesTheAlertedCause_NotTheLaterOne()
+    {
+        var lines = new List<string>();
+        var hub = MetricsHub.CreateForTest(new MetricsHubOptions { AlertLog = lines.Add, Thresholds = ProcessAlertEnabled });
+        ProcessAlertInfo info = Peg(hub, 9, "stuck");
+        MetricsSnapshot caution = MetricsSnapshot.Empty with { NetworkAlertLevel = AlertLevel.Caution, ProcessAlertLevel = AlertLevel.Caution };
+        hub.PublishSnapshotForTest(caution, networkName: "Ethernet", processInfo: info);
+        // 解除の公開: 切り替わった先の Wi-Fi が最新のアダプターで、プロセスは終了して対象が無い。
+        hub.PublishSnapshotForTest(caution with { Timestamp = caution.Timestamp.AddSeconds(1), NetworkAlertLevel = AlertLevel.None, ProcessAlertLevel = AlertLevel.None },
+            networkName: "Wi-Fi", processInfo: null);
+
+        string network = lines.Single(l => l.Contains("解除 Network", StringComparison.Ordinal));
+        string process = lines.Single(l => l.Contains("解除 Process", StringComparison.Ordinal));
+        StringAssert.Contains(network, "last in use: Ethernet");
+        StringAssert.Contains(process, "process stuck (pid 9)");
+        Assert.IsTrue(hub.TryGetLatest(out MetricsSnapshot latest, out AlertDetails details));
+        Assert.AreEqual(AlertLevel.None, latest.NetworkAlertLevel);
+        Assert.AreEqual("Wi-Fi", details.NetworkLinkName, "UI が読む組は、同じ公開のもの");
+        Assert.IsNull(details.Process);
+    }
+
+    // ----- NVMe と IsSsd の食い違い（仕様として明記したもの） -----
+
+    [TestMethod]
+    public void NvmeBus_WithTheSsdFlagFalse_UsesTheNvmeDefaultTemperature()
+    {
+        // バス種別 NVMe を IsSsd より優先する。食い違う構成で、申告温度が無いときの既定は HDD の 55/65°C から
+        // NVMe の 70/80°C に変わる（README に明記）。
+        AlertThresholdSet t = AlertThresholdSet.Default;
+        Assert.AreEqual(AlertLevel.None, AlertEvaluator.DiskTemperature(t, 66, null, null, t.ForDisk("NVMe", isSsd: false)));
+        Assert.AreEqual(AlertLevel.Critical, AlertEvaluator.DiskTemperature(t, 66, null, null, t.ForDisk("SATA", isSsd: false)));
     }
 }

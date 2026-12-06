@@ -16,22 +16,13 @@ public sealed class AlertSnapshotObserver
     private readonly object _gate = new();
     private readonly AlertThresholdSet _thresholds;
 
-    private readonly NetworkLinkAlertTracker? _networkTracker;
-    private readonly ProcessCpuAlertTracker? _processTracker;
-
     /// <param name="thresholds">警告の閾値（既定は <see cref="AlertThresholdSet.Default"/>）。</param>
-    /// <param name="networkTracker">リンク切断の警告の詳細（アダプター名）を読むトラッカー。</param>
-    /// <param name="processTracker">CPU 張り付きの警告の詳細（プロセス）を読むトラッカー。</param>
-    public AlertSnapshotObserver(
-        AlertThresholdSet? thresholds = null, NetworkLinkAlertTracker? networkTracker = null, ProcessCpuAlertTracker? processTracker = null)
-    {
-        _thresholds = thresholds ?? AlertThresholdSet.Default;
-        _networkTracker = networkTracker;
-        _processTracker = processTracker;
-    }
+    public AlertSnapshotObserver(AlertThresholdSet? thresholds = null) => _thresholds = thresholds ?? AlertThresholdSet.Default;
 
     /// <summary>スナップショットを評価し、遷移があれば記録する 1 行ずつの文字列を返す（無ければ null）。</summary>
-    public string[]? Observe(MetricsSnapshot snapshot)
+    /// <param name="details">スナップショットと同じ公開で確定した警告の原因（リンク切断のアダプター・張り付いているプロセス）。
+    /// レベルと同じ公開の組なので、別のレーンの公開が間に入っても原因はずれない。</param>
+    public string[]? Observe(MetricsSnapshot snapshot, AlertDetails? details = null)
     {
         lock (_gate)
         {
@@ -41,8 +32,8 @@ public sealed class AlertSnapshotObserver
             ObserveMemory(snapshot);
             ObserveThermal(snapshot);
             ObserveStorage(snapshot);
-            ObserveNetwork(snapshot);
-            ObserveProcess(snapshot);
+            ObserveNetwork(snapshot, details);
+            ObserveProcess(snapshot, details);
             return _lines.Count == 0 ? null : _lines.ToArray();
         }
     }
@@ -123,7 +114,7 @@ public sealed class AlertSnapshotObserver
                 : new AlertCause(AlertCauseKind.CoolingFaultMotherboard, 0, null, board ?? double.NaN)));
     }
 
-    private void ObserveNetwork(MetricsSnapshot s)
+    private void ObserveNetwork(MetricsSnapshot s, AlertDetails? details)
     {
         if (IsUnavailable(s, MetricSources.Network))
         {
@@ -133,17 +124,17 @@ public sealed class AlertSnapshotObserver
         // リンク切断の判定は Hub のサンプルごとに NetworkLinkAlertTracker が付けたレベル（スナップショットの NetworkAlertLevel）を使う（状態を持つため、ここでは再判定しない）。
         Add(_log.Update(
             AlertSection.Network, s.NetworkAlertLevel, true,
-            new AlertCause(AlertCauseKind.NetworkLinkDown, 0, _networkTracker?.LastInUse, double.NaN)));
+            new AlertCause(AlertCauseKind.NetworkLinkDown, 0, details?.NetworkLinkName, double.NaN)));
     }
 
-    private void ObserveProcess(MetricsSnapshot s)
+    private void ObserveProcess(MetricsSnapshot s, AlertDetails? details)
     {
         if (IsUnavailable(s, MetricSources.Processes))
         {
             return;
         }
 
-        ProcessAlertInfo? info = _processTracker?.Current;
+        ProcessAlertInfo? info = details?.Process;
         Add(_log.Update(
             AlertSection.Process, s.ProcessAlertLevel, true,
             info is null ? default : new AlertCause(AlertCauseKind.ProcessCpu, info.Pid, info.Name, info.CorePercent)));

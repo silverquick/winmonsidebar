@@ -111,7 +111,7 @@ public static class SettingsStore
     /// </summary>
     internal static AppSettings? ParseLeniently(string json)
     {
-        if (JsonNode.Parse(json) is not JsonObject root)
+        if (ParseLastWins(json) is not JsonObject root)
         {
             throw new JsonException("設定のルートがオブジェクトではありません。");
         }
@@ -124,6 +124,57 @@ public static class SettingsStore
         }
 
         return root.Deserialize(AppSettingsJsonContext.Default.AppSettings);
+    }
+
+    /// <summary>
+    /// JSON を <see cref="JsonNode"/> に読む。同じキーが複数あるときは、通常の読み込み（<see cref="JsonSerializer"/>）と同じく
+    /// 最後のものを採用する（<see cref="JsonNode.Parse(string, JsonNodeOptions?, JsonDocumentOptions)"/> は重複キーで例外になるため、
+    /// 型違いの救済中に無関係な設定まで捨てないよう自前で読む）。構文エラーは <see cref="JsonException"/>。
+    /// </summary>
+    internal static JsonNode? ParseLastWins(string json)
+    {
+        var reader = new Utf8JsonReader(System.Text.Encoding.UTF8.GetBytes(json), new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        if (!reader.Read())
+        {
+            throw new JsonException("設定が空です。");
+        }
+
+        JsonNode? node = ReadNode(ref reader);
+        if (reader.Read())
+        {
+            throw new JsonException("設定の末尾に余分な内容があります。");
+        }
+
+        return node;
+    }
+
+    private static JsonNode? ReadNode(ref Utf8JsonReader reader)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.StartObject:
+                var obj = new JsonObject();
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                {
+                    string name = reader.GetString()!;
+                    reader.Read();
+                    obj[name] = ReadNode(ref reader); // 同じキーは後のもので置き換える
+                }
+
+                return obj;
+            case JsonTokenType.StartArray:
+                var array = new JsonArray();
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                {
+                    array.Add(ReadNode(ref reader));
+                }
+
+                return array;
+            case JsonTokenType.Null:
+                return null;
+            default:
+                return JsonValue.Create(JsonElement.ParseValue(ref reader));
+        }
     }
 
     private static void DropInvalidMembers(JsonObject root, JsonObject node, List<string> path, List<string> dropped)

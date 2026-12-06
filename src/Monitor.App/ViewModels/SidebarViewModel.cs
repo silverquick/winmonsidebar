@@ -121,9 +121,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         _clockTimer.Start();
         HeaderTime = DateTime.Now.ToString("HH:mm:ss");
 
-        if (_hub.Latest is MetricsSnapshot latest)
+        if (_hub.TryGetLatest(out MetricsSnapshot latest, out AlertDetails details))
         {
-            Apply(latest);
+            Apply(latest, details);
             _lastAppliedSnapshotTimestamp = latest.Timestamp;
         }
     }
@@ -700,10 +700,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
     internal void ApplyLatestSnapshot()
     {
-        MetricsSnapshot? latest = _hub.Latest;
-        if (latest is not null && latest.Timestamp != _lastAppliedSnapshotTimestamp)
+        if (_hub.TryGetLatest(out MetricsSnapshot latest, out AlertDetails details) && latest.Timestamp != _lastAppliedSnapshotTimestamp)
         {
-            Apply(latest);
+            Apply(latest, details);
             _lastAppliedSnapshotTimestamp = latest.Timestamp;
         }
     }
@@ -723,7 +722,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void Apply(MetricsSnapshot s)
+    private void Apply(MetricsSnapshot s, AlertDetails details)
     {
         UpdateAvailability(s);
         ApplyCpu(s.Cpu, s.Thermal);
@@ -731,7 +730,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         ApplyMemory(s.Memory);
         ApplyStorage(s.Disk, s.Volumes, s.Thermal);
         ApplyNetwork(s.Network, s.NetworkAlertLevel);
-        ApplyProcessAlert(s.ProcessAlertLevel);
+        ApplyProcessAlert(s.ProcessAlertLevel, details.Process);
 
         // モジュール、ページファイル、温度、プロセスは低頻度プロバイダが返す同じリスト/インスタンスを
         // fast tick にそのまま載せている。参照が変わった時だけ行 VM を作り直す。
@@ -1582,7 +1581,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private const string NetworkLinkDownSummary = "リンク切断";
 
     /// <summary>プロセスの CPU 張り付きの警告を見出しに反映する（折りたたみ中も更新）。要約は警告の対象のプロセスに替える。</summary>
-    private void ApplyProcessAlert(AlertLevel level)
+    private void ApplyProcessAlert(AlertLevel level, ProcessAlertInfo? info)
     {
         bool unavailable = IsUnavailable(MetricSources.Processes);
         ProcessPulseSuppressed = NextPulseSuppressed(unavailable, ref _processWasUnavailable);
@@ -1594,7 +1593,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
 
         // 警告の対象はトラッカーから読む（スナップショットには載せない）。対象が取れなければ、要約は通常のまま。
-        ProcessAlertInfo? alert = level == AlertLevel.None ? null : _hub.ProcessAlertInfo;
+        ProcessAlertInfo? alert = level == AlertLevel.None ? null : info;
         ProcessAlertLevel = level;
         if (alert is null)
         {

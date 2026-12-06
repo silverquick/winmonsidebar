@@ -80,6 +80,9 @@ public sealed class MetricsHub : IAsyncDisposable
     private NetworkSnapshot _lastNetwork = NetworkSnapshot.Empty;
     private AlertLevel _lastNetworkAlert;
     private AlertLevel _lastProcessAlert;
+    private string? _lastNetworkName;
+    private ProcessAlertInfo? _lastProcessInfo;
+    private AlertDetails _details = AlertDetails.None;
     private GpuSnapshot _lastGpu = GpuSnapshot.Empty;
     private ProcessSnapshot _lastProcesses = ProcessSnapshot.Empty;
     private ThermalSnapshot _lastThermal = ThermalSnapshot.Empty;
@@ -128,7 +131,7 @@ public sealed class MetricsHub : IAsyncDisposable
         _processAlertTracker = new ProcessCpuAlertTracker(options.Thresholds);
         _alertObserver = options.AlertLog is null
             ? null
-            : new AlertSnapshotObserver(options.Thresholds, _networkAlertTracker, _processAlertTracker);
+            : new AlertSnapshotObserver(options.Thresholds);
         _cpu = cpu;
         _memory = memory;
         _disk = disk;
@@ -175,11 +178,34 @@ public sealed class MetricsHub : IAsyncDisposable
     /// <summary>警告の閾値（B-06）。ViewModel が表示側の判定に使う。</summary>
     public AlertThresholdSet Thresholds => _options.Thresholds;
 
-    /// <summary>リンク切断の警告中に、最後に使っていた物理アダプターの名前（B-12）。</summary>
-    public string? NetworkLinkLostName => _networkAlertTracker.LastInUse;
+    /// <summary>最新のスナップショットと、それと同じ公開で確定した警告の原因の組（B-12）。警告レベルと原因が食い違わない。</summary>
+    public bool TryGetLatest(out MetricsSnapshot snapshot, out AlertDetails details)
+    {
+        lock (_snapshotLock)
+        {
+            details = _details;
+            if (_latest is MetricsSnapshot latest)
+            {
+                snapshot = latest;
+                return true;
+            }
 
-    /// <summary>プロセスの CPU 張り付きの警告中の対象（B-12）。警告中でなければ null。</summary>
-    public ProcessAlertInfo? ProcessAlertInfo => _processAlertTracker.Current;
+            snapshot = null!;
+            return false;
+        }
+    }
+
+    /// <summary>最新の公開で確定した警告の原因（B-12）。</summary>
+    public AlertDetails LatestAlertDetails
+    {
+        get
+        {
+            lock (_snapshotLock)
+            {
+                return _details;
+            }
+        }
+    }
 
     internal ProcessCpuAlertTracker ProcessAlertTrackerForTest => _processAlertTracker;
 
@@ -247,11 +273,16 @@ public sealed class MetricsHub : IAsyncDisposable
                     NetworkSnapshot network = SampleSafe(_network, _networkFailures, elapsed, _lastNetwork);
                     // 取得成功時だけリンク切断の警告を更新する。失敗時は前回のレベルを保ち、切断の観測時間は数え直す（B-12）。
                     AlertLevel? networkAlert = null;
-                    if (!_networkFailures.HasFailures) networkAlert = UpdateNetworkAlertSafe(network, elapsed);
+                    string? networkName = null;
+                    if (!_networkFailures.HasFailures)
+                    {
+                        networkAlert = UpdateNetworkAlertSafe(network, elapsed);
+                        networkName = _networkAlertTracker.LastInUse; // レベルと同じレーンの同じ時点で読み、同じ公開で確定させる
+                    }
                     else _networkAlertTracker.Invalidate();
                     GpuSnapshot gpu = SampleSafe(_gpu, _gpuFailures, elapsed, _lastGpu);
 
-                    Publish(cpu: cpu, memory: memory, disk: disk, network: network, gpu: gpu, appendHistory: true, networkAlert: networkAlert,
+                    Publish(cpu: cpu, memory: memory, disk: disk, network: network, gpu: gpu, appendHistory: true, networkAlert: networkAlert, networkName: networkName,
                         updatedSources: MetricSources.Fast,
                         unavailableSources: Unavailable(_cpuFailures, MetricSources.Cpu)
                             | Unavailable(_memoryFailures, MetricSources.Memory)
@@ -357,12 +388,14 @@ public sealed class MetricsHub : IAsyncDisposable
                 // 折りたたんでも計測する。
                 bool enabled = Volatile.Read(ref _processSamplingEnabled) != 0 || _options.Thresholds.ProcessCpuAlertEnabled;
                 AlertLevel? processAlert = AlertLevel.None;
+                ProcessAlertInfo? processInfo = null;
                 if (enabled)
                 {
                     last = SampleSafe(_processes, _processFailures, elapsed, last);
                     if (!_processFailures.HasFailures)
                     {
                         processAlert = UpdateProcessAlertSafe(last, elapsed);
+                        processInfo = processAlert == AlertLevel.None ? null : _processAlertTracker.Current;
                     }
                     else
                     {
@@ -371,7 +404,7 @@ public sealed class MetricsHub : IAsyncDisposable
                     }
                 }
 
-                Publish(processes: enabled ? last : ProcessSnapshot.Empty, updatedSources: MetricSources.Processes, unavailableSources: Unavailable(_processFailures, MetricSources.Processes), processAlert: processAlert);
+                Publish(processes: enabled ? last : ProcessSnapshot.Empty, updatedSources: MetricSources.Processes, unavailableSources: Unavailable(_processFailures, MetricSources.Processes), processAlert: processAlert, processInfo: processInfo);
                 _processLaneFailures.RecordSuccess();
             }
             catch (Exception ex) when (!IsCancellation(ex, token))
@@ -450,7 +483,9 @@ public sealed class MetricsHub : IAsyncDisposable
         MetricSources updatedSources = MetricSources.None,
         MetricSources unavailableSources = MetricSources.None,
         AlertLevel? networkAlert = null,
-        AlertLevel? processAlert = null)
+        AlertLevel? processAlert = null,
+        string? networkName = null,
+        ProcessAlertInfo? processInfo = null)
     {
         MetricsSnapshot snapshot;
         string[]? alertLines = null;
@@ -468,6 +503,15 @@ public sealed class MetricsHub : IAsyncDisposable
             _lastVolumes = volumes ?? _lastVolumes;
             _lastNetworkAlert = networkAlert ?? _lastNetworkAlert;
             _lastProcessAlert = processAlert ?? _lastProcessAlert;
+            // 原因はレベルと同じ公開で確定させる（レベルを更新したレーンが、そのときの対象を一緒に渡す）。別のレーンの公開が
+            // 間に入っても、古いレベルと新しい対象の組にならない（B-13 の解除の原因がずれない）。
+            if (networkAlert is not null) _lastNetworkName = networkName;
+            if (processAlert is not null) _lastProcessInfo = processInfo;
+            if (!string.Equals(_details.NetworkLinkName, _lastNetworkName, StringComparison.Ordinal)
+                || !ReferenceEquals(_details.Process, _lastProcessInfo))
+            {
+                _details = new AlertDetails(_lastNetworkName, _lastProcessInfo);
+            }
 
             snapshot = new MetricsSnapshot(
                 Timestamp: DateTimeOffset.UtcNow,
@@ -493,7 +537,7 @@ public sealed class MetricsHub : IAsyncDisposable
                 // 書き込みの順も判定の順に揃えるため、書き込み用のロックはここで先に取ってから受け渡す。
                 try
                 {
-                    alertLines = _alertObserver.Observe(snapshot);
+                    alertLines = _alertObserver.Observe(snapshot, _details);
                     _alertObserverFailures.RecordSuccess();
                 }
                 catch (Exception ex)
@@ -694,7 +738,7 @@ public sealed class MetricsHub : IAsyncDisposable
             volumes ?? new NullMetricProvider<IReadOnlyList<VolumeSnapshot>>(Array.Empty<VolumeSnapshot>()));
 
     /// <summary>テスト用にスナップショットを直接発行・履歴追加する。</summary>
-    internal void PublishSnapshotForTest(MetricsSnapshot snapshot, bool appendHistory = true)
+    internal void PublishSnapshotForTest(MetricsSnapshot snapshot, bool appendHistory = true, string? networkName = null, ProcessAlertInfo? processInfo = null)
     {
         Publish(
             cpu: snapshot.Cpu,
@@ -707,7 +751,8 @@ public sealed class MetricsHub : IAsyncDisposable
             volumes: snapshot.Volumes,
             appendHistory: appendHistory,
             updatedSources: MetricSources.All, unavailableSources: snapshot.UnavailableSources,
-            networkAlert: snapshot.NetworkAlertLevel, processAlert: snapshot.ProcessAlertLevel);
+            networkAlert: snapshot.NetworkAlertLevel, processAlert: snapshot.ProcessAlertLevel,
+            networkName: networkName, processInfo: processInfo);
     }
 
     private void DisposeProvider<T>(IMetricProvider<T> provider)
