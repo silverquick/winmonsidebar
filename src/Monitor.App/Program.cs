@@ -15,7 +15,13 @@ public static class Program
     {
         if (SensorHostArguments.IsSensorHost(args))
         {
-            return RunSensorHost(args);
+            int code = RunSensorHost(args);
+
+            // LibreHardwareMonitor がフォアグラウンド スレッドを残しても、ホストのプロセスが残らないよう明示的に終える。
+            // テストは SensorHostMain.Run を直接呼ぶので、ここ（入口）だけで終了する。
+            Console.Out.Flush();
+            Environment.Exit(code);
+            return code;
         }
 
         return RunUi();

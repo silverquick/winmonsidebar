@@ -210,7 +210,7 @@ public static class ThermalWire
 
     /// <summary>
     /// <see cref="WireMessageType.Configure"/> のフレームを書き、フレーム全体のバイト数を返す。上限（別名 <see cref="MaxAliases"/> 組、
-    /// 非表示 <see cref="MaxHiddenSensors"/> 件、各 <see cref="MaxStringChars"/> 文字）を超える項目は送らず、
+    /// 非表示 <see cref="MaxHiddenSensors"/> 件、各 <see cref="MaxStringChars"/> 文字、フレーム全体 <see cref="MaxPayload"/> バイト）を超える項目は送らず、
     /// その件数を <paramref name="dropped"/> に返す（UI がログに残す）。
     /// </summary>
     public static int EncodeConfigure(
@@ -230,8 +230,10 @@ public static class ThermalWire
             foreach (KeyValuePair<string, string> pair in aliases)
             {
                 if (aliasCount >= MaxAliases || pair.Key is null || pair.Value is null ||
-                    pair.Key.Length > MaxStringChars || pair.Value.Length > MaxStringChars)
+                    pair.Key.Length > MaxStringChars || pair.Value.Length > MaxStringChars ||
+                    writer.Remaining - (4 + (pair.Key.Length + pair.Value.Length) * 2) < 2)
                 {
+                    // 最後の条件は、フレームの上限（MaxPayload）に収まらない分。非表示の件数（2 バイト）の分を残す。
                     dropped++;
                     continue;
                 }
@@ -252,7 +254,8 @@ public static class ThermalWire
             for (int i = 0; i < hiddenSensors.Count; i++)
             {
                 string entry = hiddenSensors[i];
-                if (hiddenCount >= MaxHiddenSensors || entry is null || entry.Length > MaxStringChars)
+                if (hiddenCount >= MaxHiddenSensors || entry is null || entry.Length > MaxStringChars ||
+                    writer.Remaining < 2 + entry.Length * 2)
                 {
                     dropped++;
                     continue;

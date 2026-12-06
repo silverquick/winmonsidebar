@@ -161,6 +161,25 @@ public sealed class ThermalWireTests
         Assert.IsFalse(ThermalWire.TryDecodeConfigure(Payload(frame)[..^1], out _, out _));
     }
 
+    [TestMethod]
+    public void Configure_AliasesExceedingFrameLimit_AreDroppedByEncodedSize()
+    {
+        // 256 組 x (256 + 256 文字) x 2 バイトは 64 KiB を超える。
+        var aliases = new Dictionary<string, string>();
+        for (int i = 0; i < ThermalWire.MaxAliases; i++)
+        {
+            aliases[i.ToString("D3") + new string('k', ThermalWire.MaxStringChars - 3)] = new string('v', ThermalWire.MaxStringChars);
+        }
+
+        var hidden = Enumerable.Range(0, ThermalWire.MaxHiddenSensors).Select(i => i.ToString("D3") + new string('h', ThermalWire.MaxStringChars - 3)).ToList();
+        int frame = ThermalWire.EncodeConfigure(_buffer, aliases, hidden, out int dropped);
+        Assert.IsTrue(frame > 0, "フレームに収まる分だけ送る");
+        Assert.IsTrue(dropped > 0);
+        Assert.IsTrue(ThermalWire.TryDecodeConfigure(Payload(frame), out Dictionary<string, string> a, out List<string> h));
+        Assert.IsTrue(a.Count < ThermalWire.MaxAliases);
+        Assert.AreEqual(ThermalWire.MaxAliases + ThermalWire.MaxHiddenSensors, a.Count + h.Count + dropped);
+    }
+
     // ================= Names / ThermalSample =================
 
     [TestMethod]

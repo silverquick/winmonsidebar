@@ -384,6 +384,7 @@ internal sealed class RemoteThermalProvider : IThermalProvider, IThermalProvider
                     return false;
                 }
 
+                message = SanitizeHostLog(message);
                 LogSafe(level switch
                 {
                     SensorHostLogLevel.Warning => "sensor-host: [warning] " + message,
@@ -441,6 +442,12 @@ internal sealed class RemoteThermalProvider : IThermalProvider, IThermalProvider
         }
 
         length = ThermalWire.EncodeConfigure(channel.SendBuffer, _aliases, _hiddenSensors, out int dropped);
+        if (length <= 0)
+        {
+            LogSafe("sensor-host: Configure を符号化できないため切断する");
+            return false;
+        }
+
         if (dropped > 0)
         {
             LogSafe(string.Create(CultureInfo.InvariantCulture, $"sensor-host: 上限を超える別名・非表示の設定 {dropped} 件を送らない"));
@@ -624,6 +631,29 @@ internal sealed class RemoteThermalProvider : IThermalProvider, IThermalProvider
         {
             // 購読側の例外で受信を止めない。
         }
+    }
+
+    /// <summary>ホストから届いたログの制御文字（CR・LF など）を空白に置き換える（ログの行の偽装を防ぐ）。ログは稀なので確保してよい。</summary>
+    internal static string SanitizeHostLog(string message)
+    {
+        int i = 0;
+        while (i < message.Length && !char.IsControl(message[i]))
+        {
+            i++;
+        }
+
+        if (i == message.Length)
+        {
+            return message;
+        }
+
+        return string.Create(message.Length, message, static (span, m) =>
+        {
+            for (int j = 0; j < span.Length; j++)
+            {
+                span[j] = char.IsControl(m[j]) ? ' ' : m[j];
+            }
+        });
     }
 
     private void LogSafe(string message)
