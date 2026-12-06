@@ -36,7 +36,7 @@ public sealed class B14PublishDrivenUpdateTests
         return (hub, vm, applied);
     }
 
-    /// <summary>予約した反映（Background）を実行させる。ContextIdle は Background より低いので、その前に予約が走る。</summary>
+    /// <summary>予約した反映（UI スレッドに積んだ合図のメッセージ）を実行させる。</summary>
     private static void RunScheduled() => Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.ContextIdle);
 
     private static void Pump(TimeSpan duration)
@@ -168,8 +168,7 @@ public sealed class B14PublishDrivenUpdateTests
         Assert.AreEqual(0, applied.Count);
     }
 
-    /// <summary>予約済みの間の公開では、購読側（Hub のスレッド）は確保しない。予約するときの確保は Dispatcher の
-    /// BeginInvoke と実行（約 500 B）で、以前の 1 秒ごとのタイマーの発火（約 540 B）と同程度（B-14 の計測）。</summary>
+    /// <summary>予約済みの間の公開では、購読側（Hub のスレッド）は確保しない。</summary>
     [STATestMethod]
     public void CoalescedPublish_AddsNoAllocationToThePublishingThread()
     {
@@ -191,5 +190,111 @@ public sealed class B14PublishDrivenUpdateTests
             long withSubscriber = PublishCost(hub, 0);
             Assert.IsTrue(withSubscriber <= withoutSubscriber + 8, $"購読ありで {withSubscriber} B/回、購読なしで {withoutSubscriber} B/回");
         }
+    }
+
+    /// <summary>
+    /// 公開のたびに予約して反映する通常の経路（別スレッドから公開し、UI スレッドが 1 件ずつ反映する）で、1 回あたりの確保を
+    /// 公開側と UI 側で合わせて測る（B-14 のレビュー指摘）。公開側は、購読なしの Hub と同じ（予約の <c>PostMessage</c> は確保しない。
+    /// 以前の <c>Dispatcher.BeginInvoke</c> は 1 回 約 360 B）。UI 側は、合図の受け取り・時計の文字列・値の変わらない反映だけで、
+    /// 以前の 1 秒ごとのタイマーの発火（約 540〜580 B）より小さい。
+    /// </summary>
+    [STATestMethod]
+    public void ScheduledPublish_PublishAndUiSides_AllocateLessThanTheOldTimerTick()
+    {
+        const int warm = MetricsHistory.DefaultCapacity + 10, measured = 30; // 履歴を満たしてから測る（スパークラインの配列が満杯の長さになる）
+        static MetricsSnapshot Same(int i) => Snapshot(i) with { Cpu = CpuSnapshot.Empty with { TotalUsagePercent = 10 } };
+
+        long alonePublish = 0;
+        var alone = MetricsHub.CreateForTest();
+        var aloneThread = new Thread(() =>
+        {
+            for (int i = 0; i < warm + measured; i++)
+            {
+                long a = GC.GetAllocatedBytesForCurrentThread();
+                alone.PublishSnapshotForTest(Same(i));
+                if (i >= warm) alonePublish += GC.GetAllocatedBytesForCurrentThread() - a;
+            }
+        });
+        aloneThread.Start();
+        aloneThread.Join();
+
+        (MetricsHub hub, SidebarViewModel vm, List<MetricsSnapshot> applied) = Create();
+        using (vm)
+        {
+            var appliedSignal = new SemaphoreSlim(0);
+            long uiStart = 0, uiEnd = 0;
+            vm.SnapshotAppliedForTest = s =>
+            {
+                applied.Add(s);
+                if (applied.Count == warm) uiStart = GC.GetAllocatedBytesForCurrentThread();
+                if (applied.Count == warm + measured) uiEnd = GC.GetAllocatedBytesForCurrentThread();
+                appliedSignal.Release();
+            };
+
+            long publish = 0;
+            bool timedOut = false;
+            var frame = new DispatcherFrame();
+            Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+            var thread = new Thread(() =>
+            {
+                for (int i = 0; i < warm + measured && !timedOut; i++)
+                {
+                    long a = GC.GetAllocatedBytesForCurrentThread();
+                    hub.PublishSnapshotForTest(Same(i));
+                    if (i >= warm) publish += GC.GetAllocatedBytesForCurrentThread() - a;
+                    timedOut = !appliedSignal.Wait(TimeSpan.FromSeconds(5)); // UI が 1 件ずつ反映してから次を公開する
+                }
+
+                dispatcher.BeginInvoke(() => frame.Continue = false);
+            });
+            thread.Start();
+            Dispatcher.PushFrame(frame);
+            thread.Join();
+
+            Assert.IsFalse(timedOut, "予約した反映が実行されなかった");
+            Assert.AreEqual(warm + measured, applied.Count);
+            long publishPerCycle = publish / measured;
+            long alonePerCycle = alonePublish / measured;
+            long uiPerCycle = (uiEnd - uiStart) / (measured - 1);
+            Assert.IsTrue(publishPerCycle <= alonePerCycle + 8, $"公開側: 購読ありで {publishPerCycle} B/回、購読なしで {alonePerCycle} B/回");
+            Assert.IsTrue(uiPerCycle < 400, $"UI 側: {uiPerCycle} B/回（上限 400 B）");
+        }
+    }
+
+    /// <summary>UI スレッドの合図を送れない（破棄後に購読デリゲートが呼ばれた）とき、予約中のフラグを残さない。</summary>
+    [STATestMethod]
+    public void HistoryAppended_AfterDispose_DoesNotLeaveThePendingFlag()
+    {
+        (MetricsHub hub, SidebarViewModel vm, List<MetricsSnapshot> applied) = Create();
+        var handler = (Action)typeof(SidebarViewModel)
+            .GetField("_historyAppendedHandler", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(vm)!;
+        vm.Dispose();
+
+        handler(); // 破棄の前に取り出された購読デリゲートが、破棄の直後に呼ばれた
+        int pending = (int)typeof(SidebarViewModel)
+            .GetField("_applyPending", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(vm)!;
+
+        Assert.AreEqual(0, pending);
+        RunScheduled();
+        Assert.AreEqual(0, applied.Count);
+    }
+
+    /// <summary><see cref="MetricsHub.HistoryAppended"/> は、履歴を進めた公開（fast レーン）でだけ、その公開のあとに出る。
+    /// ほかのレーンの公開が、fast の公開の代わりに予約を取ることはない（B-14 のレビュー指摘）。</summary>
+    [TestMethod]
+    public void HistoryAppended_FiresOnlyForPublishesThatAdvanceTheHistory()
+    {
+        var hub = MetricsHub.CreateForTest();
+        var order = new List<string>();
+        hub.SnapshotAvailable += _ => order.Add("snapshot");
+        hub.HistoryAppended += () => order.Add("history");
+
+        hub.PublishSnapshotForTest(Snapshot(1), appendHistory: false);
+        hub.PublishSnapshotForTest(Snapshot(2));
+        hub.PublishSnapshotForTest(Snapshot(3), appendHistory: false);
+
+        CollectionAssert.AreEqual(new[] { "snapshot", "snapshot", "history", "snapshot" }, order);
     }
 }

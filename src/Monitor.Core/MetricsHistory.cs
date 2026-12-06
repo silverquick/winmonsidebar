@@ -58,12 +58,6 @@ public sealed class MetricsHistory
 
     public int Capacity { get; }
 
-    private long _appendCount;
-
-    /// <summary><see cref="Append"/> を呼んだ回数（B-14）。スナップショットの公開のうち、履歴を進めたもの（fast レーン）を
-    /// 見分けるのに使う。どのスレッドから読んでもよい。</summary>
-    public long AppendCount => Interlocked.Read(ref _appendCount);
-
     /// <summary>
     /// 与えられたスナップショットの値で全系列を1サンプル分進める。
     /// </summary>
@@ -94,8 +88,6 @@ public sealed class MetricsHistory
                 _cpuTemperature.Add(cpuTemperatureValue);
                 _lastCpuTemperature = cpuTemperatureValue;
             }
-
-            Interlocked.Increment(ref _appendCount);
         }
     }
 

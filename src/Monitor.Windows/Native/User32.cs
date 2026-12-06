@@ -29,6 +29,14 @@ public struct MONITORINFO
 
 public static partial class User32
 {
+    /// <summary>アプリが自由に使えるメッセージ番号の先頭（WM_APP）。</summary>
+    public const uint WM_APP = 0x8000;
+
+    /// <summary>ウィンドウのスレッドのメッセージキューへ積んで、すぐ戻る。キューへ積めなかったら false。</summary>
+    [LibraryImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
     public const int GWL_EXSTYLE = -20;
 
     public const int WS_EX_TOOLWINDOW = 0x00000080;

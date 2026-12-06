@@ -170,6 +170,12 @@ public sealed class MetricsHub : IAsyncDisposable
     /// </summary>
     public event Action<MetricsSnapshot>? SnapshotAvailable;
 
+    /// <summary>
+    /// 履歴を進めた公開（fast レーン）のあと、<see cref="SnapshotAvailable"/> に続けてバックグラウンドスレッドで発火する（B-14）。
+    /// 公開したレーン自身が発火するので、ほかのレーン（プロセス・温度・ボリューム）の公開と取り違えない。引数を持たず確保しない。
+    /// </summary>
+    public event Action? HistoryAppended;
+
     public MetricsSnapshot? Latest => _latest;
 
     public MetricsHistory History { get; }
@@ -577,6 +583,18 @@ public sealed class MetricsHub : IAsyncDisposable
         {
             // 購読側の例外でサンプリングループを止めない。記録は失敗開始時と回復時だけ。
             _subscriberFailures.RecordFailure(ex);
+        }
+
+        if (appendHistory)
+        {
+            try
+            {
+                HistoryAppended?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                _subscriberFailures.RecordFailure(ex);
+            }
         }
     }
 

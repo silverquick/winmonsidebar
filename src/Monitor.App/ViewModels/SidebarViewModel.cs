@@ -11,9 +11,10 @@ namespace Monitor.App.ViewModels;
 /// サイドバー全体の表示状態。セクションごとの表示は <see cref="SectionViewModel"/> の派生（B-09）が持ち、
 /// ここは最新のスナップショットを各セクションへ配ることと、取得不能の情報源の管理、ヘッダーの時刻を受け持つ。
 /// <para>
-/// 画面の更新は Hub の公開に合わせる（B-14）。履歴を進めた公開（fast レーン、1 秒ごと）のたびに、UI スレッドへの反映を
-/// 1 回だけ予約する。予約が済んでいる間（UI が追いついていない間）に届いた公開は合体させ、反映するときに最新のスナップショット
-/// だけを読むので、UI が一時的に詰まっても古い更新が Dispatcher のキューに溜まらない。ほかのレーン（2 秒ごとのプロセス、
+/// 画面の更新は Hub の公開に合わせる（B-14）。履歴を進めた公開（fast レーン、1 秒ごと。<see cref="MetricsHub.HistoryAppended"/>）
+/// のたびに、UI スレッドへの反映を 1 回だけ予約する（<see cref="UiThreadSignal"/>。送る側で確保しない）。予約が済んでいる間
+/// （UI が追いついていない間）に届いた公開は合体させ、反映するときに最新のスナップショットだけを読むので、UI が一時的に詰まっても
+/// 古い更新がキューに溜まらない。ほかのレーン（2 秒ごとのプロセス、
 /// 5 秒ごとの温度・ボリューム）の値は合成済みの最新のスナップショットに入っているので、次の fast の公開で一緒に反映する
 /// （以前の 1 秒ごとのタイマーと同じく、画面の更新は 1 秒に 1 回）。時計のタイマーは見張りとして残し、公開が途切れたとき
 /// （起動直後・fast レーンの停止）だけ時計を進めて最新のスナップショットを反映する。
@@ -28,15 +29,13 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private static readonly TimeSpan StalledClockInterval = TimeSpan.FromSeconds(1);
 
     private readonly MetricsHub _hub;
-    private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _clockTimer;
     private readonly SidebarContext _context;
-    private readonly Action _applyScheduledCallback;
-    private readonly Action<MetricsSnapshot> _snapshotAvailableHandler;
-    private bool _disposed;
+    private readonly UiThreadSignal _applySignal;
+    private readonly Action _historyAppendedHandler;
+    private volatile bool _disposed;
     private DateTimeOffset _lastAppliedSnapshotTimestamp = DateTimeOffset.UnixEpoch;
     private int _applyPending;
-    private long _lastScheduledAppendCount;
 
     /// <summary>スナップショットを反映したときに呼ぶ（テスト用）。</summary>
     internal Action<MetricsSnapshot>? SnapshotAppliedForTest { get; set; }
@@ -46,11 +45,12 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     {
     }
 
+    /// <param name="dispatcher">UI スレッドの Dispatcher。このスレッドで作り、このスレッドで破棄する。</param>
     /// <param name="saveSettings">展開状態の変更時に呼ぶ保存処理。テストではファイルへ書かない処理に差し替える。</param>
     internal SidebarViewModel(MetricsHub hub, Dispatcher dispatcher, AppSettings settings, Action<AppSettings> saveSettings)
     {
+        dispatcher.VerifyAccess();
         _hub = hub;
-        _dispatcher = dispatcher;
         _context = new SidebarContext(hub, settings, saveSettings);
 
         // 展開状態は各セクションが設定から復元する（CPU とプロセスは Hub の計測の切り替えも行う）。
@@ -63,8 +63,8 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         Process = new ProcessSectionViewModel(_context, Math.Max(1, settings.TopProcessCount));
         _context.AvailabilityChanged = OnAvailabilityChanged;
 
-        _applyScheduledCallback = ApplyScheduled;
-        _snapshotAvailableHandler = OnSnapshotAvailable;
+        _applySignal = new UiThreadSignal(ApplyScheduled);
+        _historyAppendedHandler = OnHistoryAppended;
         _clockTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = WatchdogInterval,
@@ -74,7 +74,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         HeaderTime = DateTime.Now.ToString("HH:mm:ss");
 
         // 最初の反映より先に購読する（間に入った公開も、予約した反映で拾う）。
-        _hub.SnapshotAvailable += _snapshotAvailableHandler;
+        _hub.HistoryAppended += _historyAppendedHandler;
 
         if (_hub.TryGetLatest(out MetricsSnapshot latest, out AlertDetails details))
         {
@@ -129,19 +129,20 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    /// <summary>Hub の公開（バックグラウンドのスレッド。複数のレーンから並行して呼ばれうる）。履歴を進めた公開のときだけ、
-    /// UI スレッドへの反映を 1 回予約する。予約が済んでいれば何もしない（合体）。</summary>
-    private void OnSnapshotAvailable(MetricsSnapshot snapshot)
+    /// <summary>履歴を進めた公開（fast レーンのバックグラウンドのスレッド）。UI スレッドへの反映を 1 回予約する。予約が済んでいれば
+    /// 何もしない（合体）。履歴を進めない公開（プロセス・温度・ボリューム）はこのイベントを出さないので、次の fast の公開で一緒に反映する。
+    /// 送る側では確保しない（Dispatcher.BeginInvoke は 1 回 約 360 B を確保していた）。</summary>
+    private void OnHistoryAppended()
     {
-        long appended = _hub.History.AppendCount;
-        if (Interlocked.Exchange(ref _lastScheduledAppendCount, appended) == appended)
+        if (_disposed || Interlocked.Exchange(ref _applyPending, 1) != 0)
         {
-            return; // 履歴を進めない公開（プロセス・温度・ボリューム）は、次の fast の公開で一緒に反映する
+            return;
         }
 
-        if (Interlocked.Exchange(ref _applyPending, 1) == 0)
+        if (!_applySignal.Post())
         {
-            _dispatcher.BeginInvoke(DispatcherPriority.Background, _applyScheduledCallback);
+            // 積めなかった（破棄済み・UI スレッドの終了）。予約中のまま残さない。
+            Volatile.Write(ref _applyPending, 0);
         }
     }
 
@@ -207,7 +208,8 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _disposed = true;
-        _hub.SnapshotAvailable -= _snapshotAvailableHandler;
+        _hub.HistoryAppended -= _historyAppendedHandler;
         _clockTimer.Stop();
+        _applySignal.Dispose();
     }
 }
