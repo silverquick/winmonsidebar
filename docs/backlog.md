@@ -169,9 +169,9 @@
 - 根拠: `SidebarViewModel.cs` が全セクションと展開状態を持っており、展開プロパティはセクションごとにほぼ同じコード。テストの `SidebarViewModelDetailGatingTests.cs` も 910 行ある。
 - 対応案: セクションごとの VM に分割し、展開状態の扱いを共通化する。B-04 でテストを固めてから着手する。
 
-### B-10 巨大な Provider とマジックナンバー（部分対応 2026-12-06: Provider 側の数値の名前付けと使用率の丸めの共通化は完了。巨大ファイルの分割は未着手）
+### ~~B-10 巨大な Provider とマジックナンバー~~ ✅ 対応済み（2026-12-06）
 - 対応（部分、2026-12-06）: 挙動と確保は変えず、効果の大きい範囲に絞った。(1) 使用率の丸め `Math.Clamp(x, 0.0, 100.0)`（6 つの Provider に 17 箇所）と、`DiskProvider` / `VolumeProvider` が個別に持っていた私的な `ClampPercent` を `Monitor.Windows.Providers.Percent`（`Clamp` / `Max`）に集め、使用率の計算の `100.0` も `Percent.Max` にした。(2) `MemoryProvider` のページファイル読み取り（情報クラス 18・`STATUS_INFO_LENGTH_MISMATCH`・初期バッファ 4096・再試行 6 回・`SYSTEM_PAGEFILE_INFORMATION` のオフセット 4 / 8 / 12 / 16 / 24・既定のページサイズ 4096・`WIN32_FIND_DATA` の 260 / 14）を名前付きの定数にした。(3) `GpuProvider` の PDH ステータス `0xC0000BB8` / `0xC0000BB9` を `PdhCStatusNoObject` / `PdhCStatusNoCounter` にした。(4) `NvidiaGpuSensors` のファン回転数の上限 20000・回転率 100・温度の範囲 0〜150・8.8 固定小数点の 256・mW→W と kHz→MHz の 1000・ドライバーバージョンの 100 を名前付きにした。(5) `ProcessProvider` の 100ns 刻み 10,000,000 を名前付きにした。サンプリング間隔（`MetricsHub.cs` の `MetricsHubOptions`）は着手時点で名前付きの既定値だったため対象外。`AppBarHost.cs` の `FullscreenPollInterval` は App 側で、W5 が UI を触っているため触れていない。
-- 残り: `MemoryProvider`（約 770 行。SMBIOS・ページファイル・圧縮メモリが同居）・`GpuProvider`（約 960 行）・`NvidiaGpuSensors`（約 990 行、catch 20 箇所）のファイル分割（SMBIOS / ページファイルを別クラスへ、NVAPI の各センサー読み取りを小さな型へ）と、`NvidiaGpuSensors` の `try { ... } catch { return null; }` の重複を 1 つのヘルパーにまとめること。`PdhCStatus*` などの Win32 / PDH の定数を共有の場所に集めること。いずれも挙動を変えないテストの足場（`GpuProviderTests` / `MemoryProviderDirectTests` / `NvidiaGpuSensorsNvmlTests`）は既にあるので、1 つずつ進められる。
+- 対応（残り、2026-12-06）: 巨大ファイルを `partial class` で分けた（挙動・確保は不変で、移したのはメソッドとネストした型だけ）。`MemoryProvider.cs` 788 行 → 442 行（ページファイル取得を `MemoryProvider.PageFile.cs` 284 行、P/Invoke 宣言と構造体を `MemoryProviderNative.cs` 76 行へ）。`GpuProvider.cs` 958 行 → 477 行（ベンダー固有センサーの初期化・再試行・統合を `GpuProvider.Vendor.cs` 282 行、PDH インスタンス名の解析と `AdapterAccumulator` を `GpuProvider.Parsing.cs` 222 行へ）。`NvidiaGpuSensors.cs` 1067 行 → 445 行（NVML の対応付け・再初期化を `NvidiaGpuSensors.Nvml.cs` 258 行、個別センサーの読み取りと妥当性の定数を `NvidiaGpuSensors.Readers.cs` 386 行へ）。SMBIOS は `MemoryProvider` ではなく別の場所にあり、同居していなかった。`NvidiaGpuSensors` の `try { ... } catch { return null; }`（20 箇所）は、呼ぶ NVAPI の関数・本体・失敗時の既定値がそれぞれ違い、共通化すると毎秒の読み取りでデリゲートやクロージャを経由する（確保を増やさない制約に反する）ため、まとめなかった。`PdhCStatus*` などの Win32 / PDH の定数を共有の場所に集めることも、使う箇所が 1 つずつのため見送った。
 - 種別: 保守性 / 規模: M
 - 根拠: MemoryProvider 704 行（SMBIOS・ページファイル・圧縮メモリが同居）、GpuProvider 641 行、NvidiaGpuSensors 600 行（catch 15 箇所）。サンプリング間隔（`MetricsHub.cs:11-22`）、`AppBarHost.cs:29` の `FullscreenPollInterval` などがコードに直書き。
 
@@ -256,6 +256,7 @@
 - 対応案: 型が合わない項目だけを捨てて読み込む（`JsonConverter` で数値でない値を `null` にする、または項目ごとの読み込み）。範囲外・逆転は B-06 で丸め済みなので、型違いだけが残る。
 
 ### B-35 VolumeProvider の昇格時の更新（5 秒ごと）に、レジストリ読み取りと補完 UNC の確保が残る
+- 補足: B-19 の権限分離で UI が非昇格になれば、昇格時だけ走る補完（`HKCU\Network` の読み取りと補った UNC の照会）自体が不要になる見込みで、そのときは本項も不要になる。
 - 種別: 性能 / 規模: S
 - 根拠: B-33 で更新の待ち合わせとドライブの読み取りは確保をほぼなくしたが、昇格時（管理者）だけ走る `ReadPersistentMappings`（`RegistryKey` の列挙・`List` と配列・値の文字列）と、補った UNC の照会（文字ごとの `Task.Run` とクロージャ、`GetDiskFreeSpaceExW` 用のパス文字列）は毎回確保する。`TryGetNetworkPath`（`Marshal.AllocHGlobal` と文字列）もネットワークドライブごとに毎回呼ぶ。測定は読み取りを注入したため含まれない。
 - 影響: 実機の常用（管理者）では更新 1 回あたり数 KB の確保が残る（B-33 前の約 10 KB より小さい）。
