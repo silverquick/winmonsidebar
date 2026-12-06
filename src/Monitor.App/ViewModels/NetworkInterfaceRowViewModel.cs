@@ -49,8 +49,8 @@ public sealed class NetworkInterfaceRowViewModel : INotifyPropertyChanged
         _description = nic.Description;
         if (unavailable) { MarkUnavailable(); return; }
         NameText = nic.Name.Length > 0 ? nic.Name : "(不明なアダプタ)";
-        DownText = "↓ " + ByteFormatter.Bits(nic.ReceiveBytesPerSec);
-        UpText = "↑ " + ByteFormatter.Bits(nic.SendBytesPerSec);
+        DownText = TextInterner.Concat("↓ ", ByteFormatter.Bits(nic.ReceiveBytesPerSec));
+        UpText = TextInterner.Concat("↑ ", ByteFormatter.Bits(nic.SendBytesPerSec));
         IsUp = nic.IsUp;
     }
 

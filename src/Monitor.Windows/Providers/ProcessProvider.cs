@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using Microsoft.Win32.SafeHandles;
 using Monitor.Core.Abstractions;
 using Monitor.Core.Models;
 using Monitor.Windows.Native;
@@ -54,11 +52,20 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
     }
 
     private Dictionary<int, PrevSample> _prevSamples = new();
+    // 毎回作り直さず、前回の辞書と交互に使う（B-07）。今回生きているプロセスの分だけを積み直すので、終了済みの
+    // エントリは自然に消える。
+    private Dictionary<int, PrevSample> _nextPrevSamples = new();
+    private readonly SystemProcessTable _table = new();
+    private readonly PriorityQueue<ProcessCandidate, ProcessCandidate> _heap;
+    private readonly ProcessCandidate[] _topBuffer;
+    private ProcessInfo[] _lastResults = Array.Empty<ProcessInfo>();
     private bool _disposed;
 
     public ProcessProvider(int topProcessCount = 8)
     {
         _topProcessCount = Math.Max(1, topProcessCount);
+        _heap = new PriorityQueue<ProcessCandidate, ProcessCandidate>(_topProcessCount, CandidateMinHeapComparer.Instance);
+        _topBuffer = new ProcessCandidate[_topProcessCount];
     }
 
     public int TopProcessCount => _topProcessCount;
@@ -75,8 +82,8 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
     {
         try
         {
-            // Process.GetProcesses() は標準ライブラリのみで完結し、失敗しても例外にはならないため、
-            // このプロバイダ自体は常に利用可能とする。
+            // プロセス一覧は NtQuerySystemInformation で読み、失敗しても例外にはしないため、
+            // このプロバイダ自体は常に利用可能とする（読めなかったサンプルは LastSampleFailed で通知する）。
             IsAvailable = true;
         }
         catch
@@ -110,53 +117,35 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
         double elapsedSeconds = elapsed.TotalSeconds > 0 ? elapsed.TotalSeconds : 0.0;
         int processorCount = Math.Max(1, Environment.ProcessorCount);
 
-        Process[] processes = Process.GetProcesses();
-
-        // 前回値は「今回生きているプロセスの分」だけを新しい辞書に積み直す。
-        // こうすることで終了済みプロセスのエントリは自然に削除され、辞書のリークを防げる。
-        var nextPrevSamples = new Dictionary<int, PrevSample>(processes.Length);
-
-        try
+        // 全プロセスを使い回すネイティブのバッファに読み込む（Process.GetProcesses() はマネージドの確保が大きい）。
+        if (!_table.Refresh())
         {
-            var heap = new PriorityQueue<ProcessCandidate, ProcessCandidate>(_topProcessCount, CandidateMinHeapComparer.Instance);
+            LastSampleFailed = true;
+            return ProcessSnapshot.Empty;
+        }
 
-            for (int i = 0; i < processes.Length; i++)
+        // 前回値は「今回生きているプロセスの分」だけを別の辞書に積み直す。
+        Dictionary<int, PrevSample> nextPrevSamples = _nextPrevSamples;
+        nextPrevSamples.Clear();
+        PriorityQueue<ProcessCandidate, ProcessCandidate> heap = _heap;
+        heap.Clear();
+
+        for (int offset = _table.First; offset >= 0; offset = _table.Next(offset))
+        {
+            int pid = _table.Pid(offset);
+            double cpuPercent = 0.0;
+
+            // PROCESS_QUERY_LIMITED_INFORMATION は保護プロセス(System, Registry, csrss 等)に対しては
+            // それでも失敗しうる。その場合は CPU% は 0 のままになる。
+            nint handle = Kernel32.OpenProcessHandle(Kernel32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (handle != 0)
             {
-                Process process = processes[i];
-                int pid;
                 try
                 {
-                    pid = process.Id;
-                }
-                catch
-                {
-                    // PID すら取れない場合は何も作れないので諦める。
-                    continue;
-                }
-
-                double cpuPercent = 0.0;
-                // PROCESS_QUERY_LIMITED_INFORMATION は保護プロセス(System, Registry, csrss 等)に対しては
-                // それでも失敗しうる。その場合は CPU% は 0 のままになる。
-                using SafeProcessHandle handle = Kernel32.OpenProcess(Kernel32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-                if (!handle.IsInvalid)
-                {
-                    ulong? creationTime100ns = null;
-                    ulong? cpuTime100ns = null;
-                    try
+                    if (Kernel32.GetProcessTimes(handle, out FILETIME creation, out _, out FILETIME kernel, out FILETIME user))
                     {
-                        if (Kernel32.GetProcessTimes(handle, out FILETIME creation, out _, out FILETIME kernel, out FILETIME user))
-                        {
-                            creationTime100ns = creation.ToUInt64();
-                            cpuTime100ns = kernel.ToUInt64() + user.ToUInt64();
-                        }
-                    }
-                    catch
-                    {
-                        // 取得できなければ CPU% は 0 のまま。
-                    }
-
-                    if (creationTime100ns is ulong creation100ns)
-                    {
+                        ulong creation100ns = creation.ToUInt64();
+                        ulong cpuTime100ns = kernel.ToUInt64() + user.ToUInt64();
                         cpuPercent = CalculateCpuPercent(
                             creation100ns,
                             cpuTime100ns,
@@ -165,55 +154,63 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
                             elapsedSeconds,
                             processorCount);
 
-                        nextPrevSamples[pid] = new PrevSample(creation100ns, cpuTime100ns ?? 0);
+                        nextPrevSamples[pid] = new PrevSample(creation100ns, cpuTime100ns);
                     }
                 }
-
-                AddCandidate(heap, new ProcessCandidate(i, pid, cpuPercent), _topProcessCount);
-            }
-
-            _prevSamples = nextPrevSamples;
-
-            ProcessCandidate[] topCandidates = DrainTopCandidates(heap);
-
-            // 選抜された上位 K 件についてのみ、対象 Process の破棄前に名前とワーキングセットを取得して ProcessInfo を実体化する。
-            var results = new List<ProcessInfo>(topCandidates.Length);
-            foreach (ProcessCandidate candidate in topCandidates)
-            {
-                Process process = processes[candidate.Index];
-
-                string name;
-                try
-                {
-                    name = process.ProcessName;
-                }
                 catch
                 {
-                    name = string.Empty;
+                    // 取得できなければ CPU% は 0 のまま。
                 }
-
-                ulong workingSet = 0;
-                try
+                finally
                 {
-                    workingSet = (ulong)Math.Max(0, process.WorkingSet64);
+                    Kernel32.CloseHandle(handle);
                 }
-                catch
-                {
-                    // 保護されたプロセスなどでは取得できないことがあるが、0 のまま続行する。
-                }
-
-                results.Add(new ProcessInfo(candidate.Pid, name, candidate.CpuPercent, workingSet));
             }
 
-            return new ProcessSnapshot(results);
+            AddCandidate(heap, new ProcessCandidate(offset, pid, cpuPercent), _topProcessCount);
         }
-        finally
+
+        // 辞書を入れ替える（今回の分が次回の「前回値」になる）。
+        _nextPrevSamples = _prevSamples;
+        _prevSamples = nextPrevSamples;
+
+        int count = DrainTopCandidates(heap, _topBuffer);
+
+        // 選抜された上位 K 件についてのみ ProcessInfo を実体化する。名前は前回の結果に同じものがあれば使い回す。
+        var results = new ProcessInfo[count];
+        for (int i = 0; i < count; i++)
         {
-            foreach (Process process in processes)
+            ProcessCandidate candidate = _topBuffer[i];
+            results[i] = new ProcessInfo(
+                candidate.Pid,
+                NameOf(candidate.Pid, _table.ShortName(candidate.Index)),
+                candidate.CpuPercent,
+                _table.WorkingSetBytes(candidate.Index));
+        }
+
+        _lastResults = results;
+        return new ProcessSnapshot(results);
+    }
+
+    /// <summary>名前の文字列。前回の上位に同じ PID・同じ名前があれば、その文字列を返して確保しない。</summary>
+    private string NameOf(int pid, ReadOnlySpan<char> name)
+    {
+        if (name.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        ProcessInfo[] previous = _lastResults;
+        for (int i = 0; i < previous.Length; i++)
+        {
+            ProcessInfo info = previous[i];
+            if (info.Pid == pid && name.SequenceEqual(info.Name))
             {
-                process.Dispose();
+                return info.Name;
             }
         }
+
+        return new string(name);
     }
 
     internal static double CalculateCpuPercent(
@@ -256,6 +253,20 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
         }
     }
 
+    /// <summary><paramref name="heap"/> の中身を、CPU% 降順（同率は PID 昇順）で <paramref name="destination"/> の先頭から詰める。
+    /// 詰めた件数を返す。配列を新しく作らない（<paramref name="destination"/> は <paramref name="heap"/> の件数以上の長さ）。</summary>
+    internal static int DrainTopCandidates(PriorityQueue<ProcessCandidate, ProcessCandidate> heap, ProcessCandidate[] destination)
+    {
+        int count = heap.Count;
+        // min-heap から取り出すと小さい（優先度の低い）順に出てくるため、後ろから詰める。
+        for (int i = count - 1; i >= 0; i--)
+        {
+            destination[i] = heap.Dequeue();
+        }
+
+        return count;
+    }
+
     internal static ProcessCandidate[] DrainTopCandidates(PriorityQueue<ProcessCandidate, ProcessCandidate> heap)
     {
         int count = heap.Count;
@@ -291,5 +302,6 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
         }
 
         _disposed = true;
+        _table.Dispose();
     }
 }

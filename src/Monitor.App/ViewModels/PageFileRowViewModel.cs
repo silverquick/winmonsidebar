@@ -13,10 +13,10 @@ public sealed class PageFileRowViewModel
         PathText = string.IsNullOrWhiteSpace(p.Path) ? "—" : p.Path;
         PercentText = ByteFormatter.Percent(p.UsagePercent);
         GaugeValue = Math.Clamp(p.UsagePercent, 0.0, 100.0);
-        UsageText = string.Create(
+        UsageText = TextInterner.Format(
             CultureInfo.InvariantCulture,
-            $"{FormatGb(p.UsedBytes)} / {FormatGb(p.TotalBytes)} GB");
-        PeakText = string.Create(CultureInfo.InvariantCulture, $"ピーク {FormatGb(p.PeakBytes)} GB");
+            $"{ToGb(p.UsedBytes):F2} / {ToGb(p.TotalBytes):F2} GB");
+        PeakText = TextInterner.Format(CultureInfo.InvariantCulture, $"ピーク {ToGb(p.PeakBytes):F2} GB");
     }
 
     public string PathText { get; }
@@ -29,6 +29,5 @@ public sealed class PageFileRowViewModel
 
     public string PeakText { get; }
 
-    private static string FormatGb(ulong bytes) =>
-        (bytes / 1024.0 / 1024.0 / 1024.0).ToString("F2", CultureInfo.InvariantCulture);
+    private static double ToGb(ulong bytes) => bytes / 1024.0 / 1024.0 / 1024.0;
 }

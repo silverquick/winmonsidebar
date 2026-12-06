@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Monitor.Core.Abstractions;
 using Monitor.Core.Models;
@@ -354,7 +353,9 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
         try
         {
-            _pageFiles = ReadPageFiles(pageSize);
+            IReadOnlyList<PageFileInfo> pageFiles = ReadPageFiles(pageSize);
+            // 内容が前回と同じなら前回のリストをそのまま使う。ビューモデルは参照が変わったときだけ行を作り直す。
+            _pageFiles = SamePageFiles(_pageFiles, pageFiles) ? _pageFiles : pageFiles;
         }
         catch
         {
@@ -362,43 +363,45 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
         }
     }
 
+    private static bool SamePageFiles(IReadOnlyList<PageFileInfo> previous, IReadOnlyList<PageFileInfo> current)
+    {
+        if (previous.Count != current.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < previous.Count; i++)
+        {
+            if (!previous[i].Equals(current[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>"Memory Compression" システムプロセスのワーキングセットを読む。メモリ圧縮が無効な
-    /// 環境（プロセスが存在しない）では 0 を返す。Process は必ず Dispose する。</summary>
+    /// 環境（プロセスが存在しない）では 0 を返す。<c>Process.GetProcessesByName</c> は呼び出しのたびに
+    /// プロセスとスレッドのマネージドオブジェクトを作るので、全プロセスの一覧を使い回しのネイティブの
+    /// バッファに読んで探す（B-07）。</summary>
     private static ulong ReadCompressedBytes()
     {
-        Process[] processes;
-        try
-        {
-            processes = Process.GetProcessesByName(MemoryCompressionProcessName);
-        }
-        catch
+        using var table = new SystemProcessTable();
+        if (!table.Refresh())
         {
             return 0;
         }
 
-        try
+        for (int offset = table.First; offset >= 0; offset = table.Next(offset))
         {
-            foreach (Process p in processes)
+            if (table.ShortName(offset).Equals(MemoryCompressionProcessName, StringComparison.OrdinalIgnoreCase))
             {
-                try
-                {
-                    return (ulong)p.WorkingSet64;
-                }
-                catch
-                {
-                    // このプロセスが読めなくても他は生きているかもしれないので続行。
-                }
+                return table.WorkingSetBytes(offset);
             }
+        }
 
-            return 0;
-        }
-        finally
-        {
-            foreach (Process p in processes)
-            {
-                p.Dispose();
-            }
-        }
+        return 0;
     }
 
     private IReadOnlyList<PageFileInfo> ReadPageFiles(ulong pageSize)
@@ -728,14 +731,6 @@ internal struct WIN32_FIND_DATA
 
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
     public string cAlternateFileName;
-}
-
-/// <summary>ntdll.dll の undocumented だが広く使われる NtQuerySystemInformation。
-/// SystemPagefileInformation(18) のみに使用する。</summary>
-internal static partial class Ntdll
-{
-    [LibraryImport("ntdll.dll")]
-    public static partial int NtQuerySystemInformation(int systemInformationClass, IntPtr systemInformation, int systemInformationLength, out int returnLength);
 }
 
 /// <summary>この Provider が必要とする追加の kernel32/psapi 宣言。GetPerformanceInfo と

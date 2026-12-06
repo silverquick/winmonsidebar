@@ -221,6 +221,11 @@ Windows のアニメーション効果が無効な場合は、色の変化だけ
 - **wildcard PDH のアロケーション除去**: `PdhMultiCounter` が結果を再利用ネイティブバッファとゼロアロケーション列挙（`Enumerate()` / `PdhItemSpan`）で返す。バッファ不足時は PDH の ABI 仕様に準拠して `NULL`/0 で必要サイズを再照会。CPU コア別・GPU Engine・ディスク R/W/Busy の毎秒取得による文字列・オブジェクト生成を排除。
 - **折りたたみ中セクションの UI 更新分離**: `SidebarViewModel` の更新を「見出し要約・警告レベル（常時更新）」と「展開時のみ更新する詳細（履歴コピー・詳細文字列・行生成）」に分離。折りたたみ中は詳細更新をスキップし、展開された瞬間に最新スナップショットから即時反映。
 - **プロセス上位 K 件のみ生成**: 全プロセスの CPU 時間を走査して順位精度を保ちつつ、`ProcessInfo` の実体化と並べ替えを bounded min-heap により表示件数 K 件（`TopProcessCount`）のみに限定。
+- **プロセス一覧の確保ゼロ化（B-07）**: 2 秒ごとのプロセス一覧は、`Process.GetProcesses()`（全プロセス・全スレッドのオブジェクトを作り、約 500 プロセスで 1 回 約 900 KB）ではなく、`NtQuerySystemInformation(SystemProcessInformation)` を使い回しのネイティブのバッファへ読んで走査する（`SystemProcessTable`）。CPU 時間は従来どおり `OpenProcess` + `GetProcessTimes`（保護プロセスは 0% のまま）で取り、ハンドルは `SafeProcessHandle` ではなく生のハンドルで開閉する。前回値の辞書は 2 つを交互に使い、名前の文字列は前回の上位と同じなら使い回す。メモリの「圧縮済み」（`Memory Compression` のワーキングセット）も同じ一覧から探し、`GetProcessesByName` をやめた。結果は 1 回 約 600 B で、プロセス数に比例しない。
+- **表示文字列の使い回し（B-07）**: `ByteFormatter` の整形（"50%"・"12.3 GB"・"842 Mbps"・"62°C" など）と、サイドバーの要約・行の文字列は、スタック上のバッファに整形して `TextInterner`（4 本連想・4,096 スロット・64 文字まで・スレッドセーフな固定長の表）で同じ内容の文字列を引き当てる。表示が前回と同じなら確保せず、変わったときだけ新しい文字列を作る。整形は従来と同じ BCL の `TryFormat` を通すので文字列は変わらない（従来の実装との一致をテストで確認）。`List` と `string.Join` による要約、`string.Create` の補間は同じ仕組みに置き換えた。
+- **スパークライン配列の交互利用（B-07）**: 履歴のコピー（180 点・約 750 B ×（8 本＋ディスク行ごとの書き込み履歴））は、履歴が満杯になった後は「公開中の配列」と「次に書く予備の配列」の 2 本を交互に使い、毎秒の確保をなくす。`Sparkline` は `Values` の参照が変わったときに再描画し、描画のときに公開中の配列だけを読むので、予備への書き込みと競合しない（公開済みの配列は次の更新で書き換えない）。
+- **行のビューモデルの通知引数・インターフェース列挙**: 値が変わるたびの `new PropertyChangedEventArgs` はプロパティ名ごとに使い回し、`IReadOnlyList` に対する `foreach`（列挙子の確保）は添字の `for` に置き換えた。ネットワークは 1 行 約 1.3 KB のネイティブ行をコピーせずに参照で走査し、ディスクは読み書き・Busy・温度が前回と同じ物理ディスクのスナップショットを作り直さず前回のインスタンスを返し、ページファイルは内容が同じなら前回のリストを返す（ビューモデルは参照が変わったときだけ行を作り直す）。
+- **確保の回帰テスト**: `HotPathAllocationTests` が、プロセス・メモリ・ネットワーク・ディスク・ハブの公開と、`SidebarViewModel` の更新（全展開・全折りたたみ・ストレージのみ・値が変わらないとき・補ったネットワークドライブの行）の 1 回あたりの確保の上限を `GC.GetAllocatedBytesForCurrentThread` で確かめる（上限は対応後の実測に 2〜3 倍の余裕）。
 - **未参照 GPU メトリクス・重複取得の除去**: App 層で未参照の `Shared Usage`（wildcard PDH）の取得を停止し、PDH と重複していた NVAPI 経由の使用率・メモリの毎秒取得を削減。
 - **CPU コア instance 比較のゼロアロケーション化**: instance 名を文字列分割（`Split(',')`）せず `TryParseCoreInstance` で数値キーへ直接パースしてソート。
 - **ディスク静的ボリューム情報のキャッシュ**: ボリューム一覧・表示名・容量などの静的構成を 30 秒更新時のみ構築し、毎秒の `Sample` では単一参照の atomic 交換により再利用。
@@ -363,7 +368,7 @@ winmonsidebar/
 | 物理コア数 | `GetLogicalProcessorInformationEx(RelationProcessorCore)` |
 | メモリ | `GlobalMemoryStatusEx()` / `GetPerformanceInfo()` / PDH `\Memory\*` |
 | メモリモジュール | `GetSystemFirmwareTable('RSMB')` → SMBIOS Type 16 / Type 17 を直接パース |
-| 圧縮済みメモリ | `Memory Compression` プロセスのワーキングセット |
+| 圧縮済みメモリ | `Memory Compression` プロセスのワーキングセット（`NtQuerySystemInformation(SystemProcessInformation)` の一覧から探す） |
 | ページファイル | `NtQuerySystemInformation(SystemPagefileInformation)` |
 | ディスク R/W・Busy | PDH `\PhysicalDisk(*)` |
 | ディスク型番・容量・SSD 判定 | `IOCTL_STORAGE_QUERY_PROPERTY` |
@@ -375,7 +380,7 @@ winmonsidebar/
 | GPU アダプタ名・VRAM 総量 | DXGI `IDXGIAdapter1::GetDesc1`（vtable 直呼び） |
 | GPU 温度・ファン・クロック | NVAPI |
 | GPU 電力 | NVML |
-| プロセス | `Process` + `GetProcessTimes()` |
+| プロセス | `NtQuerySystemInformation(SystemProcessInformation)`（一覧・名前・ワーキングセット）+ `OpenProcess` / `GetProcessTimes()`（CPU 時間） |
 | AppBar | `SHAppBarMessage()` |
 | 見た目（Acrylic・ダーク） | `DwmSetWindowAttribute()` |
 

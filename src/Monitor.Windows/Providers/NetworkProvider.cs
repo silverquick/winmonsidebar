@@ -20,6 +20,8 @@ public sealed class NetworkProvider : IMetricProvider<NetworkSnapshot>
     private readonly List<MIB_IF_ROW2> _interfaceRowsBuffer = new();
     private readonly HashSet<ulong> _seenLuidsBuffer = new();
     private readonly List<ulong> _staleLuidsBuffer = new();
+    // 並べ替え用の作業バッファ。公開するスナップショットには、確定した内容だけを正確な長さの配列へ写して渡す（B-07）。
+    private readonly List<NetworkInterfaceSnapshot> _interfacesBuffer = new();
     private readonly Dictionary<ulong, NicText> _nicTextCache = new();
 
     private readonly record struct NicText(string Alias, string Description);
@@ -66,18 +68,21 @@ public sealed class NetworkProvider : IMetricProvider<NetworkSnapshot>
                 _previous.Clear();
                 return NetworkSnapshot.Empty;
             }
-            IReadOnlyList<MIB_IF_ROW2> rows = _interfaceRowsBuffer;
-            if (rows.Count == 0)
+            // 1 行が約 1.3 KB あるので、コピーも列挙子の確保もしないよう、バッファを直接参照して走査する。
+            Span<MIB_IF_ROW2> rows = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_interfaceRowsBuffer);
+            if (rows.Length == 0)
             {
                 return NetworkSnapshot.Empty;
             }
 
             double elapsedSeconds = elapsed.TotalSeconds;
             _seenLuidsBuffer.Clear();
-            var interfaces = new List<NetworkInterfaceSnapshot>();
+            List<NetworkInterfaceSnapshot> interfaces = _interfacesBuffer;
+            interfaces.Clear();
 
-            foreach (MIB_IF_ROW2 row in rows)
+            for (int rowIndex = 0; rowIndex < rows.Length; rowIndex++)
             {
+                ref readonly MIB_IF_ROW2 row = ref rows[rowIndex];
                 if (row.Type == IpHlpApi.IF_TYPE_SOFTWARE_LOOPBACK)
                 {
                     continue;
@@ -164,19 +169,18 @@ public sealed class NetworkProvider : IMetricProvider<NetworkSnapshot>
                 }
             }
 
-            interfaces.Sort((a, b) =>
-                (b.ReceiveBytesPerSec + b.SendBytesPerSec).CompareTo(a.ReceiveBytesPerSec + a.SendBytesPerSec));
+            interfaces.Sort(CompareByThroughputDescending);
 
             double totalReceive = 0;
             double totalSend = 0;
-            foreach (NetworkInterfaceSnapshot iface in interfaces)
+            for (int i = 0; i < interfaces.Count; i++)
             {
-                totalReceive += iface.ReceiveBytesPerSec;
-                totalSend += iface.SendBytesPerSec;
+                totalReceive += interfaces[i].ReceiveBytesPerSec;
+                totalSend += interfaces[i].SendBytesPerSec;
             }
 
             return new NetworkSnapshot(
-                Interfaces: interfaces,
+                Interfaces: interfaces.ToArray(),
                 TotalReceiveBytesPerSec: totalReceive,
                 TotalSendBytesPerSec: totalSend);
         }
@@ -188,6 +192,9 @@ public sealed class NetworkProvider : IMetricProvider<NetworkSnapshot>
             return NetworkSnapshot.Empty;
         }
     }
+
+    private static readonly Comparison<NetworkInterfaceSnapshot> CompareByThroughputDescending = static (a, b) =>
+        (b.ReceiveBytesPerSec + b.SendBytesPerSec).CompareTo(a.ReceiveBytesPerSec + a.SendBytesPerSec);
 
     public void Dispose()
     {

@@ -63,15 +63,19 @@
 - 根拠: `src/Monitor.Core/Alerts/AlertThresholds.cs:3-9`（コード自身が「未実装」と明記）、README:121-122・既知の制限、`docs/storage-sustained-busy-alert-design.md:101,275`。マザーボードの注意閾値は CPU と同じ値を暫定採用（`AlertThresholds.cs:52`）。
 - 対応案: `AppSettings` に閾値の上書き項目を追加する（未指定なら現行の定数を使う）。ディスクは媒体種別ごとの既定値も検討する。
 
-### B-07 ホットパスに残っている毎秒/2 秒ごとのアロケーション
+### ~~B-07 ホットパスに残っている毎秒/2 秒ごとのアロケーション~~ ✅ 対応済み（2026-12-06）
+- 対応: まず `GC.GetAllocatedBytesForCurrentThread` で経路ごとに 1 回あたりの確保を測り（実機相当: 約 500 プロセス・ディスク 8 台・ボリューム 9 行・NIC 3 本、全セクション展開、値は毎秒変わる）、確保の多い順に減らした。対応前 → 対応後（Debug ビルド）: **プロセス一覧（2 秒ごと）901,163〜929,254 B → 604〜656 B**、メモリの 2 秒ごとの更新（圧縮メモリ・ページファイル）7,768 B → 584 B（速い経路は 264 B のまま）、ネットワーク（実機）4,392 B → 1,128 B、ディスク（8 台）1,352 B → 136 B（待機中）、**SidebarViewModel の更新（全展開）24,358 B → 1,889 B**（新しいプロセス一覧を含む更新 25,255 B → 2,429 B、新しい温度を含む更新 26,070 B → 2,472 B、値が変わらない更新 22,682 B → 56〜172 B）、**全折りたたみ 1,659 B → 117 B**（値が変わらない更新 1,658 B → 9 B）、ストレージのみ展開 17,185 B → 1,190 B。CPU 329〜344 B・GPU 712 B・メモリの速い経路 264 B・ボリュームの読み取り 32 B・ハブの公開 120 B は、スナップショット自体の確保なので変えていない。方法: (1) プロセス一覧を `Process.GetProcesses()` から `NtQuerySystemInformation(SystemProcessInformation)` の使い回しのネイティブバッファ（`SystemProcessTable`）へ、CPU 時間の取得を `SafeProcessHandle` から生のハンドルへ、前回値の辞書を 2 つの交互利用へ、上位 K 件の名前を前回と同じなら使い回しへ。メモリの圧縮メモリの探索（`GetProcessesByName`）も同じ一覧へ。(2) 表示文字列を、スタック上のバッファへ整形して `TextInterner`（内容が同じなら同じ文字列を返す固定長の表）で引き当てる方式へ（補間は、ボックス化しない専用のハンドラー `InternHandler`。BCL の `DefaultInterpolatedStringHandler` は JIT が最適化する前の間、値型を毎回ボックス化して、テストの確保量が実行順で揺れた）。`ByteFormatter` の全関数、要約の `List` + `string.Join`、補間の `string.Create`、ストレージ行のバス種別・R/W・容量・ツールチップ・ネットワーク行（B-25 で補ったドライブの行を含む）に適用した。(3) スパークライン 8 本とディスク行の書き込み履歴を、公開中と予備の 2 本の交互利用へ（`MetricsHistory.Snapshot(series, reuse)`）。(4) 行のビューモデルの `PropertyChangedEventArgs` をプロパティ名ごとに使い回し、`IReadOnlyList` の `foreach` を添字の `for` へ。(5) ネットワークは行のコピーと列挙子をなくし、公開する配列を正確な長さにした。ディスクは前回と値が同じ物理ディスクのスナップショットを使い回し、ページファイルは内容が同じなら前回のリストを返す。表示は変えていない（従来の `ByteFormatter` との一致を約 16,000 の値で、VM の要約・行の文字列を対応前のコードでも同じ結果になることを確認）。回帰テスト: `HotPathAllocationTests`（経路ごとの上限）と `TextInternerAndFormatterEquivalenceTests`。
+- ゼロ境界での色の切り替え（B-27 から回された分）: 実際の WPF 要素（`StorageReadStyle` / `StorageBusyStyle` を当てた `TextBlock`）で測ると、ゼロと非ゼロが切り替わるときの増分は 1 つのトリガーあたり約 250 B（R と Busy の 2 本で約 500 B）で、非ゼロ同士の変化ではトリガーのバインドは動かない。`Foreground` を VM のブラシへ直接バインドする案は切り替え 1 回あたり約 1,280 B と大きかったので、DataTrigger のまま変えない（上限を `StorageRow_ZeroBoundaryColorTrigger_CostsLittle_AndIsSilentForNonZeroChanges` で固定）。
+- 補ったドライブの行の整形（B-25 から回された分）: VM 側の行の整形（使用率・容量・ツールチップ・ラベル）は上の `TextInterner` で、値が変わらない間は確保しない（`SidebarViewModel_Apply_SuppliedNetworkDriveRows_AreNotReformattedWhileUnchanged`）。`VolumeProvider` の 5 秒ごとの更新そのものは別項目（B-33）。
+- 残り: LibreHardwareMonitor の温度の取得（5 秒ごと・管理者のときだけ）はライブラリ内部の確保が支配的で手を付けていない。`MemoryProvider` の PDH フォールバック経路（`ReadPageFilesFallback`）の Dictionary と List は、通常の経路が失敗したときだけ通るので残した。ヘッダーの時刻（`HeaderTime`、毎秒 1 本）は毎秒値が変わる文字列なので残した。
 - 種別: 性能 / 規模: S〜M
-- 根拠:
-  - `Monitor.Windows/Providers/ProcessProvider.cs:108,112,175`: `Process.GetProcesses()` に加え、Dictionary と List を毎回生成（2 秒ごと）
-  - `NetworkProvider.cs:57`: `new List<NetworkInterfaceSnapshot>()`
-  - `MemoryProvider.cs:415,484,493`: List と Dictionary を生成。:316 の `GetProcessesByName("Memory Compression")` は呼び出し頻度を要確認
-  - `SidebarViewModel.cs:625,671,1152,1186,1341`: `new List<string>` + `string.Join` によるサマリ生成。前回値と比べて再生成を省く処理がない
+- 根拠（着手前に `dc58ec7` で再確認。行番号は着手時のもの）:
+  - `Monitor.Windows/Providers/ProcessProvider.cs:113,117,180`（記載の 108,112,175 から移動）: `Process.GetProcesses()` に加え、Dictionary と List を毎回生成（2 秒ごと）
+  - `NetworkProvider.cs:77`（記載の 57 から移動）: `new List<NetworkInterfaceSnapshot>()`。ほかに `foreach` による行のコピーと列挙子
+  - `MemoryProvider.cs:472,541,550`（記載の 415,484,493 から移動）: List と Dictionary を生成。:372 の `GetProcessesByName("Memory Compression")` は 2 秒ごと（`RefreshSlowMetrics`）に呼ばれ、約 7.5 KB を確保していた
+  - `SidebarViewModel.cs:703,760,1382,1560`（記載の 625,671,1152,1186,1341 から移動）: `new List<string>` + `string.Join` によるサマリ生成。前回値と比べて再生成を省く処理がない。実測では、ほかに履歴のコピー（スパークライン 8 本＋ディスク行の書き込み履歴で約 12 KB/秒）と、行ごとの整形が大半だった
   - `Monitor.App/Themes/Dark.xaml` のストレージ見出し行のゼロ値の色（`IsReadZero` / `IsWriteZero` / `IsBusyZero` のトリガー）: ゼロと非ゼロが切り替わるたびに、1 行・1 更新あたり数百 B（B-27 の再レビューで最大約 1,000 B）の確保が増える。定常の更新では増えない（B-27 参照）
-- 備考: 直近コミット（`8805b50` / `ea51757`）の続き。Process / Memory と ViewModel の文字列生成がまだ手付かず。
+- 備考: 直近コミット（`8805b50` / `ea51757`）の続き。
 
 ### ~~B-08 警告パルスがストレージだけにある~~ ✅ 対応済み（2026-11-27）
 - 種別: 機能・保守性 / 規模: S〜M
@@ -231,6 +235,12 @@
 - 根拠: `src/Monitor.Vendors.Nvidia/NvidiaGpuSensors.cs` の `TryInitNvml` は NVAPI と NVML のデバイス数が一致すれば、列挙順どおりに 1:1 で対応付ける。B-24 の再初期化は起動時の NVAPI 列挙に、のちの時点の NVML 列挙を組み合わせる。NVIDIA は NVML のインデックスが他の API と対応しない場合を明記し、PCI ID または UUID を推奨している。
 - 影響: 複数の NVIDIA GPU で列挙順が異なると、温度と電力が別 GPU の組になる。単一 GPU の構成では起きない。実機で順が不一致になる構成は未確認。
 - 対応案: `nvmlDeviceGetPciInfo` / UUID と NVAPI 側の PCI バス情報などの共通の識別子で照合し、照合できないときは電力を出さない。
+
+### B-33 VolumeProvider の更新（5 秒ごと）が 1 回あたり約 10 KB を確保する
+- 種別: 性能 / 規模: S〜M
+- 根拠: B-07 の計測（`GC.GetTotalAllocatedBytes`、ドライブ 8 本、読み取りは注入）で、`VolumeProvider.RefreshAsync` 1 回あたり約 10,100 B、補ったネットワークドライブ 1 本を加えると約 12,100 B。ドライブごとの `Task.Run`、`Task.WhenAny` の待機リスト（ループのたびに作る `List<Task>`）、`Task.Delay` の再作成、作業用の Dictionary と List、結果の並べ替えが主な内訳（`src/Monitor.Windows/Providers/VolumeProvider.cs` の `RefreshCoreAsync`、着手時の :330-470 付近）。
+- 影響: 1 秒あたりに直すと約 2 KB で、B-07 前の SidebarViewModel の更新（約 24 KB/秒）より小さい。ただし常駐中は止まらない。更新は B-25 / B-26 の途中公開・猶予・競合の規則に依存するため、確保を減らすだけで挙動が変わらないことのテストが要る。
+- 対応案: 待機用の `List<Task>` をループの外で使い回す、読み取りの結果を `Task` ではなくバッファへ書く、ドライブの内容が前回と同じなら前回のスナップショットを使い回す。B-25 / B-26 のテストを通しながら進める。
 
 ## README「既知の制限」に載っているもの（参考・優先度は付けない）
 - GPU の詳細（温度・ファン・電力）は NVIDIA のみ対応。`IGpuVendorSensors` を実装すれば AMD/Intel も差し込める

@@ -52,6 +52,11 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
     private readonly Dictionary<int, DiskRateAccumulator> _rateAccumulatorsBuffer = new();
     private readonly List<DiskDeviceSnapshot> _deviceBuffer = new();
 
+    // 物理ディスクごとの直前の出力。値が前回と全く同じなら（読み書きのないディスクなど）作り直さず同じインスタンスを
+    // 返す（B-07）。スナップショットは不変なので共有しても安全で、警告の判定側も「変化がなければ元のインスタンス」を
+    // 前提にしている。
+    private readonly Dictionary<int, DiskDeviceSnapshot> _lastDevices = new();
+
     public string Name => "Disk";
 
     public bool IsAvailable { get; private set; }
@@ -152,8 +157,9 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
                 _deviceBuffer.Capacity = physicalDisks.Count;
             }
 
-            foreach (PhysicalDiskInfo disk in physicalDisks)
+            for (int diskIndex = 0; diskIndex < physicalDisks.Count; diskIndex++)
             {
+                PhysicalDiskInfo disk = physicalDisks[diskIndex];
                 byDrive.TryGetValue(disk.DriveNumber, out PdhDiskRates rates);
 
                 _temperatureReadings.TryGetValue(disk.DriveNumber, out DiskTemperatureReading temperatureReading);
@@ -168,7 +174,26 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
                         string.Create(CultureInfo.InvariantCulture, $"Disk {disk.DriveNumber}"));
                 }
 
-                _deviceBuffer.Add(new DiskDeviceSnapshot
+                if (_lastDevices.TryGetValue(disk.DriveNumber, out DiskDeviceSnapshot? previous)
+                    && previous.Model == disk.Model
+                    && previous.BusType == disk.BusType
+                    && previous.IsSsd == disk.IsSsd
+                    && previous.CapacityBytes == disk.CapacityBytes
+                    && previous.ReadBytesPerSec == rates.Read
+                    && previous.WriteBytesPerSec == rates.Write
+                    && previous.BusyPercent == rates.Busy
+                    && previous.IsBusyMeasured == rates.BusyMeasured
+                    && previous.TemperatureC == temperatureReading.CurrentC
+                    && previous.WarningTemperatureC == warningC
+                    && previous.CriticalTemperatureC == criticalC
+                    && ReferenceEquals(previous.Volumes, projection.Volumes)
+                    && previous.DisplayName == projection.DisplayName)
+                {
+                    _deviceBuffer.Add(previous);
+                    continue;
+                }
+
+                var device = new DiskDeviceSnapshot
                 {
                     PhysicalDriveNumber = disk.DriveNumber,
                     Model = disk.Model,
@@ -184,7 +209,9 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
                     CriticalTemperatureC = criticalC,
                     Volumes = projection.Volumes,
                     DisplayName = projection.DisplayName,
-                });
+                };
+                _lastDevices[disk.DriveNumber] = device;
+                _deviceBuffer.Add(device);
             }
 
             _deviceBuffer.Sort(static (a, b) => a.PhysicalDriveNumber.CompareTo(b.PhysicalDriveNumber));
@@ -194,8 +221,9 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
             double totalBusy = total?.Busy ?? 0.0;
             if (total is null)
             {
-                foreach (DiskDeviceSnapshot device in _deviceBuffer)
+                for (int i = 0; i < _deviceBuffer.Count; i++)
                 {
+                    DiskDeviceSnapshot device = _deviceBuffer[i];
                     totalRead += device.ReadBytesPerSec;
                     totalWrite += device.WriteBytesPerSec;
                     totalBusy = Math.Max(totalBusy, device.BusyPercent);
@@ -226,6 +254,7 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
         _writeCounter = null;
         _busyCounter = null;
         _staticState = DiskStaticState.Empty;
+        _lastDevices.Clear();
         _temperatureThresholds.Clear();
         _temperatureReadings.Clear();
         IsAvailable = false;
@@ -302,6 +331,8 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
 
         // 物理ディスク一覧と静的 volume 投影を単一の参照代入で atomic に更新する
         _staticState = new DiskStaticState(physicalDisks, projections);
+        // 取り外されたディスクの直前の出力が残り続けないよう、静的情報を取り直したときに捨てる。
+        _lastDevices.Clear();
         _lastStaticRefreshUtc = DateTime.UtcNow;
     }
 

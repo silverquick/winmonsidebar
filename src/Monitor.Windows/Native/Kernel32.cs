@@ -90,6 +90,15 @@ internal static partial class Kernel32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetProcessTimes(SafeProcessHandle hProcess, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
 
+    /// <summary>生のハンドルを返す <see cref="OpenProcess"/>。毎秒・2 秒ごとの全プロセス走査で、プロセスごとに
+    /// <see cref="SafeProcessHandle"/> を作らないために使う（B-07）。呼び出し側が <see cref="CloseHandle"/> で閉じる。</summary>
+    [LibraryImport("kernel32.dll", EntryPoint = "OpenProcess")]
+    public static partial nint OpenProcessHandle(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int dwProcessId);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetProcessTimes")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetProcessTimes(nint hProcess, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetProcessIoCounters(SafeProcessHandle hProcess, out IO_COUNTERS lpIoCounters);

@@ -106,6 +106,23 @@ public sealed class MetricsHistory
     }
 
     /// <summary>
+    /// <see cref="Snapshot(MetricSeries)"/> と同じ内容を返すが、<paramref name="reuse"/> の長さが履歴の点数と
+    /// 一致するときは新しい配列を作らずそこへ書き込んで返す（B-07。履歴が満杯になった後の毎秒の確保を避ける）。
+    /// 呼び出し側は、すでに公開中（表示が読んでいる）の配列を <paramref name="reuse"/> に渡してはならない。
+    /// </summary>
+    public float[] Snapshot(MetricSeries series, float[]? reuse)
+    {
+        lock (_lock)
+        {
+            RingBuffer<float> buffer = GetBuffer(series);
+            int count = buffer.Count;
+            float[] result = reuse is not null && reuse.Length == count ? reuse : new float[count];
+            buffer.CopyTo(result);
+            return result;
+        }
+    }
+
+    /// <summary>
     /// ロックで保護しつつ、指定系列の現在の履歴をコールバックへ渡す。
     /// コールバックの引数は呼び出し中のみ有効な読み取り専用ビュー。
     /// </summary>

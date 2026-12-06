@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using Monitor.Core.Formatting;
 using Monitor.Core.Models;
@@ -47,8 +48,8 @@ public sealed class ProcessRowViewModel : INotifyPropertyChanged
     public void Update(ProcessInfo info, bool unavailable = false)
     {
         if (unavailable) { MarkUnavailable(); return; }
-        Name = string.IsNullOrEmpty(info.Name) ? $"PID {info.Pid}" : info.Name;
-        CpuText = $"{info.CpuPercent:F1}%";
+        Name = string.IsNullOrEmpty(info.Name) ? TextInterner.Format(CultureInfo.CurrentCulture, $"PID {info.Pid}") : info.Name;
+        CpuText = TextInterner.Format(CultureInfo.CurrentCulture, $"{info.CpuPercent:F1}%");
         MemoryText = ByteFormatter.Bytes(info.WorkingSetBytes);
     }
 
@@ -60,6 +61,6 @@ public sealed class ProcessRowViewModel : INotifyPropertyChanged
         }
 
         field = value;
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        PropertyChanged?.Invoke(this, PropertyChangedEventArgsCache.Get(propertyName));
     }
 }

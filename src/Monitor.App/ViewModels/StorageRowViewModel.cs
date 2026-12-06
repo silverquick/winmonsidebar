@@ -70,6 +70,8 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     private string _temperatureText = "";
     private float[] _writeHistory = Array.Empty<float>();
     private RingBuffer<float>? _writeHistoryBuffer;
+    // 公開中の配列とは別の、次に書き込む予備の配列（B-07）。履歴が満杯になった後は毎秒の配列の確保をなくす。
+    private float[]? _writeHistorySpare;
 
     // ----- ボリューム/ネットワーク行 (Kind = Volume / Network) -----
     private string _driveLetterText = string.Empty;
@@ -366,8 +368,13 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
 
         // MetricsHistory.Snapshot と同じ流儀: ロック不要（UI スレッド専属）だが、
         // Sparkline は AffectsRender の DependencyProperty なので新しい配列を渡して再描画を誘発する。
-        var snapshot = new float[_writeHistoryBuffer.Count];
+        // 公開中の配列と予備の配列を交互に使う。Sparkline は公開中の配列だけを読む。
+        float[] published = _writeHistory;
+        float[]? spare = _writeHistorySpare;
+        int count = _writeHistoryBuffer.Count;
+        float[] snapshot = spare is not null && spare.Length == count ? spare : new float[count];
         _writeHistoryBuffer.CopyTo(snapshot);
+        _writeHistorySpare = published.Length == 0 ? null : published;
         WriteHistory = snapshot;
     }
 
@@ -379,6 +386,6 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         }
 
         field = value;
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        PropertyChanged?.Invoke(this, PropertyChangedEventArgsCache.Get(propertyName));
     }
 }

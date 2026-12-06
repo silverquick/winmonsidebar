@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
@@ -18,7 +17,6 @@ namespace Monitor.App.ViewModels;
 /// </summary>
 public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 {
-    private static readonly ConcurrentDictionary<string, PropertyChangedEventArgs> PropertyChangedEventArgsCache = new(StringComparer.Ordinal);
     private static readonly string[] ShortRateUnits = ["", "K", "M", "G", "T"];
 
     private readonly MetricsHub _hub;
@@ -30,6 +28,38 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private bool _disposed;
     private MetricSources _unavailableSources;
     private bool IsUnavailable(MetricSources source) => (_unavailableSources & source) != 0;
+
+    private const string SummarySeparator = " · ";
+    private const int ShortRateBufferLength = 32;
+
+    // スパークラインの配列は、公開中の 1 本と次に書き込む予備の 1 本を交互に使う（B-07）。履歴が満杯になった後は
+    // 毎秒の配列の確保をなくす。表示（Sparkline）は公開中の配列だけを読み、予備には触れない。
+    private float[]? _cpuSparklineSpare;
+    private float[]? _gpuSparklineSpare;
+    private float[]? _gpuTemperatureSparklineSpare;
+    private float[]? _memorySparklineSpare;
+    private float[]? _diskReadSparklineSpare;
+    private float[]? _diskWriteSparklineSpare;
+    private float[]? _networkDownSparklineSpare;
+    private float[]? _networkUpSparklineSpare;
+
+    /// <summary>履歴の現在の内容を、公開中の <paramref name="current"/> とは別の配列に写して返す。
+    /// 予備が使えないとき（長さが違う・まだ無い）だけ新しい配列を作る。</summary>
+    private float[] NextSparkline(MetricSeries series, float[] current, ref float[]? spare)
+    {
+        float[] next = _hub.History.Snapshot(series, spare);
+        spare = current.Length == 0 ? null : current;
+        return next;
+    }
+
+    /// <summary>要約を " · " で区切って連結する。2 番目以降が <c>null</c> のものは省く。</summary>
+    private static string JoinSummary(string first, string? second, string? third) =>
+        TextInterner.Concat(
+            first,
+            second is null ? null : SummarySeparator,
+            second,
+            third is null ? null : SummarySeparator,
+            third);
     private DateTimeOffset _lastAppliedSnapshotTimestamp = DateTimeOffset.UnixEpoch;
     private IReadOnlyList<MemoryModuleInfo>? _lastMemoryModules;
     private IReadOnlyList<PageFileInfo>? _lastPageFiles;
@@ -727,18 +757,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         CpuAlertLevel = CpuTemperatureAlertLevel;
 
         // 要約テキスト（折りたたみ時表示）も常時更新
-        var summaryParts = new List<string>(3) { ByteFormatter.Percent(cpu.TotalUsagePercent) };
-        if (effectiveClock > 0)
-        {
-            summaryParts.Add(ByteFormatter.Clock(effectiveClock));
-        }
-
-        if (packageTemp is double summaryTemp)
-        {
-            summaryParts.Add(ByteFormatter.Temperature(summaryTemp));
-        }
-
-        CpuSummary = string.Join(" · ", summaryParts);
+        CpuSummary = JoinSummary(
+            ByteFormatter.Percent(cpu.TotalUsagePercent),
+            effectiveClock > 0 ? ByteFormatter.Clock(effectiveClock) : null,
+            packageTemp is double summaryTemp ? ByteFormatter.Temperature(summaryTemp) : null);
 
         if (!IsCpuExpanded)
         {
@@ -749,11 +771,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         CpuUsageText = ByteFormatter.Percent(cpu.TotalUsagePercent);
         CpuGaugeValue = cpu.TotalUsagePercent;
         CpuCoreValues = cpu.PerCoreUsagePercent;
-        CpuSparkline = _hub.History.Snapshot(MetricSeries.CpuTotal);
+        CpuSparkline = NextSparkline(MetricSeries.CpuTotal, _cpuSparkline, ref _cpuSparklineSpare);
 
         CpuCurrentClockText = effectiveClock > 0 ? ByteFormatter.Clock(effectiveClock) : "—";
 
-        CpuCoreCountText = string.Create(
+        CpuCoreCountText = TextInterner.Format(
             CultureInfo.InvariantCulture,
             $"{cpu.PhysicalCoreCount}C / {cpu.LogicalCoreCount}T · ベース {ByteFormatter.Clock(cpu.BaseClockMhz)}");
 
@@ -784,18 +806,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         GpuAlertLevel = GpuTemperatureAlertLevel;
 
         // 要約テキスト（折りたたみ時表示）も常時更新
-        var summaryParts = new List<string>(3) { ByteFormatter.Percent(gpu.TotalUsagePercent) };
-        if (adapter.TemperatureC is double summaryTemp)
-        {
-            summaryParts.Add(ByteFormatter.Temperature(summaryTemp));
-        }
-
-        if (adapter.PowerWatts is double summaryPower)
-        {
-            summaryParts.Add(summaryPower.ToString("F0", CultureInfo.InvariantCulture) + " W");
-        }
-
-        GpuSummary = string.Join(" · ", summaryParts);
+        GpuSummary = JoinSummary(
+            ByteFormatter.Percent(gpu.TotalUsagePercent),
+            adapter.TemperatureC is double summaryTemp ? ByteFormatter.Temperature(summaryTemp) : null,
+            adapter.PowerWatts is double summaryPower ? ByteFormatter.WholeWatts(summaryPower) : null);
 
         if (!IsGpuExpanded)
         {
@@ -806,7 +820,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         GpuUsageText = ByteFormatter.Percent(gpu.TotalUsagePercent);
         GpuCoreClockText = FormatClockOrDash(adapter.CoreClockMhz);
         GpuGaugeValue = gpu.TotalUsagePercent;
-        GpuSparkline = _hub.History.Snapshot(MetricSeries.GpuTotal);
+        GpuSparkline = NextSparkline(MetricSeries.GpuTotal, _gpuSparkline, ref _gpuSparklineSpare);
         Gpu3DValue = adapter.Engine3DPercent;
         GpuCopyValue = adapter.EngineCopyPercent;
         GpuVideoValue = adapter.EngineVideoPercent;
@@ -817,14 +831,13 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         GpuPowerText = FormatPower(adapter.PowerWatts, adapter.PowerLimitWatts);
         GpuMemoryClockText = FormatClockOrDash(adapter.MemoryClockMhz);
 
-        GpuVramText = string.Create(
-            CultureInfo.InvariantCulture,
-            $"{ByteFormatter.Bytes(adapter.DedicatedUsedBytes)} / {ByteFormatter.Bytes(adapter.DedicatedTotalBytes)}");
+        GpuVramText = TextInterner.Concat(
+            ByteFormatter.Bytes(adapter.DedicatedUsedBytes), " / ", ByteFormatter.Bytes(adapter.DedicatedTotalBytes));
         GpuVramGaugeValue = adapter.DedicatedTotalBytes > 0
             ? (double)adapter.DedicatedUsedBytes / adapter.DedicatedTotalBytes * 100.0
             : 0.0;
 
-        GpuTemperatureSparkline = _hub.History.Snapshot(MetricSeries.GpuTemperature);
+        GpuTemperatureSparkline = NextSparkline(MetricSeries.GpuTemperature, _gpuTemperatureSparkline, ref _gpuTemperatureSparklineSpare);
     }
 
     private void ApplyMemory(MemorySnapshot memory)
@@ -843,11 +856,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         MemoryAlertLevel = MemoryCommitAlertLevel;
 
         // 要約テキスト（折りたたみ時表示）も常時更新
-        string memoryUsageText = string.Create(
-            CultureInfo.InvariantCulture,
-            $"{ByteFormatter.Bytes(memory.UsedBytes)} / {ByteFormatter.Bytes(memory.TotalBytes)}");
+        string memoryUsageText = TextInterner.Concat(
+            ByteFormatter.Bytes(memory.UsedBytes), " / ", ByteFormatter.Bytes(memory.TotalBytes));
         string memoryUsagePercentText = ByteFormatter.Percent(memory.UsedPercent);
-        MemorySummary = string.Create(CultureInfo.InvariantCulture, $"{memoryUsageText} · {memoryUsagePercentText}");
+        MemorySummary = TextInterner.Concat(memoryUsageText, " · ", memoryUsagePercentText);
 
         if (!IsMemoryExpanded)
         {
@@ -857,7 +869,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         MemoryUsageText = memoryUsageText;
         MemoryUsagePercentText = memoryUsagePercentText;
         MemoryGaugeValue = memory.UsedPercent;
-        MemorySparkline = _hub.History.Snapshot(MetricSeries.MemoryUsedPercent);
+        MemorySparkline = NextSparkline(MetricSeries.MemoryUsedPercent, _memorySparkline, ref _memorySparklineSpare);
 
         MemoryStackedValues = new double[]
         {
@@ -876,11 +888,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         MemoryPoolText = ByteFormatter.BytesPair(memory.PoolPagedBytes, memory.PoolNonPagedBytes);
         MemorySystemCacheText = ByteFormatter.Bytes(memory.SystemCacheBytes);
         MemoryCommitText = ByteFormatter.BytesPair(memory.CommittedBytes, memory.CommitLimitBytes);
-        MemoryCommitTooltipText = string.Create(
-            CultureInfo.InvariantCulture,
-            $"コミットピーク {ByteFormatter.Bytes(memory.CommitPeakBytes)}");
+        MemoryCommitTooltipText = TextInterner.Concat("コミットピーク ", ByteFormatter.Bytes(memory.CommitPeakBytes));
 
-        MemoryHandlesLine = string.Create(
+        MemoryHandlesLine = TextInterner.Format(
             CultureInfo.InvariantCulture,
             $"ハンドル {memory.HandleCount:N0} · プロセス {memory.ProcessCount:N0} · スレッド {memory.ThreadCount:N0}");
 
@@ -888,7 +898,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         if (MemoryHasHardwareReserved)
         {
             double reservedMb = memory.HardwareReservedBytes / 1024.0 / 1024.0;
-            MemoryHardwareReservedText = string.Create(
+            MemoryHardwareReservedText = TextInterner.Format(
                 CultureInfo.InvariantCulture,
                 $"ハードウェア予約 {reservedMb:N0} MB");
         }
@@ -901,7 +911,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private void ApplyMemoryModules(MemorySnapshot memory)
     {
         MemoryModulesSummary = !IsUnavailable(MetricSources.Memory) && memory.Modules.Count > 0
-            ? string.Create(CultureInfo.InvariantCulture, $"{memory.Modules.Count} 本")
+            ? TextInterner.Format(CultureInfo.InvariantCulture, $"{memory.Modules.Count} 本")
             : "—";
 
         if (!IsMemoryExpanded || !IsMemoryModulesExpanded)
@@ -978,8 +988,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         ulong totalCapacityBytes = 0;
         ulong usedCapacityBytes = 0;
 
-        foreach (VolumeSnapshot v in volumes)
+        for (int i = 0; i < volumes.Count; i++)
         {
+            VolumeSnapshot v = volumes[i];
             // 全体使用率（overallPercent）にはこの PC のローカルディスク容量だけを積算する。
             // ネットワークドライブは NAS 側の全容量を持ち込んでしまい、ローカルの使用状況とは
             // 無関係に率を歪めるため除外する（旧実装からの既存挙動を維持）。
@@ -993,7 +1004,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         double overallPercent = totalCapacityBytes > 0 ? 100.0 * usedCapacityBytes / totalCapacityBytes : 0.0;
 
         // 要約テキスト（折りたたみ時表示）は常時更新
-        StorageSummary = string.Create(
+        StorageSummary = TextInterner.Format(
             CultureInfo.InvariantCulture,
             $"{volumes.Count} ドライブ · {ByteFormatter.Percent(overallPercent)} · R {ShortRate(disk.TotalReadBytesPerSec)} W {ShortRate(disk.TotalWriteBytesPerSec)}");
 
@@ -1006,20 +1017,17 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        DiskReadLineText = string.Create(
-            CultureInfo.InvariantCulture,
-            $"R {ByteFormatter.BytesPerSec(disk.TotalReadBytesPerSec)}");
-        DiskWriteLineText = string.Create(
-            CultureInfo.InvariantCulture,
-            $"W {ByteFormatter.BytesPerSec(disk.TotalWriteBytesPerSec)}");
+        DiskReadLineText = TextInterner.Concat("R ", ByteFormatter.BytesPerSec(disk.TotalReadBytesPerSec));
+        DiskWriteLineText = TextInterner.Concat("W ", ByteFormatter.BytesPerSec(disk.TotalWriteBytesPerSec));
         if (IsUnavailable(MetricSources.Disk)) DiskReadLineText = DiskWriteLineText = "—";
-        DiskReadSparkline = IsUnavailable(MetricSources.Disk) ? Array.Empty<float>() : _hub.History.Snapshot(MetricSeries.DiskReadBytesPerSec);
-        DiskWriteSparkline = IsUnavailable(MetricSources.Disk) ? Array.Empty<float>() : _hub.History.Snapshot(MetricSeries.DiskWriteBytesPerSec);
+        DiskReadSparkline = IsUnavailable(MetricSources.Disk) ? Array.Empty<float>() : NextSparkline(MetricSeries.DiskReadBytesPerSec, _diskReadSparkline, ref _diskReadSparklineSpare);
+        DiskWriteSparkline = IsUnavailable(MetricSources.Disk) ? Array.Empty<float>() : NextSparkline(MetricSeries.DiskWriteBytesPerSec, _diskWriteSparkline, ref _diskWriteSparklineSpare);
 
         _diskNumbersBuffer.Clear();
-        foreach (DiskDeviceSnapshot d in disk.Devices)
+        IReadOnlyList<DiskDeviceSnapshot> devices = disk.Devices;
+        for (int i = 0; i < devices.Count; i++)
         {
-            _diskNumbersBuffer.Add(d.PhysicalDriveNumber);
+            _diskNumbersBuffer.Add(devices[i].PhysicalDriveNumber);
         }
 
         // 物理ディスク番号 → 配下ボリューム（ドライブレター昇順）。解決できないローカルボリュームと
@@ -1034,8 +1042,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         _unresolvedVolumesBuffer.Clear();
         _networkVolumesBuffer.Clear();
 
-        foreach (VolumeSnapshot v in volumes)
+        for (int i = 0; i < volumes.Count; i++)
         {
+            VolumeSnapshot v = volumes[i];
             if (v.Kind == VolumeKind.Network)
             {
                 _networkVolumesBuffer.Add(v);
@@ -1065,7 +1074,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         _networkVolumesBuffer.Sort((a, b) => string.CompareOrdinal(a.DriveLetter, b.DriveLetter));
 
         _sortedDiskDevicesBuffer.Clear();
-        _sortedDiskDevicesBuffer.AddRange(disk.Devices);
+        for (int i = 0; i < devices.Count; i++)
+        {
+            _sortedDiskDevicesBuffer.Add(devices[i]);
+        }
         _sortedDiskDevicesBuffer.Sort((a, b) => a.PhysicalDriveNumber.CompareTo(b.PhysicalDriveNumber));
 
         // 最終的な行の並び順（ディスク見出し→配下ボリューム→未解決ボリューム→ネットワーク）でキーだけを
@@ -1157,9 +1169,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         // セクション見出しの集約警告レベル: 全行（ディスク見出し・ボリューム・ネットワーク）の最大。
         // 各行の AlertLevel は上の更新ループで StorageRows に反映済みなので、ここでまとめて読む。
         AlertLevel storageAlertLevel = AlertLevel.None;
-        foreach (StorageRowViewModel row in StorageRows)
+        for (int i = 0; i < StorageRows.Count; i++)
         {
-            storageAlertLevel = MaxLevel(storageAlertLevel, row.AlertLevel);
+            storageAlertLevel = MaxLevel(storageAlertLevel, StorageRows[i].AlertLevel);
         }
 
         StorageAlertLevel = storageAlertLevel;
@@ -1308,8 +1320,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private AlertLevel EvaluateStorageAlertLevel(DiskSnapshot disk, IReadOnlyList<VolumeSnapshot> volumes, ThermalSnapshot thermal)
     {
         AlertLevel level = AlertLevel.None;
-        foreach (DiskDeviceSnapshot d in disk.Devices)
+        IReadOnlyList<DiskDeviceSnapshot> devices = disk.Devices;
+        for (int i = 0; i < devices.Count; i++)
         {
+            DiskDeviceSnapshot d = devices[i];
             if (IsUnavailable(MetricSources.Disk)) continue;
             double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
             level = MaxLevel(level, AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd));
@@ -1320,8 +1334,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             }
         }
 
-        foreach (VolumeSnapshot v in volumes)
+        for (int i = 0; i < volumes.Count; i++)
         {
+            VolumeSnapshot v = volumes[i];
             if (v.Kind == VolumeKind.Network)
             {
                 if (IsUnavailable(MetricSources.Volumes)) continue;
@@ -1344,14 +1359,16 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
     /// <summary>物理ディスク見出し行のキー（例 "#3"）を組み立てる。</summary>
     private static string BuildDiskRowKey(int physicalDriveNumber) =>
-        "#" + physicalDriveNumber.ToString(CultureInfo.InvariantCulture);
+        TextInterner.Format(CultureInfo.InvariantCulture, $"#{physicalDriveNumber}");
 
     /// <summary>物理ディスク見出し行1件分の値を計算し、既存の行インスタンスへ直接反映する。</summary>
     private void ApplyDiskRow(StorageRowViewModel row, DiskDeviceSnapshot d, ThermalSnapshot thermal)
     {
         if (IsUnavailable(MetricSources.Disk)) { row.MarkDiskUnavailable(); return; }
-        string modelText = string.IsNullOrWhiteSpace(d.Model) ? $"Disk {d.PhysicalDriveNumber}" : d.Model;
-        string busTypeText = string.IsNullOrEmpty(d.BusType) ? "" : d.BusType + (d.IsSsd ? " SSD" : " HDD");
+        string modelText = string.IsNullOrWhiteSpace(d.Model)
+            ? TextInterner.Format(CultureInfo.CurrentCulture, $"Disk {d.PhysicalDriveNumber}")
+            : d.Model;
+        string busTypeText = string.IsNullOrEmpty(d.BusType) ? "" : TextInterner.Concat(d.BusType, d.IsSsd ? " SSD" : " HDD");
         string readText = ShortRate(d.ReadBytesPerSec);
         string writeText = ShortRate(d.WriteBytesPerSec);
         string busyPercentText = ByteFormatter.Percent(d.BusyPercent);
@@ -1489,18 +1506,14 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return "";
         }
 
-        var parts = new List<string>(2);
-        if (!string.IsNullOrWhiteSpace(v.FileSystem))
-        {
-            parts.Add(v.FileSystem!);
-        }
-
+        string? fileSystem = string.IsNullOrWhiteSpace(v.FileSystem) ? null : v.FileSystem;
         if (v.TotalBytes > 0)
         {
-            parts.Add(string.Create(CultureInfo.InvariantCulture, $"総容量 {ByteFormatter.Bytes(v.TotalBytes)}"));
+            return TextInterner.Concat(
+                fileSystem, fileSystem is null ? null : SummarySeparator, "総容量 ", ByteFormatter.Bytes(v.TotalBytes), null);
         }
 
-        return string.Join(" · ", parts);
+        return fileSystem ?? "";
     }
 
     /// <summary>
@@ -1522,10 +1535,18 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             unitIndex++;
         }
 
-        string numberText = unitIndex == 0
-            ? Math.Round(v).ToString(CultureInfo.InvariantCulture)
-            : (v < 10.0 ? v.ToString("F1", CultureInfo.InvariantCulture) : Math.Round(v).ToString(CultureInfo.InvariantCulture));
+        // 小数を出すのは換算後の 10 未満だけ。それ以外は四捨五入（偶数丸め）した整数で、既定の書式で整形する。
+        bool oneDecimal = unitIndex != 0 && v < 10.0;
+        Span<char> buffer = stackalloc char[ShortRateBufferLength];
+        if ((oneDecimal ? v : Math.Round(v)).TryFormat(buffer, out int written, oneDecimal ? "F1" : default, CultureInfo.InvariantCulture)
+            && ShortRateUnits[unitIndex].AsSpan().TryCopyTo(buffer[written..]))
+        {
+            return TextInterner.Get(buffer[..(written + ShortRateUnits[unitIndex].Length)]);
+        }
 
+        string numberText = oneDecimal
+            ? v.ToString("F1", CultureInfo.InvariantCulture)
+            : Math.Round(v).ToString(CultureInfo.InvariantCulture);
         return numberText + ShortRateUnits[unitIndex];
     }
 
@@ -1540,9 +1561,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        string downText = "↓ " + ByteFormatter.Bits(network.TotalReceiveBytesPerSec);
-        string upText = "↑ " + ByteFormatter.Bits(network.TotalSendBytesPerSec);
-        NetworkSummary = string.Create(CultureInfo.InvariantCulture, $"{downText} {upText}");
+        string downText = TextInterner.Concat("↓ ", ByteFormatter.Bits(network.TotalReceiveBytesPerSec));
+        string upText = TextInterner.Concat("↑ ", ByteFormatter.Bits(network.TotalSendBytesPerSec));
+        NetworkSummary = TextInterner.Concat(downText, " ", upText);
 
         if (!IsNetworkExpanded)
         {
@@ -1555,11 +1576,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         NetworkNicName = nic.Name.Length > 0 ? nic.Name : "ネットワーク未接続";
         NetworkDownText = downText;
         NetworkUpText = upText;
-        NetworkDownSparkline = _hub.History.Snapshot(MetricSeries.NetReceiveBytesPerSec);
-        NetworkUpSparkline = _hub.History.Snapshot(MetricSeries.NetSendBytesPerSec);
+        NetworkDownSparkline = NextSparkline(MetricSeries.NetReceiveBytesPerSec, _networkDownSparkline, ref _networkDownSparklineSpare);
+        NetworkUpSparkline = NextSparkline(MetricSeries.NetSendBytesPerSec, _networkUpSparkline, ref _networkUpSparklineSpare);
 
         int secondaryCount = Math.Max(0, network.Interfaces.Count - 1);
-        NetworkAllSummary = string.Create(CultureInfo.InvariantCulture, $"{secondaryCount} 個");
+        NetworkAllSummary = TextInterner.Format(CultureInfo.InvariantCulture, $"{secondaryCount} 個");
 
         if (IsNetworkAllExpanded)
         {
@@ -1667,18 +1688,13 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
         else
         {
-            var summaryParts = new List<string>(2);
-            if (thermal.CpuPackageTemperatureC is double cpuTemp)
-            {
-                summaryParts.Add("CPU " + ByteFormatter.Temperature(cpuTemp));
-            }
-
-            if (thermal.MotherboardTemperatureC is double mbTemp)
-            {
-                summaryParts.Add("M/B " + ByteFormatter.Temperature(mbTemp));
-            }
-
-            ThermalSummary = summaryParts.Count > 0 ? string.Join(" · ", summaryParts) : "センサー無し";
+            string? cpuPart = thermal.CpuPackageTemperatureC is double cpuTemp
+                ? TextInterner.Concat("CPU ", ByteFormatter.Temperature(cpuTemp))
+                : null;
+            string? mbPart = thermal.MotherboardTemperatureC is double mbTemp
+                ? TextInterner.Concat("M/B ", ByteFormatter.Temperature(mbTemp))
+                : null;
+            ThermalSummary = cpuPart is null ? (mbPart ?? "センサー無し") : JoinSummary(cpuPart, mbPart, null);
         }
 
         if (!IsThermalExpanded)
@@ -1803,9 +1819,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return ByteFormatter.Temperature(t);
         }
 
-        string tText = t.ToString("F0", CultureInfo.InvariantCulture);
-        string hsText = hs.ToString("F0", CultureInfo.InvariantCulture);
-        return string.Create(CultureInfo.InvariantCulture, $"{tText} / {hsText} °C");
+        return TextInterner.Format(CultureInfo.InvariantCulture, $"{t:F0} / {hs:F0} °C");
     }
 
     private static string FormatFan(double? percent, int? rpm)
@@ -1828,7 +1842,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return p!;
         }
 
-        return string.Create(CultureInfo.InvariantCulture, $"{p} · {r}");
+        return TextInterner.Concat(p, SummarySeparator, r);
     }
 
     private static string FormatPower(double? watts, double? limitWatts)
@@ -1838,10 +1852,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return "—";
         }
 
-        string wText = w.ToString("F1", CultureInfo.InvariantCulture);
         return limitWatts is double lim
-            ? string.Create(CultureInfo.InvariantCulture, $"{wText} / {lim.ToString("F1", CultureInfo.InvariantCulture)} W")
-            : string.Create(CultureInfo.InvariantCulture, $"{wText} W");
+            ? TextInterner.Format(CultureInfo.InvariantCulture, $"{w:F1} / {lim:F1} W")
+            : TextInterner.Format(CultureInfo.InvariantCulture, $"{w:F1} W");
     }
 
     private bool GetExpanded(string key, bool defaultValue = true) =>
@@ -1884,5 +1897,5 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     }
 
     private static PropertyChangedEventArgs GetPropertyChangedEventArgs(string? propertyName) =>
-        PropertyChangedEventArgsCache.GetOrAdd(propertyName ?? string.Empty, static name => new PropertyChangedEventArgs(name));
+        PropertyChangedEventArgsCache.Get(propertyName);
 }

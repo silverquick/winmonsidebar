@@ -4,6 +4,8 @@ namespace Monitor.Core.Formatting;
 
 /// <summary>
 /// バイト数・転送速度を人間が読みやすい文字列へ整形する。
+/// 毎秒呼ばれるので、整形はスタック上のバッファに行い、結果は <see cref="TextInterner"/> で使い回す（B-07）。
+/// 表示が前回と同じなら確保せず、バッファに収まらない極端な値だけ従来どおり文字列を作る。
 /// </summary>
 public static class ByteFormatter
 {
@@ -37,6 +39,20 @@ public static class ByteFormatter
         int decimals = unitIndex == 0 ? 0 : (scaledTotal < 10d ? 1 : 0);
         string format = decimals == 0 ? "F0" : "F1";
 
+        Span<char> buffer = stackalloc char[BufferLength];
+        int written = 0;
+        if (scaledUsed.TryFormat(buffer, out int usedLength, format, CultureInfo.InvariantCulture))
+        {
+            written = usedLength;
+            if (TryAppend(buffer, ref written, " / ")
+                && AppendFormatted(buffer, ref written, scaledTotal, format)
+                && TryAppend(buffer, ref written, " ")
+                && TryAppend(buffer, ref written, ByteUnits[unitIndex]))
+            {
+                return TextInterner.Get(buffer[..written]);
+            }
+        }
+
         return $"{scaledUsed.ToString(format, CultureInfo.InvariantCulture)} / {scaledTotal.ToString(format, CultureInfo.InvariantCulture)} {ByteUnits[unitIndex]}";
     }
 
@@ -49,27 +65,48 @@ public static class ByteFormatter
 
     /// <summary>例: "51°C"。null なら "—"。</summary>
     public static string Temperature(double? c) =>
-        c.HasValue ? $"{c.Value.ToString("F0", CultureInfo.InvariantCulture)}°C" : "—";
+        c.HasValue ? WithSuffix(c.Value, "F0", "°C") : "—";
 
     /// <summary>1000以上なら "3.70 GHz"、未満なら "850 MHz"。</summary>
     public static string Clock(double mhz)
     {
         double normalized = Normalize(mhz);
         return normalized >= 1000d
-            ? $"{(normalized / 1000d).ToString("F2", CultureInfo.InvariantCulture)} GHz"
-            : $"{normalized.ToString("F0", CultureInfo.InvariantCulture)} MHz";
+            ? WithSuffix(normalized / 1000d, "F2", " GHz")
+            : WithSuffix(normalized, "F0", " MHz");
     }
 
     /// <summary>例: "80.7 W"。null なら "—"。</summary>
     public static string Watts(double? w) =>
-        w.HasValue ? $"{w.Value.ToString("F1", CultureInfo.InvariantCulture)} W" : "—";
+        w.HasValue ? WithSuffix(w.Value, "F1", " W") : "—";
+
+    /// <summary>小数なしのワット。例: "81 W"（GPU の折りたたみ要約用）。</summary>
+    public static string WholeWatts(double w) => WithSuffix(w, "F0", " W");
 
     /// <summary>例: "1420 rpm"。null なら "—"。</summary>
-    public static string Rpm(int? rpm) =>
-        rpm.HasValue ? $"{rpm.Value.ToString(CultureInfo.InvariantCulture)} rpm" : "—";
+    public static string Rpm(int? rpm)
+    {
+        if (!rpm.HasValue)
+        {
+            return "—";
+        }
+
+        Span<char> buffer = stackalloc char[BufferLength];
+        int written = 0;
+        if (rpm.Value.TryFormat(buffer, out int length, default, CultureInfo.InvariantCulture))
+        {
+            written = length;
+            if (TryAppend(buffer, ref written, " rpm"))
+            {
+                return TextInterner.Get(buffer[..written]);
+            }
+        }
+
+        return $"{rpm.Value.ToString(CultureInfo.InvariantCulture)} rpm";
+    }
 
     /// <summary>例: "72%"。</summary>
-    public static string Percent(double v) => $"{Normalize(v).ToString("F0", CultureInfo.InvariantCulture)}%";
+    public static string Percent(double v) => WithSuffix(Normalize(v), "F0", "%");
 
     private static string Format(double value, double baseValue, string[] units)
     {
@@ -86,7 +123,47 @@ public static class ByteFormatter
         int decimals = unitIndex == 0 ? 0 : (scaled < 10d ? 1 : 0);
         string format = decimals == 0 ? "F0" : "F1";
 
-        return $"{scaled.ToString(format, CultureInfo.InvariantCulture)} {units[unitIndex]}";
+        return WithSuffix(scaled, format, " ", units[unitIndex]);
+    }
+
+    /// <summary>スタック上のバッファの長さ。ここに収まらない（桁数の極端に大きい）値は文字列を直接作る。</summary>
+    private const int BufferLength = 64;
+
+    /// <summary><paramref name="value"/> を <paramref name="format"/> で整形し、<paramref name="suffix1"/> と
+    /// <paramref name="suffix2"/> を続けた文字列。確保しない経路が基本で、収まらない値だけ従来と同じ連結で作る。</summary>
+    private static string WithSuffix(double value, string format, string suffix1, string suffix2 = "")
+    {
+        Span<char> buffer = stackalloc char[BufferLength];
+        if (value.TryFormat(buffer, out int written, format, CultureInfo.InvariantCulture)
+            && TryAppend(buffer, ref written, suffix1)
+            && TryAppend(buffer, ref written, suffix2))
+        {
+            return TextInterner.Get(buffer[..written]);
+        }
+
+        return string.Concat(value.ToString(format, CultureInfo.InvariantCulture), suffix1, suffix2);
+    }
+
+    private static bool AppendFormatted(Span<char> buffer, ref int written, double value, string format)
+    {
+        if (!value.TryFormat(buffer[written..], out int length, format, CultureInfo.InvariantCulture))
+        {
+            return false;
+        }
+
+        written += length;
+        return true;
+    }
+
+    private static bool TryAppend(Span<char> buffer, ref int written, string text)
+    {
+        if (!text.AsSpan().TryCopyTo(buffer[written..]))
+        {
+            return false;
+        }
+
+        written += text.Length;
+        return true;
     }
 
     private static double Normalize(double value)
