@@ -228,7 +228,7 @@ Windows のアニメーション効果が無効な場合は、色の変化だけ
 毎秒サンプリング時の GC 負荷と Win32 API 呼び出しのオーバーヘッドを徹底的に削減している。
 
 - **wildcard PDH のアロケーション除去**: `PdhMultiCounter` が結果を再利用ネイティブバッファとゼロアロケーション列挙（`Enumerate()` / `PdhItemSpan`）で返す。バッファ不足時は PDH の ABI 仕様に準拠して `NULL`/0 で必要サイズを再照会。CPU コア別・GPU Engine・ディスク R/W/Busy の毎秒取得による文字列・オブジェクト生成を排除。
-- **折りたたみ中セクションの UI 更新分離**: `SidebarViewModel` の更新を「見出し要約・警告レベル（常時更新）」と「展開時のみ更新する詳細（履歴コピー・詳細文字列・行生成）」に分離。折りたたみ中は詳細更新をスキップし、展開された瞬間に最新スナップショットから即時反映。
+- **折りたたみ中セクションの UI 更新分離**: セクションごとの VM（`CpuSectionViewModel` など。共通の基底 `SectionViewModel` が展開状態の永続化・見出しの要約・警告レベル・パルスの抑止を持つ。B-09）の更新を「見出し要約・警告レベル（常時更新）」と「展開時のみ更新する詳細（履歴コピー・詳細文字列・行生成）」に分離。折りたたみ中は詳細更新をスキップし、展開された瞬間に最新スナップショットから即時反映。
 - **プロセス上位 K 件のみ生成**: 全プロセスの CPU 時間を走査して順位精度を保ちつつ、`ProcessInfo` の実体化と並べ替えを bounded min-heap により表示件数 K 件（`TopProcessCount`）のみに限定。
 - **プロセス一覧の確保ゼロ化（B-07）**: 2 秒ごとのプロセス一覧は、`Process.GetProcesses()`（全プロセス・全スレッドのオブジェクトを作り、約 500 プロセスで 1 回 約 900 KB）ではなく、`NtQuerySystemInformation(SystemProcessInformation)` を使い回しのネイティブのバッファへ読んで走査する（`SystemProcessTable`）。CPU 時間は従来どおり `OpenProcess` + `GetProcessTimes`（保護プロセスは 0% のまま）で取り、ハンドルは `SafeProcessHandle` ではなく生のハンドルで開閉する。前回値の辞書は 2 つを交互に使い、名前の文字列は前回の上位と同じなら使い回す。メモリの「圧縮済み」（`Memory Compression` のワーキングセット）も同じ形式の一覧から探し（`GetProcessesByName` をやめた）、その一覧はプロバイダの寿命のあいだ使い回してネイティブのバッファを確保し直さない。昇格して動いているときは、変更前に .NET の `ProcessManager` が暗黙にしていた `SeDebugPrivilege` の有効化を明示的に行い（非昇格では何もしない）、`OpenProcess` が通る範囲を変えない。イメージ名が空のときは .NET と同じく PID 0 は "Idle"、4 は "System"、それ以外は PID の数値にする。一覧の作成時刻とハンドルの作成時刻が違う（一覧の取得とハンドルを開くあいだに PID が再利用された）プロセスは CPU 0% とし、前回値に積まない。結果は 1 回 約 600 B で、プロセス数に比例しない。
 - **表示文字列の使い回し（B-07）**: `ByteFormatter` の整形（"50%"・"12.3 GB"・"842 Mbps"・"62°C" など）と、サイドバーの要約・行の文字列は、スタック上のバッファに整形して `TextInterner`（4 本連想・4,096 スロット・64 文字まで・スレッドセーフな固定長の表）で同じ内容の文字列を引き当てる。表示が前回と同じなら確保せず、変わったときだけ新しい文字列を作る。整形は従来と同じ BCL の `TryFormat` を通すので文字列は変わらない（従来の実装との一致をテストで確認）。`List` と `string.Join` による要約、`string.Create` の補間は同じ仕組みに置き換えた。
@@ -363,7 +363,7 @@ winmonsidebar/
       ├─ Shell/                     AppBarHost / AppBarWindow
       ├─ Controls/                  Sparkline / GaugeBar / CoreGrid / StackedBar / SectionExpander
       ├─ Settings/                  settings.json の読み書き
-      ├─ ViewModels/
+      ├─ ViewModels/                SidebarViewModel（スナップショットの配布）/ Sections/（セクションごとの VM）/ 行の VM
       ├─ Views/SidebarWindow.xaml
       └─ Themes/Dark.xaml
 ```

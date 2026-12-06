@@ -611,7 +611,7 @@ public sealed unsafe class HotPathAllocationTests
             }
 
             long average = total / iterations;
-            Assert.AreEqual(8 + 9, vm.StorageRows.Count);
+            Assert.AreEqual(8 + 9, vm.Storage.Rows.Count);
             Assert.IsTrue(average < 4_000, $"{average} B/回（上限 4,000 B）");
         }
     }
@@ -648,13 +648,13 @@ public sealed unsafe class HotPathAllocationTests
         for (int i = warmup + 1; i <= warmup + 50; i++) total += ApplyOnce(hub, vm, BuildSnapshot(i));
         long average = total / 50;
 
-        StorageRowViewModel z = vm.StorageRows.Single(r => r.Key == "Z:");
+        StorageRowViewModel z = vm.Storage.Rows.Single(r => r.Key == "Z:");
         Assert.AreEqual(StorageRowKind.Network, z.Kind);
         Assert.AreEqual(@"\\yuzu.local\Z", z.LabelText);
         Assert.AreEqual("3.6 / 7.3 TB", z.CapacityText);
         Assert.AreEqual("NTFS · 総容量 7.3 TB", z.TooltipText);
         Assert.AreEqual("50%", z.UsagePercentText);
-        Assert.AreEqual("—", vm.StorageRows.Single(r => r.Key == "W:").CapacityText);
+        Assert.AreEqual("—", vm.Storage.Rows.Single(r => r.Key == "W:").CapacityText);
         Assert.IsTrue(average < 300, $"{average} B/回（上限 300 B）");
     }
 
@@ -685,9 +685,9 @@ public sealed unsafe class HotPathAllocationTests
         int tick = 1;
         for (; tick <= 200; tick++) ApplyOnce(hub, vm, WithEmptyDisk(tick, jitter: true));
 
-        StorageRowViewModel empty = vm.StorageRows.Single(r => r.Key == "#8");
+        StorageRowViewModel empty = vm.Storage.Rows.Single(r => r.Key == "#8");
         Assert.IsTrue(empty.IsHiddenByFilter, "ボリュームのないディスクは隠れる");
-        Assert.IsFalse(vm.StorageRows.Single(r => r.Key == "#0").IsHiddenByFilter);
+        Assert.IsFalse(vm.Storage.Rows.Single(r => r.Key == "#0").IsHiddenByFilter);
 
         long total = 0;
         const int iterations = 30;
@@ -697,10 +697,10 @@ public sealed unsafe class HotPathAllocationTests
         Assert.IsTrue(average < 3_000, $"{average} B/回（上限 3,000 B）");
 
         // 設定の切り替え: 表示だけを計算し直す。確保は通知の引数（使い回し）と bool のボックス化なしで、配列を作らない。
-        long toggle = Measure(() => { vm.ShowAllDisks = true; vm.ShowAllDisks = false; }, warmup: 10, iterations: 100);
+        long toggle = Measure(() => { vm.Storage.ShowAllDisks = true; vm.Storage.ShowAllDisks = false; }, warmup: 10, iterations: 100);
         Assert.IsTrue(toggle < 200, $"切り替え {toggle} B/回（上限 200 B）");
         Assert.IsTrue(empty.IsHiddenByFilter);
-        vm.ShowAllDisks = true;
+        vm.Storage.ShowAllDisks = true;
         Assert.IsFalse(empty.IsHiddenByFilter);
     }
 
@@ -714,13 +714,13 @@ public sealed unsafe class HotPathAllocationTests
         {
             IReadOnlyList<ProcessInfo> processes = Scenario.Processes(0);
             ThermalSnapshot thermal = Scenario.Thermal(0);
-            float[] previous = vm.CpuSparkline;
+            float[] previous = vm.Cpu.Sparkline;
             float[] previousCopy = (float[])previous.Clone();
             var distinct = new HashSet<float[]>(ReferenceEqualityComparer.Instance) { previous };
             for (int i = 0; i < 6; i++, tick++)
             {
                 ApplyOnce(hub, vm, Scenario.Build(tick, processes, thermal, Scenario.PageFiles, Scenario.Modules));
-                float[] current = vm.CpuSparkline;
+                float[] current = vm.Cpu.Sparkline;
                 Assert.AreNotSame(previous, current, "毎秒、参照が変わる（Sparkline は参照の変化で再描画する）");
                 CollectionAssert.AreEqual(previousCopy, previous, "公開済みの配列は書き換えない");
                 CollectionAssert.AreEqual(hub.History.Snapshot(MetricSeries.CpuTotal), current, "内容は履歴どおり");
@@ -730,10 +730,10 @@ public sealed unsafe class HotPathAllocationTests
             }
 
             Assert.IsTrue(distinct.Count <= 3, $"満杯になった後は 2 本を交互に使う（{distinct.Count} 本）");
-            Assert.AreEqual(MetricsHistory.DefaultCapacity, vm.CpuSparkline.Length);
+            Assert.AreEqual(MetricsHistory.DefaultCapacity, vm.Cpu.Sparkline.Length);
 
             // ディスク行の書き込み履歴も同じ。
-            StorageRowViewModel disk = vm.StorageRows.First(r => r.Kind == StorageRowKind.Disk);
+            StorageRowViewModel disk = vm.Storage.Rows.First(r => r.Kind == StorageRowKind.Disk);
             float[] writePrevious = disk.WriteHistory;
             float[] writePreviousCopy = (float[])writePrevious.Clone();
             for (int i = 0; i < 4; i++, tick++)
@@ -759,11 +759,11 @@ public sealed unsafe class HotPathAllocationTests
             IReadOnlyList<ProcessInfo> processes = Scenario.Processes(0);
             ThermalSnapshot thermal = Scenario.Thermal(0);
             ApplyOnce(hub, vm, Scenario.Build(tick++, processes, thermal, Scenario.PageFiles, Scenario.Modules) with { UnavailableSources = MetricSources.Cpu });
-            Assert.AreEqual(0, vm.CpuSparkline.Length);
+            Assert.AreEqual(0, vm.Cpu.Sparkline.Length);
             for (int i = 0; i < 4; i++, tick++)
             {
                 ApplyOnce(hub, vm, Scenario.Build(tick, processes, thermal, Scenario.PageFiles, Scenario.Modules));
-                CollectionAssert.AreEqual(hub.History.Snapshot(MetricSeries.CpuTotal), vm.CpuSparkline);
+                CollectionAssert.AreEqual(hub.History.Snapshot(MetricSeries.CpuTotal), vm.Cpu.Sparkline);
             }
         }
     }
@@ -781,38 +781,38 @@ public sealed unsafe class HotPathAllocationTests
         hub.PublishSnapshotForTest(snapshot);
         using SidebarViewModel vm = CreateViewModel(hub, expanded: true);
 
-        Assert.AreEqual("5% · 3.80 GHz · 55°C", vm.CpuSummary);
-        Assert.AreEqual("AMD Ryzen 7 5800X 8-Core Processor", vm.CpuModelText);
-        Assert.AreEqual("8C / 16T · ベース 3.80 GHz", vm.CpuCoreCountText);
-        Assert.AreEqual("55°C", vm.CpuTemperatureText);
-        Assert.AreEqual("65.0 W", vm.CpuPowerText);
-        Assert.AreEqual("1% · 40°C · 30 W", vm.GpuSummary);
-        Assert.AreEqual("40 / 50 °C", vm.GpuTemperatureHotspotText);
-        Assert.AreEqual("30.0 / 320.0 W", vm.GpuPowerText);
-        Assert.AreEqual("30% · 1000 rpm", vm.GpuFanText);
-        Assert.AreEqual("3.7 GB / 10 GB", vm.GpuVramText);
-        Assert.AreEqual("11 GB / 32 GB · 35%", vm.MemorySummary);
-        Assert.AreEqual("コミットピーク 20 GB", vm.MemoryCommitTooltipText);
-        Assert.AreEqual("ハンドル 100,000 · プロセス 250 · スレッド 3,000", vm.MemoryHandlesLine);
-        Assert.AreEqual("ハードウェア予約 300 MB", vm.MemoryHardwareReservedText);
-        Assert.AreEqual("2 本", vm.MemoryModulesSummary);
-        Assert.AreEqual("9 ドライブ · 50% · R · W ·", vm.StorageSummary);
-        Assert.AreEqual("R 0 B/s", vm.DiskReadLineText);
-        Assert.AreEqual("W 0 B/s", vm.DiskWriteLineText);
-        Assert.AreEqual("↓ 800 Kbps ↑ 80 Kbps", vm.NetworkSummary);
-        Assert.AreEqual("2 個", vm.NetworkAllSummary);
-        Assert.AreEqual("CPU 55°C · M/B 36°C", vm.ThermalSummary);
-        Assert.AreEqual("上位 8 件", vm.ProcessSummary);
+        Assert.AreEqual("5% · 3.80 GHz · 55°C", vm.Cpu.Summary);
+        Assert.AreEqual("AMD Ryzen 7 5800X 8-Core Processor", vm.Cpu.ModelText);
+        Assert.AreEqual("8C / 16T · ベース 3.80 GHz", vm.Cpu.CoreCountText);
+        Assert.AreEqual("55°C", vm.Cpu.TemperatureText);
+        Assert.AreEqual("65.0 W", vm.Cpu.PowerText);
+        Assert.AreEqual("1% · 40°C · 30 W", vm.Gpu.Summary);
+        Assert.AreEqual("40 / 50 °C", vm.Gpu.TemperatureHotspotText);
+        Assert.AreEqual("30.0 / 320.0 W", vm.Gpu.PowerText);
+        Assert.AreEqual("30% · 1000 rpm", vm.Gpu.FanText);
+        Assert.AreEqual("3.7 GB / 10 GB", vm.Gpu.VramText);
+        Assert.AreEqual("11 GB / 32 GB · 35%", vm.Memory.Summary);
+        Assert.AreEqual("コミットピーク 20 GB", vm.Memory.CommitTooltipText);
+        Assert.AreEqual("ハンドル 100,000 · プロセス 250 · スレッド 3,000", vm.Memory.HandlesLine);
+        Assert.AreEqual("ハードウェア予約 300 MB", vm.Memory.HardwareReservedText);
+        Assert.AreEqual("2 本", vm.MemoryModules.Summary);
+        Assert.AreEqual("9 ドライブ · 50% · R · W ·", vm.Storage.Summary);
+        Assert.AreEqual("R 0 B/s", vm.Storage.ReadLineText);
+        Assert.AreEqual("W 0 B/s", vm.Storage.WriteLineText);
+        Assert.AreEqual("↓ 800 Kbps ↑ 80 Kbps", vm.Network.Summary);
+        Assert.AreEqual("2 個", vm.Network.AllSummary);
+        Assert.AreEqual("CPU 55°C · M/B 36°C", vm.Thermal.Summary);
+        Assert.AreEqual("上位 8 件", vm.Process.Summary);
 
-        StorageRowViewModel nvme = vm.StorageRows.First(r => r.Key == "#0");
+        StorageRowViewModel nvme = vm.Storage.Rows.First(r => r.Key == "#0");
         Assert.AreEqual("Model 0 WDC WD40EZAX", nvme.ModelText);
         Assert.AreEqual("NVMe SSD", nvme.BusTypeText);
-        Assert.AreEqual("SATA HDD", vm.StorageRows.First(r => r.Key == "#5").BusTypeText);
+        Assert.AreEqual("SATA HDD", vm.Storage.Rows.First(r => r.Key == "#5").BusTypeText);
         Assert.AreEqual("·", nvme.ReadText);
         Assert.AreEqual("0%", nvme.BusyPercentText);
         Assert.AreEqual("35°C", nvme.TemperatureText);
         Assert.AreEqual("Model 0 WDC WD40EZAX · 物理ディスク 0 · 総容量 2.0 TB · Busy 0%", nvme.TooltipText);
-        StorageRowViewModel c = vm.StorageRows.First(r => r.Key == "C:");
+        StorageRowViewModel c = vm.Storage.Rows.First(r => r.Key == "C:");
         Assert.AreEqual("1.0 / 2.0 TB", c.CapacityText);
         Assert.AreEqual("NTFS · 総容量 2.0 TB", c.TooltipText);
         Assert.AreEqual("50%", c.UsagePercentText);
@@ -898,7 +898,7 @@ public sealed unsafe class HotPathAllocationTests
 
     // ================= シナリオ =================
 
-    private static class Scenario
+    internal static class Scenario
     {
         public static readonly IReadOnlyList<PageFileInfo> PageFiles =
             [new PageFileInfo { Path = "C:\\pagefile.sys", TotalBytes = 4UL << 30, UsedBytes = 1UL << 30, PeakBytes = 2UL << 30, UsagePercent = 25 }];

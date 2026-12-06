@@ -23,22 +23,22 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
         hub.PublishSnapshotForTest(snapshot with { UnavailableSources = MetricSources.Thermal });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("50%", vm.CpuUsageText);
-        Assert.AreEqual("—", vm.CpuTemperatureText);
-        Assert.AreEqual("—", vm.CpuPowerText);
-        Assert.AreEqual(AlertLevel.None, vm.CpuAlertLevel);
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel, "Healthy disk temperatures still alert.");
+        Assert.AreEqual("50%", vm.Cpu.UsageText);
+        Assert.AreEqual("—", vm.Cpu.TemperatureText);
+        Assert.AreEqual("—", vm.Cpu.PowerText);
+        Assert.AreEqual(AlertLevel.None, vm.Cpu.AlertLevel);
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel, "Healthy disk temperatures still alert.");
         hub.PublishSnapshotForTest(snapshot with { UnavailableSources = MetricSources.Disk });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("—", vm.StorageRows.First(r => r.Kind == StorageRowKind.Disk).ReadText);
-        Assert.AreNotEqual("—", vm.StorageRows.First(r => r.Kind == StorageRowKind.Volume).CapacityText);
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel);
+        Assert.AreEqual("—", vm.Storage.Rows.First(r => r.Kind == StorageRowKind.Disk).ReadText);
+        Assert.AreNotEqual("—", vm.Storage.Rows.First(r => r.Kind == StorageRowKind.Volume).CapacityText);
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel);
         hub.PublishSnapshotForTest(snapshot with { UnavailableSources = MetricSources.Volumes });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(2, vm.StorageRows.Count, "Unavailable volumes keep their existing rows.");
-        Assert.AreEqual("—", vm.StorageRows.First(r => r.Kind == StorageRowKind.Volume).CapacityText);
-        Assert.AreNotEqual("—", vm.StorageRows.First(r => r.Kind == StorageRowKind.Disk).ReadText);
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
+        Assert.AreEqual(2, vm.Storage.Rows.Count, "Unavailable volumes keep their existing rows.");
+        Assert.AreEqual("—", vm.Storage.Rows.First(r => r.Kind == StorageRowKind.Volume).CapacityText);
+        Assert.AreNotEqual("—", vm.Storage.Rows.First(r => r.Kind == StorageRowKind.Disk).ReadText);
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel);
     }
 
     /// <summary>見出しのパルス: 原因が Busy の解除待ちだけなら抑止し、温度など別の原因があれば抑止しない。
@@ -52,31 +52,31 @@ public sealed class SidebarViewModelDetailGatingTests
         var holdingOnly = CreateSampleSnapshot(diskBusy: 0, diskBusyAlertLevel: AlertLevel.Critical, diskTemp: 40);
         hub.PublishSnapshotForTest(holdingOnly);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
-        Assert.IsTrue(vm.StoragePulseSuppressed, "Busy の解除待ちだけが原因なら、見出しはパルスしない");
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel);
+        Assert.IsTrue(vm.Storage.PulseSuppressed, "Busy の解除待ちだけが原因なら、見出しはパルスしない");
 
         var busyActive = CreateSampleSnapshot(diskBusy: 100, diskBusyAlertLevel: AlertLevel.Critical, diskTemp: 40);
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(1) });
         vm.ApplyLatestSnapshot();
-        Assert.IsFalse(vm.StoragePulseSuppressed);
+        Assert.IsFalse(vm.Storage.PulseSuppressed);
 
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(2), UnavailableSources = MetricSources.Disk });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel, "ディスクが取得不能の間は警告がない");
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel, "ディスクが取得不能の間は警告がない");
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(3) });
         vm.ApplyLatestSnapshot();
-        Assert.IsTrue(vm.StoragePulseSuppressed, "復帰の最初の更新");
+        Assert.IsTrue(vm.Storage.PulseSuppressed, "復帰の最初の更新");
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(4) });
         vm.ApplyLatestSnapshot();
-        Assert.IsFalse(vm.StoragePulseSuppressed);
+        Assert.IsFalse(vm.Storage.PulseSuppressed);
 
         // 指摘 5: 別の計測（Thermal）が取得不能でも、正常な Busy の発報でパルスできる。
         hub.PublishSnapshotForTest(CreateSampleSnapshot(diskBusy: 10) with { Timestamp = busyActive.Timestamp.AddSeconds(5), UnavailableSources = MetricSources.Thermal });
         vm.ApplyLatestSnapshot();
         hub.PublishSnapshotForTest(busyActive with { Timestamp = busyActive.Timestamp.AddSeconds(6), UnavailableSources = MetricSources.Thermal });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
-        Assert.IsFalse(vm.StoragePulseSuppressed, "Thermal の取得不能は Busy の発報の抑止にならない");
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel);
+        Assert.IsFalse(vm.Storage.PulseSuppressed, "Thermal の取得不能は Busy の発報の抑止にならない");
     }
 
     [STATestMethod]
@@ -91,43 +91,47 @@ public sealed class SidebarViewModelDetailGatingTests
         foreach (string key in new[] { "cpu", "gpu", "memory", "memory-modules", "storage", "network", "network-all", "thermal", "process" })
             settings.ExpandedSections[key] = true;
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
-        Assert.AreEqual(AlertLevel.Critical, vm.CpuAlertLevel);
-        int storageCount = vm.StorageRows.Count;
-        int processCount = vm.Processes.Count;
+        Assert.AreEqual(AlertLevel.Critical, vm.Cpu.AlertLevel);
+        int storageCount = vm.Storage.Rows.Count;
+        int processCount = vm.Process.Rows.Count;
         hub.PublishSnapshotForTest(healthy with { Timestamp = healthy.Timestamp.AddSeconds(1), UnavailableSources = MetricSources.All });
         vm.ApplyLatestSnapshot();
-        foreach (var property in typeof(SidebarViewModel).GetProperties())
+        foreach (SectionViewModel section in Sections(vm))
         {
-            if (property.PropertyType == typeof(string) && property.Name != nameof(vm.HeaderTime))
-                Assert.AreEqual("—", property.GetValue(vm), property.Name);
-            if (property.PropertyType == typeof(AlertLevel))
-                Assert.AreEqual(AlertLevel.None, property.GetValue(vm), property.Name);
+            foreach (var property in section.GetType().GetProperties())
+            {
+                string name = section.GetType().Name + "." + property.Name;
+                if (property.PropertyType == typeof(string))
+                    Assert.AreEqual("—", property.GetValue(section), name);
+                if (property.PropertyType == typeof(AlertLevel))
+                    Assert.AreEqual(AlertLevel.None, property.GetValue(section), name);
+            }
         }
-        Assert.AreEqual(storageCount, vm.StorageRows.Count);
-        Assert.AreEqual(processCount, vm.Processes.Count);
-        Assert.IsTrue(double.IsNaN(vm.CpuGaugeValue));
-        Assert.IsTrue(double.IsNaN(vm.GpuGaugeValue));
-        Assert.AreEqual(0, vm.MemoryStackedValues.Count);
-        Assert.AreEqual(0, vm.CpuSparkline.Length);
-        Assert.IsTrue(vm.StorageRows.All(r => r.AlertLevel == AlertLevel.None));
-        Assert.IsTrue(vm.StorageRows.Where(r => r.Kind == StorageRowKind.Disk).All(r => r.ReadText == "—" && r.WriteText == "—" && r.TemperatureText == "—" && r.WriteHistory.Length == 0));
-        Assert.IsTrue(vm.StorageRows.Where(r => r.Kind != StorageRowKind.Disk).All(r => r.CapacityText == "—" && r.UsagePercentText == "—" && double.IsNaN(r.GaugeValue)));
-        Assert.IsTrue(vm.Processes.All(r => r.CpuText == "—" && r.MemoryText == "—"));
-        Assert.IsTrue(vm.NetworkAllRows.All(r => r.DownText == "—" && r.UpText == "—"));
-        Assert.AreEqual("—", vm.MemoryModules[0].CapacityText);
-        Assert.AreEqual("—", vm.PageFileRows[0].PercentText);
-        Assert.IsTrue(double.IsNaN(vm.PageFileRows[0].GaugeValue));
-        Assert.AreEqual("—", vm.ThermalFans[0].ValueText);
+        Assert.AreEqual(storageCount, vm.Storage.Rows.Count);
+        Assert.AreEqual(processCount, vm.Process.Rows.Count);
+        Assert.IsTrue(double.IsNaN(vm.Cpu.GaugeValue));
+        Assert.IsTrue(double.IsNaN(vm.Gpu.GaugeValue));
+        Assert.AreEqual(0, vm.Memory.StackedValues.Count);
+        Assert.AreEqual(0, vm.Cpu.Sparkline.Length);
+        Assert.IsTrue(vm.Storage.Rows.All(r => r.AlertLevel == AlertLevel.None));
+        Assert.IsTrue(vm.Storage.Rows.Where(r => r.Kind == StorageRowKind.Disk).All(r => r.ReadText == "—" && r.WriteText == "—" && r.TemperatureText == "—" && r.WriteHistory.Length == 0));
+        Assert.IsTrue(vm.Storage.Rows.Where(r => r.Kind != StorageRowKind.Disk).All(r => r.CapacityText == "—" && r.UsagePercentText == "—" && double.IsNaN(r.GaugeValue)));
+        Assert.IsTrue(vm.Process.Rows.All(r => r.CpuText == "—" && r.MemoryText == "—"));
+        Assert.IsTrue(vm.Network.AllRows.All(r => r.DownText == "—" && r.UpText == "—"));
+        Assert.AreEqual("—", vm.MemoryModules.Rows[0].CapacityText);
+        Assert.AreEqual("—", vm.Memory.PageFileRows[0].PercentText);
+        Assert.IsTrue(double.IsNaN(vm.Memory.PageFileRows[0].GaugeValue));
+        Assert.AreEqual("—", vm.Thermal.Fans[0].ValueText);
 
         hub.PublishSnapshotForTest(healthy with { Timestamp = healthy.Timestamp.AddSeconds(2) });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("50%", vm.CpuUsageText);
-        Assert.AreEqual(AlertLevel.Critical, vm.CpuAlertLevel);
-        Assert.AreEqual("8GB", vm.MemoryModules[0].CapacityText);
-        Assert.AreNotEqual("—", vm.PageFileRows[0].PercentText);
-        Assert.AreNotEqual("—", vm.ThermalFans[0].ValueText);
-        Assert.AreNotEqual("—", vm.Processes[0].CpuText);
-        Assert.AreEqual(2, vm.StorageRows.First(r => r.Kind == StorageRowKind.Disk).WriteHistory.Length,
+        Assert.AreEqual("50%", vm.Cpu.UsageText);
+        Assert.AreEqual(AlertLevel.Critical, vm.Cpu.AlertLevel);
+        Assert.AreEqual("8GB", vm.MemoryModules.Rows[0].CapacityText);
+        Assert.AreNotEqual("—", vm.Memory.PageFileRows[0].PercentText);
+        Assert.AreNotEqual("—", vm.Thermal.Fans[0].ValueText);
+        Assert.AreNotEqual("—", vm.Process.Rows[0].CpuText);
+        Assert.AreEqual(2, vm.Storage.Rows.First(r => r.Kind == StorageRowKind.Disk).WriteHistory.Length,
             "Unavailable disk ticks must not append a held or fabricated reading.");
     }
 
@@ -143,17 +147,17 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
         hub.PublishSnapshotForTest(snapshot with { Timestamp = snapshot.Timestamp.AddSeconds(1), UnavailableSources = MetricSources.All });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("—", vm.CpuSummary);
-        Assert.AreEqual("—", vm.StorageSummary);
-        Assert.AreEqual(AlertLevel.None, vm.CpuAlertLevel);
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel);
-        vm.IsCpuExpanded = vm.IsGpuExpanded = vm.IsMemoryExpanded = vm.IsStorageExpanded = vm.IsNetworkExpanded = vm.IsThermalExpanded = true;
-        Assert.AreEqual("—", vm.CpuUsageText);
-        Assert.AreEqual("—", vm.GpuUsageText);
-        Assert.AreEqual("—", vm.MemoryUsageText);
-        Assert.AreEqual("—", vm.DiskReadLineText);
-        Assert.AreEqual("—", vm.NetworkDownText);
-        Assert.AreEqual("—", vm.ThermalCpuPackageText);
+        Assert.AreEqual("—", vm.Cpu.Summary);
+        Assert.AreEqual("—", vm.Storage.Summary);
+        Assert.AreEqual(AlertLevel.None, vm.Cpu.AlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel);
+        vm.Cpu.IsExpanded = vm.Gpu.IsExpanded = vm.Memory.IsExpanded = vm.Storage.IsExpanded = vm.Network.IsExpanded = vm.Thermal.IsExpanded = true;
+        Assert.AreEqual("—", vm.Cpu.UsageText);
+        Assert.AreEqual("—", vm.Gpu.UsageText);
+        Assert.AreEqual("—", vm.Memory.UsageText);
+        Assert.AreEqual("—", vm.Storage.ReadLineText);
+        Assert.AreEqual("—", vm.Network.DownText);
+        Assert.AreEqual("—", vm.Thermal.CpuPackageText);
     }
 
     [STATestMethod]
@@ -164,20 +168,20 @@ public sealed class SidebarViewModelDetailGatingTests
         var settings = new AppSettings();
         settings.ExpandedSections["gpu"] = settings.ExpandedSections["network"] = settings.ExpandedSections["thermal"] = true;
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
-        Assert.AreEqual("0%", vm.GpuUsageText);
-        Assert.AreEqual("GPU", vm.GpuAdapterNameText);
-        Assert.AreEqual("ネットワーク未接続", vm.NetworkNicName);
-        Assert.AreEqual("管理者権限が必要", vm.ThermalSummary);
-        Assert.IsFalse(vm.IsThermalElevated);
+        Assert.AreEqual("0%", vm.Gpu.UsageText);
+        Assert.AreEqual("GPU", vm.Gpu.AdapterNameText);
+        Assert.AreEqual("ネットワーク未接続", vm.Network.NicName);
+        Assert.AreEqual("管理者権限が必要", vm.Thermal.Summary);
+        Assert.IsFalse(vm.Thermal.IsElevated);
         hub.PublishSnapshotForTest(MetricsSnapshot.Empty with
         {
             Timestamp = DateTimeOffset.UtcNow.AddSeconds(1),
             Thermal = new ThermalSnapshot { IsElevated = true, IsAvailable = false },
         });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("センサー無し", vm.ThermalSummary);
-        Assert.IsTrue(vm.IsThermalElevated);
-        Assert.IsFalse(vm.IsThermalDataAvailable);
+        Assert.AreEqual("センサー無し", vm.Thermal.Summary);
+        Assert.IsTrue(vm.Thermal.IsElevated);
+        Assert.IsFalse(vm.Thermal.IsDataAvailable);
     }
 
     private static MetricsSnapshot CreateSampleSnapshot(
@@ -391,35 +395,38 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
         // 折りたたみ状態を確認
-        Assert.IsFalse(vm.IsCpuExpanded);
-        Assert.IsFalse(vm.IsGpuExpanded);
-        Assert.IsFalse(vm.IsMemoryExpanded);
-        Assert.IsFalse(vm.IsMemoryModulesExpanded);
-        Assert.IsFalse(vm.IsStorageExpanded);
-        Assert.IsFalse(vm.IsNetworkExpanded);
-        Assert.IsFalse(vm.IsThermalExpanded);
-        Assert.IsFalse(vm.IsProcessExpanded);
+        Assert.IsFalse(vm.Cpu.IsExpanded);
+        Assert.IsFalse(vm.Gpu.IsExpanded);
+        Assert.IsFalse(vm.Memory.IsExpanded);
+        Assert.IsFalse(vm.MemoryModules.IsExpanded);
+        Assert.IsFalse(vm.Storage.IsExpanded);
+        Assert.IsFalse(vm.Network.IsExpanded);
+        Assert.IsFalse(vm.Thermal.IsExpanded);
+        Assert.IsFalse(vm.Process.IsExpanded);
 
         // 初期状態で詳細プロパティが更新されていないことを確認
-        Assert.AreEqual(0, vm.Processes.Count);
-        Assert.AreEqual(0, vm.StorageRows.Count);
-        Assert.AreEqual(0, vm.CpuSparkline.Length);
-        Assert.AreEqual(0, vm.GpuSparkline.Length);
-        Assert.AreEqual(0, vm.MemorySparkline.Length);
-        Assert.AreEqual(0, vm.DiskReadSparkline.Length);
-        Assert.AreEqual(0, vm.NetworkDownSparkline.Length);
-        Assert.AreEqual(0, vm.ThermalCoreTemperatures.Count);
-        Assert.AreEqual(0, vm.MemoryModules.Count);
-        Assert.AreEqual(0, vm.PageFileRows.Count);
+        Assert.AreEqual(0, vm.Process.Rows.Count);
+        Assert.AreEqual(0, vm.Storage.Rows.Count);
+        Assert.AreEqual(0, vm.Cpu.Sparkline.Length);
+        Assert.AreEqual(0, vm.Gpu.Sparkline.Length);
+        Assert.AreEqual(0, vm.Memory.Sparkline.Length);
+        Assert.AreEqual(0, vm.Storage.ReadSparkline.Length);
+        Assert.AreEqual(0, vm.Network.DownSparkline.Length);
+        Assert.AreEqual(0, vm.Thermal.CoreTemperatures.Count);
+        Assert.AreEqual(0, vm.MemoryModules.Rows.Count);
+        Assert.AreEqual(0, vm.Memory.PageFileRows.Count);
 
         var changedProps = new List<string>();
-        vm.PropertyChanged += (_, e) =>
+        foreach ((string prefix, SectionViewModel section) in NamedSections(vm))
         {
-            if (e.PropertyName is not null)
+            section.PropertyChanged += (_, e) =>
             {
-                changedProps.Add(e.PropertyName);
-            }
-        };
+                if (e.PropertyName is not null)
+                {
+                    changedProps.Add(prefix + "." + e.PropertyName);
+                }
+            };
+        }
 
         // 新しいスナップショットを発行
         var updated = CreateSampleSnapshot(
@@ -441,66 +448,66 @@ public sealed class SidebarViewModelDetailGatingTests
         // 詳細プロパティの PropertyChanged が飛んでいないことを検証
         string[] forbiddenDetailProps =
         [
-            nameof(SidebarViewModel.CpuUsageText),
-            nameof(SidebarViewModel.CpuModelText),
-            nameof(SidebarViewModel.CpuCurrentClockText),
-            nameof(SidebarViewModel.CpuGaugeValue),
-            nameof(SidebarViewModel.CpuSparkline),
-            nameof(SidebarViewModel.CpuCoreValues),
-            nameof(SidebarViewModel.CpuCoreCountText),
-            nameof(SidebarViewModel.CpuTemperatureText),
-            nameof(SidebarViewModel.CpuPowerText),
-            nameof(SidebarViewModel.GpuAdapterNameText),
-            nameof(SidebarViewModel.GpuUsageText),
-            nameof(SidebarViewModel.GpuCoreClockText),
-            nameof(SidebarViewModel.GpuGaugeValue),
-            nameof(SidebarViewModel.GpuSparkline),
-            nameof(SidebarViewModel.Gpu3DValue),
-            nameof(SidebarViewModel.GpuCopyValue),
-            nameof(SidebarViewModel.GpuVideoValue),
-            nameof(SidebarViewModel.GpuComputeValue),
-            nameof(SidebarViewModel.GpuTemperatureHotspotText),
-            nameof(SidebarViewModel.GpuFanText),
-            nameof(SidebarViewModel.GpuPowerText),
-            nameof(SidebarViewModel.GpuMemoryClockText),
-            nameof(SidebarViewModel.GpuVramText),
-            nameof(SidebarViewModel.GpuVramGaugeValue),
-            nameof(SidebarViewModel.GpuTemperatureSparkline),
-            nameof(SidebarViewModel.MemoryUsageText),
-            nameof(SidebarViewModel.MemoryUsagePercentText),
-            nameof(SidebarViewModel.MemoryGaugeValue),
-            nameof(SidebarViewModel.MemorySparkline),
-            nameof(SidebarViewModel.MemoryStackedValues),
-            nameof(SidebarViewModel.MemoryCachedText),
-            nameof(SidebarViewModel.MemoryStandbyText),
-            nameof(SidebarViewModel.MemoryModifiedText),
-            nameof(SidebarViewModel.MemoryFreeText),
-            nameof(SidebarViewModel.MemoryCompressedText),
-            nameof(SidebarViewModel.MemoryPoolText),
-            nameof(SidebarViewModel.MemorySystemCacheText),
-            nameof(SidebarViewModel.MemoryCommitText),
-            nameof(SidebarViewModel.MemoryHandlesLine),
-            nameof(SidebarViewModel.MemoryHardwareReservedText),
-            nameof(SidebarViewModel.MemorySlotSummaryText),
-            nameof(SidebarViewModel.MemoryModules),
-            nameof(SidebarViewModel.PageFileRows),
-            nameof(SidebarViewModel.DiskReadLineText),
-            nameof(SidebarViewModel.DiskWriteLineText),
-            nameof(SidebarViewModel.DiskReadSparkline),
-            nameof(SidebarViewModel.DiskWriteSparkline),
-            nameof(SidebarViewModel.NetworkNicName),
-            nameof(SidebarViewModel.NetworkDownText),
-            nameof(SidebarViewModel.NetworkUpText),
-            nameof(SidebarViewModel.NetworkDownSparkline),
-            nameof(SidebarViewModel.NetworkUpSparkline),
-            nameof(SidebarViewModel.NetworkAllRows),
-            nameof(SidebarViewModel.ThermalCpuPackageText),
-            nameof(SidebarViewModel.ThermalCpuPowerText),
-            nameof(SidebarViewModel.ThermalMotherboardText),
-            nameof(SidebarViewModel.ThermalVrmText),
-            nameof(SidebarViewModel.ThermalCoreTemperatures),
-            nameof(SidebarViewModel.ThermalOtherTemperatures),
-            nameof(SidebarViewModel.ThermalFans),
+            "Cpu.UsageText",
+            "Cpu.ModelText",
+            "Cpu.CurrentClockText",
+            "Cpu.GaugeValue",
+            "Cpu.Sparkline",
+            "Cpu.CoreValues",
+            "Cpu.CoreCountText",
+            "Cpu.TemperatureText",
+            "Cpu.PowerText",
+            "Gpu.AdapterNameText",
+            "Gpu.UsageText",
+            "Gpu.CoreClockText",
+            "Gpu.GaugeValue",
+            "Gpu.Sparkline",
+            "Gpu.Engine3DValue",
+            "Gpu.CopyValue",
+            "Gpu.VideoValue",
+            "Gpu.ComputeValue",
+            "Gpu.TemperatureHotspotText",
+            "Gpu.FanText",
+            "Gpu.PowerText",
+            "Gpu.MemoryClockText",
+            "Gpu.VramText",
+            "Gpu.VramGaugeValue",
+            "Gpu.TemperatureSparkline",
+            "Memory.UsageText",
+            "Memory.UsagePercentText",
+            "Memory.GaugeValue",
+            "Memory.Sparkline",
+            "Memory.StackedValues",
+            "Memory.CachedText",
+            "Memory.StandbyText",
+            "Memory.ModifiedText",
+            "Memory.FreeText",
+            "Memory.CompressedText",
+            "Memory.PoolText",
+            "Memory.SystemCacheText",
+            "Memory.CommitText",
+            "Memory.HandlesLine",
+            "Memory.HardwareReservedText",
+            "MemoryModules.SlotSummaryText",
+            "MemoryModules.Rows",
+            "Memory.PageFileRows",
+            "Storage.ReadLineText",
+            "Storage.WriteLineText",
+            "Storage.ReadSparkline",
+            "Storage.WriteSparkline",
+            "Network.NicName",
+            "Network.DownText",
+            "Network.UpText",
+            "Network.DownSparkline",
+            "Network.UpSparkline",
+            "Network.AllRows",
+            "Thermal.CpuPackageText",
+            "Thermal.CpuPowerText",
+            "Thermal.MotherboardText",
+            "Thermal.VrmText",
+            "Thermal.CoreTemperatures",
+            "Thermal.OtherTemperatures",
+            "Thermal.Fans",
         ];
 
         foreach (string forbidden in forbiddenDetailProps)
@@ -511,16 +518,16 @@ public sealed class SidebarViewModelDetailGatingTests
         }
 
         // コレクションや配列が生成されていないことを検証
-        Assert.AreEqual(0, vm.Processes.Count);
-        Assert.AreEqual(0, vm.StorageRows.Count);
-        Assert.AreEqual(0, vm.CpuSparkline.Length);
-        Assert.AreEqual(0, vm.GpuSparkline.Length);
-        Assert.AreEqual(0, vm.MemorySparkline.Length);
-        Assert.AreEqual(0, vm.DiskReadSparkline.Length);
-        Assert.AreEqual(0, vm.NetworkDownSparkline.Length);
-        Assert.AreEqual(0, vm.ThermalCoreTemperatures.Count);
-        Assert.AreEqual(0, vm.MemoryModules.Count);
-        Assert.AreEqual(0, vm.PageFileRows.Count);
+        Assert.AreEqual(0, vm.Process.Rows.Count);
+        Assert.AreEqual(0, vm.Storage.Rows.Count);
+        Assert.AreEqual(0, vm.Cpu.Sparkline.Length);
+        Assert.AreEqual(0, vm.Gpu.Sparkline.Length);
+        Assert.AreEqual(0, vm.Memory.Sparkline.Length);
+        Assert.AreEqual(0, vm.Storage.ReadSparkline.Length);
+        Assert.AreEqual(0, vm.Network.DownSparkline.Length);
+        Assert.AreEqual(0, vm.Thermal.CoreTemperatures.Count);
+        Assert.AreEqual(0, vm.MemoryModules.Rows.Count);
+        Assert.AreEqual(0, vm.Memory.PageFileRows.Count);
     }
 
     [STATestMethod]
@@ -555,11 +562,11 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
         // 初期サマリーと警告レベル（None）を確認
-        Assert.AreEqual(AlertLevel.None, vm.CpuAlertLevel);
-        Assert.AreEqual(AlertLevel.None, vm.GpuAlertLevel);
-        Assert.AreEqual(AlertLevel.None, vm.MemoryAlertLevel);
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel);
-        Assert.AreEqual(AlertLevel.None, vm.ThermalAlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.Cpu.AlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.Gpu.AlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.Memory.AlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.Thermal.AlertLevel);
 
         // 警告値（危険温度・コミット逼迫）を含むスナップショットを発行
         var criticalSnapshot = CreateSampleSnapshot(
@@ -581,25 +588,25 @@ public sealed class SidebarViewModelDetailGatingTests
         vm.ApplyLatestSnapshot();
 
         // 各セクション折りたたみ中にもかかわらず、要約と AlertLevel が最新値へ即座に更新されることを検証
-        Assert.AreEqual(AlertLevel.Critical, vm.CpuAlertLevel, "CPU temperature alert must update while collapsed.");
-        StringAssert.Contains(vm.CpuSummary, "95%");
-        StringAssert.Contains(vm.CpuSummary, "95°C");
+        Assert.AreEqual(AlertLevel.Critical, vm.Cpu.AlertLevel, "CPU temperature alert must update while collapsed.");
+        StringAssert.Contains(vm.Cpu.Summary, "95%");
+        StringAssert.Contains(vm.Cpu.Summary, "95°C");
 
-        Assert.AreEqual(AlertLevel.Critical, vm.GpuAlertLevel, "GPU hotspot alert must update while collapsed.");
-        StringAssert.Contains(vm.GpuSummary, "99%");
-        StringAssert.Contains(vm.GpuSummary, "85°C");
+        Assert.AreEqual(AlertLevel.Critical, vm.Gpu.AlertLevel, "GPU hotspot alert must update while collapsed.");
+        StringAssert.Contains(vm.Gpu.Summary, "99%");
+        StringAssert.Contains(vm.Gpu.Summary, "85°C");
 
-        Assert.AreEqual(AlertLevel.Critical, vm.MemoryAlertLevel, "Memory commit alert must update while collapsed.");
-        StringAssert.Contains(vm.MemorySummary, "15 GB / 16 GB");
+        Assert.AreEqual(AlertLevel.Critical, vm.Memory.AlertLevel, "Memory commit alert must update while collapsed.");
+        StringAssert.Contains(vm.Memory.Summary, "15 GB / 16 GB");
 
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel, "Storage alert must update while collapsed.");
-        StringAssert.Contains(vm.StorageSummary, "1 ドライブ");
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel, "Storage alert must update while collapsed.");
+        StringAssert.Contains(vm.Storage.Summary, "1 ドライブ");
 
-        StringAssert.Contains(vm.NetworkSummary, "1.0 Gbps");
-        StringAssert.Contains(vm.NetworkSummary, "500 Mbps");
+        StringAssert.Contains(vm.Network.Summary, "1.0 Gbps");
+        StringAssert.Contains(vm.Network.Summary, "500 Mbps");
 
-        Assert.AreEqual(AlertLevel.Caution, vm.ThermalAlertLevel, "Thermal alert must update while collapsed.");
-        StringAssert.Contains(vm.ThermalSummary, "95°C");
+        Assert.AreEqual(AlertLevel.Caution, vm.Thermal.AlertLevel, "Thermal alert must update while collapsed.");
+        StringAssert.Contains(vm.Thermal.Summary, "95°C");
     }
 
     [STATestMethod]
@@ -629,11 +636,11 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
         // 初期状態で Critical / Caution になっていることを確認
-        Assert.AreEqual(AlertLevel.Critical, vm.CpuAlertLevel);
-        Assert.AreEqual(AlertLevel.Critical, vm.GpuAlertLevel);
-        Assert.AreEqual(AlertLevel.Critical, vm.MemoryAlertLevel);
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
-        Assert.AreEqual(AlertLevel.Caution, vm.ThermalAlertLevel);
+        Assert.AreEqual(AlertLevel.Critical, vm.Cpu.AlertLevel);
+        Assert.AreEqual(AlertLevel.Critical, vm.Gpu.AlertLevel);
+        Assert.AreEqual(AlertLevel.Critical, vm.Memory.AlertLevel);
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel);
+        Assert.AreEqual(AlertLevel.Caution, vm.Thermal.AlertLevel);
 
         // 正常値に戻ったスナップショットを発行
         var normalSnapshot = CreateSampleSnapshot(
@@ -651,11 +658,11 @@ public sealed class SidebarViewModelDetailGatingTests
         vm.ApplyLatestSnapshot();
 
         // 折りたたみ中であっても警告解除（None）が即座に反映されることを検証
-        Assert.AreEqual(AlertLevel.None, vm.CpuAlertLevel, "CPU alert should clear to None while collapsed.");
-        Assert.AreEqual(AlertLevel.None, vm.GpuAlertLevel, "GPU alert should clear to None while collapsed.");
-        Assert.AreEqual(AlertLevel.None, vm.MemoryAlertLevel, "Memory alert should clear to None while collapsed.");
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel, "Storage alert should clear to None while collapsed.");
-        Assert.AreEqual(AlertLevel.None, vm.ThermalAlertLevel, "Thermal alert should clear to None while collapsed.");
+        Assert.AreEqual(AlertLevel.None, vm.Cpu.AlertLevel, "CPU alert should clear to None while collapsed.");
+        Assert.AreEqual(AlertLevel.None, vm.Gpu.AlertLevel, "GPU alert should clear to None while collapsed.");
+        Assert.AreEqual(AlertLevel.None, vm.Memory.AlertLevel, "Memory alert should clear to None while collapsed.");
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel, "Storage alert should clear to None while collapsed.");
+        Assert.AreEqual(AlertLevel.None, vm.Thermal.AlertLevel, "Thermal alert should clear to None while collapsed.");
     }
 
     [STATestMethod]
@@ -671,31 +678,31 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
         // 折りたたみ初期状態
-        Assert.IsFalse(vm.IsStorageExpanded);
-        Assert.AreEqual(0, vm.StorageRows.Count);
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel);
+        Assert.IsFalse(vm.Storage.IsExpanded);
+        Assert.AreEqual(0, vm.Storage.Rows.Count);
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel);
 
         // 1. Caution 状態のディスクスナップショットを発行
         var cautionSnapshot = CreateSampleSnapshot(diskBusy: 95.0, diskBusyAlertLevel: AlertLevel.Caution);
         hub.PublishSnapshotForTest(cautionSnapshot);
         vm.ApplyLatestSnapshot();
 
-        Assert.AreEqual(AlertLevel.Caution, vm.StorageAlertLevel, "StorageAlertLevel must reflect Caution busy alert while collapsed.");
-        Assert.AreEqual(0, vm.StorageRows.Count, "StorageRows must remain unpopulated while collapsed.");
+        Assert.AreEqual(AlertLevel.Caution, vm.Storage.AlertLevel, "StorageAlertLevel must reflect Caution busy alert while collapsed.");
+        Assert.AreEqual(0, vm.Storage.Rows.Count, "StorageRows must remain unpopulated while collapsed.");
 
         // 2. Critical 状態へ遷移
         var criticalSnapshot = CreateSampleSnapshot(diskBusy: 99.0, diskBusyAlertLevel: AlertLevel.Critical);
         hub.PublishSnapshotForTest(criticalSnapshot);
         vm.ApplyLatestSnapshot();
 
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel, "StorageAlertLevel must reflect Critical busy alert while collapsed.");
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel, "StorageAlertLevel must reflect Critical busy alert while collapsed.");
 
         // 3. 正常値（None）へ復帰
         var clearedSnapshot = CreateSampleSnapshot(diskBusy: 20.0, diskBusyAlertLevel: AlertLevel.None);
         hub.PublishSnapshotForTest(clearedSnapshot);
         vm.ApplyLatestSnapshot();
 
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel, "StorageAlertLevel must clear to None when busy alert is cleared.");
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel, "StorageAlertLevel must clear to None when busy alert is cleared.");
     }
 
     [STATestMethod]
@@ -735,66 +742,66 @@ public sealed class SidebarViewModelDetailGatingTests
         hub.PublishSnapshotForTest(latestSnapshot);
         // この時点では折りたたみ中のため detail はまだ未反映
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("0%", vm.CpuUsageText);
-        Assert.AreEqual(0, vm.StorageRows.Count);
-        Assert.AreEqual(0, vm.Processes.Count);
+        Assert.AreEqual("0%", vm.Cpu.UsageText);
+        Assert.AreEqual(0, vm.Storage.Rows.Count);
+        Assert.AreEqual(0, vm.Process.Rows.Count);
 
         // 1. CPU を展開 -> 即座に latestSnapshot の値が反映される
-        vm.IsCpuExpanded = true;
-        Assert.AreEqual("77%", vm.CpuUsageText);
-        Assert.AreEqual("68°C", vm.CpuTemperatureText);
-        Assert.IsTrue(vm.CpuSparkline.Length > 0);
-        Assert.AreEqual(4, vm.CpuCoreValues.Count);
+        vm.Cpu.IsExpanded = true;
+        Assert.AreEqual("77%", vm.Cpu.UsageText);
+        Assert.AreEqual("68°C", vm.Cpu.TemperatureText);
+        Assert.IsTrue(vm.Cpu.Sparkline.Length > 0);
+        Assert.AreEqual(4, vm.Cpu.CoreValues.Count);
 
         // 2. GPU を展開 -> 即座に反映
-        vm.IsGpuExpanded = true;
-        Assert.AreEqual("88%", vm.GpuUsageText);
-        Assert.AreEqual("62 / 72 °C", vm.GpuTemperatureHotspotText);
-        Assert.IsTrue(vm.GpuSparkline.Length > 0);
+        vm.Gpu.IsExpanded = true;
+        Assert.AreEqual("88%", vm.Gpu.UsageText);
+        Assert.AreEqual("62 / 72 °C", vm.Gpu.TemperatureHotspotText);
+        Assert.IsTrue(vm.Gpu.Sparkline.Length > 0);
 
         // 3. Memory を展開 -> 即座に反映
-        vm.IsMemoryExpanded = true;
-        StringAssert.Contains(vm.MemoryUsageText, "10 GB / 16 GB");
-        Assert.IsTrue(vm.MemoryStackedValues.Count > 0);
-        Assert.IsTrue(vm.MemorySparkline.Length > 0);
-        Assert.AreEqual(1, vm.PageFileRows.Count);
+        vm.Memory.IsExpanded = true;
+        StringAssert.Contains(vm.Memory.UsageText, "10 GB / 16 GB");
+        Assert.IsTrue(vm.Memory.StackedValues.Count > 0);
+        Assert.IsTrue(vm.Memory.Sparkline.Length > 0);
+        Assert.AreEqual(1, vm.Memory.PageFileRows.Count);
 
         // 4. MemoryModules を展開 -> 即座に反映
-        Assert.AreEqual(0, vm.MemoryModules.Count);
-        vm.IsMemoryModulesExpanded = true;
-        Assert.AreEqual(1, vm.MemoryModules.Count);
-        Assert.AreEqual("DIMM 1", vm.MemoryModules[0].SlotText);
-        StringAssert.Contains(vm.MemorySlotSummaryText, "8GB DDR4-3200");
+        Assert.AreEqual(0, vm.MemoryModules.Rows.Count);
+        vm.MemoryModules.IsExpanded = true;
+        Assert.AreEqual(1, vm.MemoryModules.Rows.Count);
+        Assert.AreEqual("DIMM 1", vm.MemoryModules.Rows[0].SlotText);
+        StringAssert.Contains(vm.MemoryModules.SlotSummaryText, "8GB DDR4-3200");
 
         // 5. Storage を展開 -> 即座に反映
-        vm.IsStorageExpanded = true;
-        Assert.IsTrue(vm.StorageRows.Count > 0, "StorageRows should be immediately populated on expand.");
-        StringAssert.Contains(vm.DiskReadLineText, "12 MB/s");
-        StringAssert.Contains(vm.DiskWriteLineText, "34 MB/s");
-        Assert.IsTrue(vm.DiskReadSparkline.Length > 0);
+        vm.Storage.IsExpanded = true;
+        Assert.IsTrue(vm.Storage.Rows.Count > 0, "StorageRows should be immediately populated on expand.");
+        StringAssert.Contains(vm.Storage.ReadLineText, "12 MB/s");
+        StringAssert.Contains(vm.Storage.WriteLineText, "34 MB/s");
+        Assert.IsTrue(vm.Storage.ReadSparkline.Length > 0);
 
         // 6. Network を展開 -> 即座に反映
-        vm.IsNetworkExpanded = true;
-        Assert.AreEqual("Ethernet 1", vm.NetworkNicName);
-        StringAssert.Contains(vm.NetworkDownText, "200 Mbps");
-        StringAssert.Contains(vm.NetworkUpText, "100 Mbps");
-        Assert.IsTrue(vm.NetworkDownSparkline.Length > 0);
+        vm.Network.IsExpanded = true;
+        Assert.AreEqual("Ethernet 1", vm.Network.NicName);
+        StringAssert.Contains(vm.Network.DownText, "200 Mbps");
+        StringAssert.Contains(vm.Network.UpText, "100 Mbps");
+        Assert.IsTrue(vm.Network.DownSparkline.Length > 0);
 
         // 7. NetworkAll を展開 -> 即座に secondary rows が作成される
-        Assert.AreEqual(0, vm.NetworkAllRows.Count);
-        vm.IsNetworkAllExpanded = true;
-        Assert.AreEqual(2, vm.NetworkAllRows.Count, "Secondary network adapters should be created when expanded.");
+        Assert.AreEqual(0, vm.Network.AllRows.Count);
+        vm.Network.IsAllExpanded = true;
+        Assert.AreEqual(2, vm.Network.AllRows.Count, "Secondary network adapters should be created when expanded.");
 
         // 8. Thermal を展開 -> 即座に反映
-        vm.IsThermalExpanded = true;
-        Assert.AreEqual("68°C", vm.ThermalCpuPackageText);
-        Assert.AreEqual(1, vm.ThermalCoreTemperatures.Count);
-        Assert.AreEqual(1, vm.ThermalFans.Count);
+        vm.Thermal.IsExpanded = true;
+        Assert.AreEqual("68°C", vm.Thermal.CpuPackageText);
+        Assert.AreEqual(1, vm.Thermal.CoreTemperatures.Count);
+        Assert.AreEqual(1, vm.Thermal.Fans.Count);
 
         // 9. Process を展開 -> 即座に反映
-        vm.IsProcessExpanded = true;
-        Assert.AreEqual(2, vm.Processes.Count, "Processes should be populated immediately on expand.");
-        Assert.AreEqual("proc_a.exe", vm.Processes[0].Name);
+        vm.Process.IsExpanded = true;
+        Assert.AreEqual(2, vm.Process.Rows.Count, "Processes should be populated immediately on expand.");
+        Assert.AreEqual("proc_a.exe", vm.Process.Rows[0].Name);
     }
 
     [STATestMethod]
@@ -810,38 +817,38 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
         // 1. 折りたたみ中: snapshot1 の詳細は反映されていない
-        Assert.AreEqual("0%", vm.CpuUsageText);
+        Assert.AreEqual("0%", vm.Cpu.UsageText);
 
         // 2. 展開: snapshot1 の詳細が即反映
-        vm.IsCpuExpanded = true;
-        Assert.AreEqual("30%", vm.CpuUsageText);
-        Assert.AreEqual("55°C", vm.CpuTemperatureText);
+        vm.Cpu.IsExpanded = true;
+        Assert.AreEqual("30%", vm.Cpu.UsageText);
+        Assert.AreEqual("55°C", vm.Cpu.TemperatureText);
 
         // 3. 展開中に snapshot2 到着: 更新される
         var snapshot2 = CreateSampleSnapshot(cpuUsage: 60.0, cpuTemp: 65.0);
         hub.PublishSnapshotForTest(snapshot2);
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("60%", vm.CpuUsageText);
-        Assert.AreEqual("65°C", vm.CpuTemperatureText);
+        Assert.AreEqual("60%", vm.Cpu.UsageText);
+        Assert.AreEqual("65°C", vm.Cpu.TemperatureText);
 
         // 4. 再び折りたたむ: 値が壊れず残る
-        vm.IsCpuExpanded = false;
-        Assert.AreEqual("60%", vm.CpuUsageText);
+        vm.Cpu.IsExpanded = false;
+        Assert.AreEqual("60%", vm.Cpu.UsageText);
 
         // 5. 折りたたみ中に snapshot3 到着: Summary は更新されるが Detail は更新されない
         var snapshot3 = CreateSampleSnapshot(cpuUsage: 85.0, cpuTemp: 78.0);
         hub.PublishSnapshotForTest(snapshot3);
         vm.ApplyLatestSnapshot();
 
-        StringAssert.Contains(vm.CpuSummary, "85%");
-        StringAssert.Contains(vm.CpuSummary, "78°C");
-        Assert.AreEqual("60%", vm.CpuUsageText, "Detail CpuUsageText must not update while re-collapsed.");
-        Assert.AreEqual("65°C", vm.CpuTemperatureText, "Detail CpuTemperatureText must not update while re-collapsed.");
+        StringAssert.Contains(vm.Cpu.Summary, "85%");
+        StringAssert.Contains(vm.Cpu.Summary, "78°C");
+        Assert.AreEqual("60%", vm.Cpu.UsageText, "Detail CpuUsageText must not update while re-collapsed.");
+        Assert.AreEqual("65°C", vm.Cpu.TemperatureText, "Detail CpuTemperatureText must not update while re-collapsed.");
 
         // 6. 再度展開: 最新 snapshot3 が即反映される
-        vm.IsCpuExpanded = true;
-        Assert.AreEqual("85%", vm.CpuUsageText);
-        Assert.AreEqual("78°C", vm.CpuTemperatureText);
+        vm.Cpu.IsExpanded = true;
+        Assert.AreEqual("85%", vm.Cpu.UsageText);
+        Assert.AreEqual("78°C", vm.Cpu.TemperatureText);
     }
 
     [STATestMethod]
@@ -875,25 +882,25 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
         // 親(memory)は展開中だが子(memory-modules)は折りたたみ中
-        Assert.IsTrue(vm.IsMemoryExpanded);
-        Assert.IsFalse(vm.IsMemoryModulesExpanded);
+        Assert.IsTrue(vm.Memory.IsExpanded);
+        Assert.IsFalse(vm.MemoryModules.IsExpanded);
 
         // 子セクションの要約（Summary）は更新される
-        Assert.AreEqual("2 本", vm.MemoryModulesSummary);
+        Assert.AreEqual("2 本", vm.MemoryModules.Summary);
         // 子セクションの詳細（Detail: 行VMリストおよびスロット要約）は未生成
-        Assert.AreEqual(0, vm.MemoryModules.Count);
-        Assert.AreEqual("—", vm.MemorySlotSummaryText);
+        Assert.AreEqual(0, vm.MemoryModules.Rows.Count);
+        Assert.AreEqual("—", vm.MemoryModules.SlotSummaryText);
 
         // 子を展開 -> 即座に最新スナップショットから反映される
-        vm.IsMemoryModulesExpanded = true;
-        Assert.AreEqual(2, vm.MemoryModules.Count);
-        Assert.AreEqual("DIMM 1", vm.MemoryModules[0].SlotText);
-        Assert.AreEqual("DIMM 2", vm.MemoryModules[1].SlotText);
-        StringAssert.Contains(vm.MemorySlotSummaryText, "16GB DDR4-3200 × 2");
+        vm.MemoryModules.IsExpanded = true;
+        Assert.AreEqual(2, vm.MemoryModules.Rows.Count);
+        Assert.AreEqual("DIMM 1", vm.MemoryModules.Rows[0].SlotText);
+        Assert.AreEqual("DIMM 2", vm.MemoryModules.Rows[1].SlotText);
+        StringAssert.Contains(vm.MemoryModules.SlotSummaryText, "16GB DDR4-3200 × 2");
 
         // 子を折りたたむ -> 行VMリストは残る
-        vm.IsMemoryModulesExpanded = false;
-        Assert.AreEqual(2, vm.MemoryModules.Count);
+        vm.MemoryModules.IsExpanded = false;
+        Assert.AreEqual(2, vm.MemoryModules.Rows.Count);
 
         // 折りたたみ中に新しいモジュール構成が届く
         var newModules = new MemoryModuleInfo[]
@@ -911,14 +918,14 @@ public sealed class SidebarViewModelDetailGatingTests
         vm.ApplyLatestSnapshot();
 
         // 折りたたみ中は Summary だけが "1 本" に更新され、MemoryModules は更新されない
-        Assert.AreEqual("1 本", vm.MemoryModulesSummary);
-        Assert.AreEqual(2, vm.MemoryModules.Count, "MemoryModules must not be rebuilt while collapsed.");
+        Assert.AreEqual("1 本", vm.MemoryModules.Summary);
+        Assert.AreEqual(2, vm.MemoryModules.Rows.Count, "MemoryModules must not be rebuilt while collapsed.");
 
         // 再展開時に即座に新しい構成へ反映される
-        vm.IsMemoryModulesExpanded = true;
-        Assert.AreEqual(1, vm.MemoryModules.Count);
-        Assert.AreEqual("32GB", vm.MemoryModules[0].CapacityText);
-        StringAssert.Contains(vm.MemorySlotSummaryText, "32GB DDR4-3200 × 1");
+        vm.MemoryModules.IsExpanded = true;
+        Assert.AreEqual(1, vm.MemoryModules.Rows.Count);
+        Assert.AreEqual("32GB", vm.MemoryModules.Rows[0].CapacityText);
+        StringAssert.Contains(vm.MemoryModules.SlotSummaryText, "32GB DDR4-3200 × 1");
     }
 
     [STATestMethod]
@@ -963,10 +970,10 @@ public sealed class SidebarViewModelDetailGatingTests
 
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
-        IReadOnlyList<MemoryModuleRowViewModel> initialModules = vm.MemoryModules;
-        IReadOnlyList<PageFileRowViewModel> initialPageFiles = vm.PageFileRows;
-        IReadOnlyList<SensorRowViewModel> initialThermalCores = vm.ThermalCoreTemperatures;
-        int initialProcessCount = vm.Processes.Count;
+        IReadOnlyList<MemoryModuleRowViewModel> initialModules = vm.MemoryModules.Rows;
+        IReadOnlyList<PageFileRowViewModel> initialPageFiles = vm.Memory.PageFileRows;
+        IReadOnlyList<SensorRowViewModel> initialThermalCores = vm.Thermal.CoreTemperatures;
+        int initialProcessCount = vm.Process.Rows.Count;
 
         // 同じ参照のリスト/インスタンスを載せた新しい snapshot を発行
         var sameReferenceSnapshot = CreateSampleSnapshot(
@@ -980,10 +987,10 @@ public sealed class SidebarViewModelDetailGatingTests
         vm.ApplyLatestSnapshot();
 
         // 参照等価により再生成されていないことを検証
-        Assert.AreSame(initialModules, vm.MemoryModules, "MemoryModules should not be recreated when list reference is unchanged.");
-        Assert.AreSame(initialPageFiles, vm.PageFileRows, "PageFileRows should not be recreated when list reference is unchanged.");
-        Assert.AreSame(initialThermalCores, vm.ThermalCoreTemperatures, "ThermalCoreTemperatures should not be recreated when thermal reference is unchanged.");
-        Assert.AreEqual(initialProcessCount, vm.Processes.Count);
+        Assert.AreSame(initialModules, vm.MemoryModules.Rows, "MemoryModules should not be recreated when list reference is unchanged.");
+        Assert.AreSame(initialPageFiles, vm.Memory.PageFileRows, "PageFileRows should not be recreated when list reference is unchanged.");
+        Assert.AreSame(initialThermalCores, vm.Thermal.CoreTemperatures, "ThermalCoreTemperatures should not be recreated when thermal reference is unchanged.");
+        Assert.AreEqual(initialProcessCount, vm.Process.Rows.Count);
 
         // 異なる参照のリストを載せた snapshot を発行
         var newModules = new MemoryModuleInfo[]
@@ -1011,9 +1018,9 @@ public sealed class SidebarViewModelDetailGatingTests
         vm.ApplyLatestSnapshot();
 
         // 参照が変わったため再生成されていることを検証
-        Assert.AreNotSame(initialModules, vm.MemoryModules, "MemoryModules should be recreated when list reference changes.");
-        Assert.AreNotSame(initialPageFiles, vm.PageFileRows, "PageFileRows should be recreated when list reference changes.");
-        Assert.AreNotSame(initialThermalCores, vm.ThermalCoreTemperatures, "ThermalCoreTemperatures should be recreated when thermal reference changes.");
+        Assert.AreNotSame(initialModules, vm.MemoryModules.Rows, "MemoryModules should be recreated when list reference changes.");
+        Assert.AreNotSame(initialPageFiles, vm.Memory.PageFileRows, "PageFileRows should be recreated when list reference changes.");
+        Assert.AreNotSame(initialThermalCores, vm.Thermal.CoreTemperatures, "ThermalCoreTemperatures should be recreated when thermal reference changes.");
     }
 
     [STATestMethod]
@@ -1038,12 +1045,12 @@ public sealed class SidebarViewModelDetailGatingTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings);
 
         // 初期状態で展開されていることを確認
-        Assert.AreEqual("10%", vm.CpuUsageText);
-        Assert.AreEqual("15%", vm.GpuUsageText);
-        Assert.IsTrue(vm.StorageRows.Count > 0);
-        Assert.AreEqual(2, vm.Processes.Count);
-        Assert.AreEqual(2, vm.NetworkAllRows.Count);
-        Assert.AreEqual(1, vm.MemoryModules.Count);
+        Assert.AreEqual("10%", vm.Cpu.UsageText);
+        Assert.AreEqual("15%", vm.Gpu.UsageText);
+        Assert.IsTrue(vm.Storage.Rows.Count > 0);
+        Assert.AreEqual(2, vm.Process.Rows.Count);
+        Assert.AreEqual(2, vm.Network.AllRows.Count);
+        Assert.AreEqual(1, vm.MemoryModules.Rows.Count);
 
         // 新しいスナップショットを発行
         var updated = CreateSampleSnapshot(
@@ -1063,18 +1070,18 @@ public sealed class SidebarViewModelDetailGatingTests
         vm.ApplyLatestSnapshot();
 
         // 展開中は全 detail が毎サンプル更新されることを検証
-        Assert.AreEqual("65%", vm.CpuUsageText);
-        Assert.AreEqual("58°C", vm.CpuTemperatureText);
-        Assert.AreEqual("75%", vm.GpuUsageText);
-        Assert.AreEqual("60 / 68 °C", vm.GpuTemperatureHotspotText);
-        StringAssert.Contains(vm.MemoryUsageText, "12 GB / 16 GB");
-        StringAssert.Contains(vm.DiskReadLineText, "8.0 MB/s");
-        StringAssert.Contains(vm.DiskWriteLineText, "16 MB/s");
-        StringAssert.Contains(vm.NetworkDownText, "400 Mbps");
-        StringAssert.Contains(vm.NetworkUpText, "160 Mbps");
-        Assert.AreEqual("58°C", vm.ThermalCpuPackageText);
-        Assert.AreEqual(2, vm.Processes.Count);
-        Assert.AreEqual(2, vm.NetworkAllRows.Count);
+        Assert.AreEqual("65%", vm.Cpu.UsageText);
+        Assert.AreEqual("58°C", vm.Cpu.TemperatureText);
+        Assert.AreEqual("75%", vm.Gpu.UsageText);
+        Assert.AreEqual("60 / 68 °C", vm.Gpu.TemperatureHotspotText);
+        StringAssert.Contains(vm.Memory.UsageText, "12 GB / 16 GB");
+        StringAssert.Contains(vm.Storage.ReadLineText, "8.0 MB/s");
+        StringAssert.Contains(vm.Storage.WriteLineText, "16 MB/s");
+        StringAssert.Contains(vm.Network.DownText, "400 Mbps");
+        StringAssert.Contains(vm.Network.UpText, "160 Mbps");
+        Assert.AreEqual("58°C", vm.Thermal.CpuPackageText);
+        Assert.AreEqual(2, vm.Process.Rows.Count);
+        Assert.AreEqual(2, vm.Network.AllRows.Count);
     }
 
     private static MetricsSnapshot WithZ(MetricsSnapshot snapshot, VolumeSnapshot z) =>
@@ -1097,16 +1104,16 @@ public sealed class SidebarViewModelDetailGatingTests
         settings.ExpandedSections["storage"] = true;
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
         vm.ApplyLatestSnapshot();
-        StorageRowViewModel row = vm.StorageRows.Single(r => r.Kind == StorageRowKind.Network);
+        StorageRowViewModel row = vm.Storage.Rows.Single(r => r.Kind == StorageRowKind.Network);
         Assert.AreEqual("—", row.CapacityText);
         Assert.AreEqual(AlertLevel.None, row.AlertLevel);
-        Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel);
+        Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel);
 
         settings.ExpandedSections["storage"] = false;
         using var collapsed = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
         collapsed.ApplyLatestSnapshot();
-        Assert.AreEqual(0, collapsed.StorageRows.Count);
-        Assert.AreEqual(AlertLevel.None, collapsed.StorageAlertLevel);
+        Assert.AreEqual(0, collapsed.Storage.Rows.Count);
+        Assert.AreEqual(AlertLevel.None, collapsed.Storage.AlertLevel);
     }
 
     [STATestMethod]
@@ -1119,13 +1126,24 @@ public sealed class SidebarViewModelDetailGatingTests
         settings.ExpandedSections["storage"] = true;
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.Caution, vm.StorageRows.Single(r => r.Kind == StorageRowKind.Network).AlertLevel);
-        Assert.AreEqual(AlertLevel.Caution, vm.StorageAlertLevel);
+        Assert.AreEqual(AlertLevel.Caution, vm.Storage.Rows.Single(r => r.Kind == StorageRowKind.Network).AlertLevel);
+        Assert.AreEqual(AlertLevel.Caution, vm.Storage.AlertLevel);
 
         settings.ExpandedSections["storage"] = false;
         using var collapsed = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
         collapsed.ApplyLatestSnapshot();
-        Assert.AreEqual(0, collapsed.StorageRows.Count, "折りたたみ時は行を作らない。");
-        Assert.AreEqual(AlertLevel.Caution, collapsed.StorageAlertLevel, "折りたたみ時も見出しだけは Caution。");
+        Assert.AreEqual(0, collapsed.Storage.Rows.Count, "折りたたみ時は行を作らない。");
+        Assert.AreEqual(AlertLevel.Caution, collapsed.Storage.AlertLevel, "折りたたみ時も見出しだけは Caution。");
     }
+
+    /// <summary>サイドバーのセクションの VM（B-09）。プロパティの網羅的な確認に使う。</summary>
+    private static SectionViewModel[] Sections(SidebarViewModel vm) =>
+        [vm.Cpu, vm.Gpu, vm.Memory, vm.MemoryModules, vm.Storage, vm.Network, vm.Thermal, vm.Process];
+
+    /// <summary>セクションの VM と、通知の名前に付ける接頭辞（SidebarViewModel のプロパティ名）。</summary>
+    private static (string Prefix, SectionViewModel Section)[] NamedSections(SidebarViewModel vm) =>
+    [
+        (nameof(vm.Cpu), vm.Cpu), (nameof(vm.Gpu), vm.Gpu), (nameof(vm.Memory), vm.Memory), (nameof(vm.MemoryModules), vm.MemoryModules),
+        (nameof(vm.Storage), vm.Storage), (nameof(vm.Network), vm.Network), (nameof(vm.Thermal), vm.Thermal), (nameof(vm.Process), vm.Process),
+    ];
 }

@@ -109,7 +109,7 @@ public partial class SidebarWindow : AppBarWindow
     }
 
     private void OnHideDisksWithoutVolumesMenuItemClick(object sender, RoutedEventArgs e) =>
-        _viewModel.ShowAllDisks = !HideDisksWithoutVolumesMenuItem.IsChecked;
+        _viewModel.Storage.ShowAllDisks = !HideDisksWithoutVolumesMenuItem.IsChecked;
 
     /// <summary>端と幅を設定へ保存し、AppBar へ反映する（端が変わるときは登録し直す）。</summary>
     private void ApplyDock(string edge, int thicknessDip)

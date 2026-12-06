@@ -144,9 +144,9 @@ public sealed class SettingsDebounceTests
 
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, saved.Add);
 
-        vm.IsCpuExpanded = false;
-        vm.IsCpuExpanded = true;
-        vm.IsCpuExpanded = true; // 変化なしは保存しない
+        vm.Cpu.IsExpanded = false;
+        vm.Cpu.IsExpanded = true;
+        vm.Cpu.IsExpanded = true; // 変化なしは保存しない
 
         Assert.AreEqual(2, saved.Count);
         Assert.IsTrue(saved.All(s => ReferenceEquals(s, settings)));

@@ -152,8 +152,8 @@ public sealed class StorageRowTreeAndHoldingTests
         using SidebarViewModel vm = CreateViewModel(hub);
         vm.ApplyLatestSnapshot();
 
-        StorageRowViewModel Row(string key) => vm.StorageRows.Single(r => r.Key == key);
-        CollectionAssert.AreEqual(new[] { "#0", "C:", "D:", "#1", "E:", "X:", "Z:" }, vm.StorageRows.Select(r => r.Key).ToArray());
+        StorageRowViewModel Row(string key) => vm.Storage.Rows.Single(r => r.Key == key);
+        CollectionAssert.AreEqual(new[] { "#0", "C:", "D:", "#1", "E:", "X:", "Z:" }, vm.Storage.Rows.Select(r => r.Key).ToArray());
         Assert.IsTrue(Row("C:").IsInDiskGroup);
         Assert.IsFalse(Row("C:").IsLastInGroup, "├");
         Assert.IsTrue(Row("D:").IsLastInGroup, "└");
@@ -164,7 +164,7 @@ public sealed class StorageRowTreeAndHoldingTests
 
         // 同じ構成のまま値だけ更新されても、ツリー線のプロパティは通知しない。
         var changes = new List<string>();
-        foreach (StorageRowViewModel row in vm.StorageRows)
+        foreach (StorageRowViewModel row in vm.Storage.Rows)
         {
             row.PropertyChanged += (_, e) => changes.Add(e.PropertyName ?? "");
         }
@@ -202,7 +202,7 @@ public sealed class StorageRowTreeAndHoldingTests
         using SidebarViewModel vm = CreateViewModel(hub);
         vm.ApplyLatestSnapshot();
 
-        StorageRowViewModel disk = vm.StorageRows.Single(r => r.Kind == StorageRowKind.Disk);
+        StorageRowViewModel disk = vm.Storage.Rows.Single(r => r.Kind == StorageRowKind.Disk);
         Assert.AreEqual(expectedHolding, disk.IsBusyAlertHolding);
         Assert.AreEqual(AlertLevel.Critical, disk.BusyAlertLevel);
         Assert.AreEqual(AlertLevel.Critical, disk.AlertLevel, "解除待ちでも行（マーカー）は警告のまま");
@@ -225,7 +225,7 @@ public sealed class StorageRowTreeAndHoldingTests
         using SidebarViewModel vm = CreateViewModel(hub);
         vm.ApplyLatestSnapshot();
 
-        StorageRowViewModel disk = vm.StorageRows.Single(r => r.Kind == StorageRowKind.Disk);
+        StorageRowViewModel disk = vm.Storage.Rows.Single(r => r.Kind == StorageRowKind.Disk);
         Assert.IsFalse(disk.IsBusyAlertHolding);
         Assert.IsFalse(disk.TooltipText.Contains("高 Busy"));
     }
@@ -267,14 +267,14 @@ public sealed class StorageRowTreeAndHoldingTests
     {
         DiskDeviceSnapshot normal = Disk(3, 10) with { Model = "WDC WD40EZAX" };
         Assert.AreEqual("WDC WD40EZAX · 物理ディスク 3 · 総容量 1000 GB · Busy 10%",
-            SidebarViewModel.BuildDiskTooltip(normal, "10%", false));
+            StorageSectionViewModel.BuildDiskTooltip(normal, "10%", false));
         DiskDeviceSnapshot alert = normal with { BusyAlertLevel = AlertLevel.Critical };
         Assert.AreEqual("WDC WD40EZAX · 物理ディスク 3 · 総容量 1000 GB · Busy 100% · 高 Busy が継続",
-            SidebarViewModel.BuildDiskTooltip(alert, "100%", false));
+            StorageSectionViewModel.BuildDiskTooltip(alert, "100%", false));
         Assert.AreEqual("WDC WD40EZAX · 物理ディスク 3 · 総容量 1000 GB · Busy 0% · 高 Busy が継続（解除待ち）",
-            SidebarViewModel.BuildDiskTooltip(alert, "0%", true));
+            StorageSectionViewModel.BuildDiskTooltip(alert, "0%", true));
         Assert.AreEqual("物理ディスク 3 · Busy 0%",
-            SidebarViewModel.BuildDiskTooltip(normal with { Model = " ", CapacityBytes = 0 }, "0%", false));
+            StorageSectionViewModel.BuildDiskTooltip(normal with { Model = " ", CapacityBytes = 0 }, "0%", false));
     }
 
     /// <summary>解除待ちの文言を足した組み立てでも、変更前（List と Join で組み立て、解除待ちの文言なし）より
@@ -286,7 +286,7 @@ public sealed class StorageRowTreeAndHoldingTests
         const int iterations = 2_000;
         for (int i = 0; i < 100; i++)
         {
-            _ = SidebarViewModel.BuildDiskTooltip(device, "0%", true);
+            _ = StorageSectionViewModel.BuildDiskTooltip(device, "0%", true);
             _ = ParentBuildDiskTooltip(device);
         }
 
@@ -300,7 +300,7 @@ public sealed class StorageRowTreeAndHoldingTests
         before = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < iterations; i++)
         {
-            _ = SidebarViewModel.BuildDiskTooltip(device, ByteFormatterPercentZero, true);
+            _ = StorageSectionViewModel.BuildDiskTooltip(device, ByteFormatterPercentZero, true);
         }
 
         long current = GC.GetAllocatedBytesForCurrentThread() - before;
@@ -343,7 +343,7 @@ public sealed class StorageRowTreeAndHoldingTests
         hub.PublishSnapshotForTest(Snapshot(t0, [Disk(0, 0, AlertLevel.Critical)], [Volume("C:", 0)]));
         using SidebarViewModel vm = CreateViewModel(hub);
         vm.ApplyLatestSnapshot();
-        StorageRowViewModel disk = vm.StorageRows.Single(r => r.Kind == StorageRowKind.Disk);
+        StorageRowViewModel disk = vm.Storage.Rows.Single(r => r.Kind == StorageRowKind.Disk);
         string first = disk.TooltipText;
         StringAssert.Contains(first, "（解除待ち）");
 

@@ -327,10 +327,10 @@ public sealed class ProviderAvailabilityTests
                 {
                     uiHub.PublishSnapshotForTest(snapshot);
                     vm.ApplyLatestSnapshot();
-                    Assert.AreEqual(snapshot.Volumes.Count, vm.StorageRows.Count, "Pruned drives must leave the UI too.");
+                    Assert.AreEqual(snapshot.Volumes.Count, vm.Storage.Rows.Count, "Pruned drives must leave the UI too.");
                     foreach (VolumeSnapshot volume in snapshot.Volumes)
                     {
-                        StorageRowViewModel row = vm.StorageRows.Single(r => r.Key == volume.DriveLetter);
+                        StorageRowViewModel row = vm.Storage.Rows.Single(r => r.Key == volume.DriveLetter);
                         Assert.AreEqual(volume.IsReady, row.IsReady);
                         if (volume.IsReady && volume.TotalBytes > 0)
                             Assert.AreNotEqual("—", row.CapacityText, "Healthy local capacity must stay visible.");

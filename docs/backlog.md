@@ -164,7 +164,8 @@
 
 ## P3
 
-### B-09 SidebarViewModel が 1586 行の巨大クラス
+### ~~B-09 SidebarViewModel が 1586 行の巨大クラス~~ ✅ 対応済み（2026-12-06）
+- 対応: セクションごとの VM（`ViewModels/Sections/`。`CpuSectionViewModel`・`GpuSectionViewModel`・`MemorySectionViewModel`・`MemoryModulesSectionViewModel`（メモリの中の入れ子）・`StorageSectionViewModel`・`NetworkSectionViewModel`・`ThermalSectionViewModel`・`ProcessSectionViewModel`）に分けた。展開状態は基底の `SectionViewModel.IsExpanded` に共通化し（設定のキーへの保存、変わったときだけの通知と保存、展開時の最新スナップショットの即時反映は `OnExpandedChanged`）、ネットワークの「すべての NIC」も同じ `SetExpanded` を使う。見出しの `Summary`・`AlertLevel`・`PulseSuppressed`（B-29）も基底に置いた。Hub・閾値・設定・取得不能の情報源・スパークラインの交互の配列は `SidebarContext` で共有し、取得不能の情報源が変わったときの保持中の参照の破棄（モジュール・ページファイル・温度・プロセス）は各セクションの `OnAvailabilityChanged` に分けた。`SidebarViewModel` はスナップショットの配布とヘッダーの時刻だけを持つ（約 150 行）。XAML のバインディングは `{Binding Cpu.Summary}` のようにセクションを通す形に書き換えた。表示・挙動・警告（B-11・B-12・B-13・B-29）は変えておらず、確保の回帰テスト（`HotPathAllocationTests`）はそのまま通る（セクションの間の受け渡しは参照だけで確保しない）。パスの誤りは実行時に黙って空の表示になるので、SidebarWindow を全展開・全折りたたみで組み立ててデータバインディングのトレースにエラーが出ないことを確かめるテスト（`B09SectionBindingTests`）を足した。
 - 種別: 保守性 / 規模: L
 - 根拠: `SidebarViewModel.cs` が全セクションと展開状態を持っており、展開プロパティはセクションごとにほぼ同じコード。テストの `SidebarViewModelDetailGatingTests.cs` も 910 行ある。
 - 対応案: セクションごとの VM に分割し、展開状態の扱いを共通化する。B-04 でテストを固めてから着手する。

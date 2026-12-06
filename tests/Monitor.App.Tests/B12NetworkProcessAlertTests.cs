@@ -55,8 +55,8 @@ public sealed class B12NetworkProcessAlertTests
         var up = MetricsSnapshot.Empty with { Network = NetworkSnapshot.Empty with { Interfaces = [Nic("Ethernet", true, 500)] } };
         hub.PublishSnapshotForTest(up);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(), _ => { });
-        Assert.AreEqual(AlertLevel.None, vm.NetworkAlertLevel);
-        Assert.IsTrue(vm.NetworkPulseSuppressed, "最初の更新は発報にしない");
+        Assert.AreEqual(AlertLevel.None, vm.Network.AlertLevel);
+        Assert.IsTrue(vm.Network.PulseSuppressed, "最初の更新は発報にしない");
 
         var down = up with
         {
@@ -66,15 +66,15 @@ public sealed class B12NetworkProcessAlertTests
         };
         hub.PublishSnapshotForTest(down);
         vm.ApplyLatestSnapshot();
-        Assert.IsFalse(vm.NetworkPulseSuppressed, "発報はパルスする");
-        Assert.AreEqual(AlertLevel.Caution, vm.NetworkAlertLevel);
-        Assert.AreEqual("リンク切断", vm.NetworkSummary);
-        Assert.AreEqual("ネットワーク未接続", vm.NetworkNicName);
+        Assert.IsFalse(vm.Network.PulseSuppressed, "発報はパルスする");
+        Assert.AreEqual(AlertLevel.Caution, vm.Network.AlertLevel);
+        Assert.AreEqual("リンク切断", vm.Network.Summary);
+        Assert.AreEqual("ネットワーク未接続", vm.Network.NicName);
 
         hub.PublishSnapshotForTest(up with { Timestamp = up.Timestamp.AddSeconds(2) });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.None, vm.NetworkAlertLevel);
-        StringAssert.Contains(vm.NetworkSummary, "↓");
+        Assert.AreEqual(AlertLevel.None, vm.Network.AlertLevel);
+        StringAssert.Contains(vm.Network.Summary, "↓");
     }
 
     [STATestMethod]
@@ -84,22 +84,22 @@ public sealed class B12NetworkProcessAlertTests
         var down = MetricsSnapshot.Empty with { NetworkAlertLevel = AlertLevel.Caution };
         hub.PublishSnapshotForTest(down);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(networkExpanded: false), _ => { });
-        Assert.AreEqual(AlertLevel.Caution, vm.NetworkAlertLevel, "折りたたんでいても見出しに出る");
-        Assert.AreEqual("リンク切断", vm.NetworkSummary);
+        Assert.AreEqual(AlertLevel.Caution, vm.Network.AlertLevel, "折りたたんでいても見出しに出る");
+        Assert.AreEqual("リンク切断", vm.Network.Summary);
 
         hub.PublishSnapshotForTest(down with { Timestamp = down.Timestamp.AddSeconds(1), UnavailableSources = MetricSources.Network });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.None, vm.NetworkAlertLevel, "取得不能の間は警告しない");
-        Assert.AreEqual("—", vm.NetworkSummary);
-        Assert.IsTrue(vm.NetworkPulseSuppressed);
+        Assert.AreEqual(AlertLevel.None, vm.Network.AlertLevel, "取得不能の間は警告しない");
+        Assert.AreEqual("—", vm.Network.Summary);
+        Assert.IsTrue(vm.Network.PulseSuppressed);
 
         hub.PublishSnapshotForTest(down with { Timestamp = down.Timestamp.AddSeconds(2) });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.Caution, vm.NetworkAlertLevel);
-        Assert.IsTrue(vm.NetworkPulseSuppressed, "復帰の最初の更新はパルスしない");
+        Assert.AreEqual(AlertLevel.Caution, vm.Network.AlertLevel);
+        Assert.IsTrue(vm.Network.PulseSuppressed, "復帰の最初の更新はパルスしない");
         hub.PublishSnapshotForTest(down with { Timestamp = down.Timestamp.AddSeconds(3) });
         vm.ApplyLatestSnapshot();
-        Assert.IsFalse(vm.NetworkPulseSuppressed);
+        Assert.IsFalse(vm.Network.PulseSuppressed);
     }
 
     // ----- ViewModel: プロセス -----
@@ -128,26 +128,26 @@ public sealed class B12NetworkProcessAlertTests
         var normal = MetricsSnapshot.Empty with { Processes = new ProcessSnapshot([Proc(1, "idle", 1)]) };
         hub.PublishSnapshotForTest(normal);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(), _ => { });
-        Assert.AreEqual(AlertLevel.None, vm.ProcessAlertLevel);
-        Assert.AreEqual("上位 8 件", vm.ProcessSummary);
+        Assert.AreEqual(AlertLevel.None, vm.Process.AlertLevel);
+        Assert.AreEqual("上位 8 件", vm.Process.Summary);
 
         ProcessAlertInfo info = Peg(hub, 4242, "stuck");
         var stuck = normal with { Timestamp = normal.Timestamp.AddSeconds(1), ProcessAlertLevel = AlertLevel.Caution };
         hub.PublishSnapshotForTest(stuck, processInfo: info);
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.Caution, vm.ProcessAlertLevel);
-        Assert.AreEqual("stuck が CPU を占有", vm.ProcessSummary);
-        Assert.IsFalse(vm.ProcessPulseSuppressed);
+        Assert.AreEqual(AlertLevel.Caution, vm.Process.AlertLevel);
+        Assert.AreEqual("stuck が CPU を占有", vm.Process.Summary);
+        Assert.IsFalse(vm.Process.PulseSuppressed);
 
-        string summary = vm.ProcessSummary;
+        string summary = vm.Process.Summary;
         hub.PublishSnapshotForTest(stuck with { Timestamp = normal.Timestamp.AddSeconds(2) }, processInfo: info);
         vm.ApplyLatestSnapshot();
-        Assert.AreSame(summary, vm.ProcessSummary, "同じプロセスの間は文字列を作り直さない");
+        Assert.AreSame(summary, vm.Process.Summary, "同じプロセスの間は文字列を作り直さない");
 
         hub.PublishSnapshotForTest(normal with { Timestamp = normal.Timestamp.AddSeconds(3) });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.None, vm.ProcessAlertLevel);
-        Assert.AreEqual("上位 8 件", vm.ProcessSummary);
+        Assert.AreEqual(AlertLevel.None, vm.Process.AlertLevel);
+        Assert.AreEqual("上位 8 件", vm.Process.Summary);
     }
 
     [STATestMethod]
@@ -158,19 +158,19 @@ public sealed class B12NetworkProcessAlertTests
         var stuck = MetricsSnapshot.Empty with { ProcessAlertLevel = AlertLevel.Caution };
         hub.PublishSnapshotForTest(stuck, processInfo: info);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(processExpanded: false), _ => { });
-        Assert.AreEqual(AlertLevel.Caution, vm.ProcessAlertLevel);
-        Assert.AreEqual("loop が CPU を占有", vm.ProcessSummary);
+        Assert.AreEqual(AlertLevel.Caution, vm.Process.AlertLevel);
+        Assert.AreEqual("loop が CPU を占有", vm.Process.Summary);
 
         hub.PublishSnapshotForTest(stuck with { Timestamp = stuck.Timestamp.AddSeconds(1), UnavailableSources = MetricSources.Processes }, processInfo: info);
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.None, vm.ProcessAlertLevel);
-        Assert.AreEqual("—", vm.ProcessSummary);
-        Assert.IsTrue(vm.ProcessPulseSuppressed);
+        Assert.AreEqual(AlertLevel.None, vm.Process.AlertLevel);
+        Assert.AreEqual("—", vm.Process.Summary);
+        Assert.IsTrue(vm.Process.PulseSuppressed);
 
         hub.PublishSnapshotForTest(stuck with { Timestamp = stuck.Timestamp.AddSeconds(2) }, processInfo: info);
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual("loop が CPU を占有", vm.ProcessSummary);
-        Assert.IsTrue(vm.ProcessPulseSuppressed, "復帰の最初の更新はパルスしない");
+        Assert.AreEqual("loop が CPU を占有", vm.Process.Summary);
+        Assert.IsTrue(vm.Process.PulseSuppressed, "復帰の最初の更新はパルスしない");
     }
 
     // ----- Hub: トラッカーの配線とプロセス計測のゲート -----

@@ -726,7 +726,7 @@ public sealed class StorageDiskRowAlertStyleTests
             var disk = new StorageRowViewModel("#" + i);
             disk.UpdateAsDisk(models[i], i == 7 ? "NVMe SSD" : "SATA HDD", "·", "178M", holding[i] ? "0%" : "100%", "34°C",
                 1_000_000, models[i], busyLevels[i], busyLevels[i], AlertLevel.None, holding[i]);
-            sidebar.StorageRows.Add(disk);
+            sidebar.Storage.Rows.Add(disk);
             expectedRows.Add(18.63);
 
             int volumeCount = i == 0 ? 2 : 1;
@@ -736,7 +736,7 @@ public sealed class StorageDiskRowAlertStyleTests
                 var volume = new StorageRowViewModel(key);
                 volume.UpdateAsVolume(StorageRowKind.Volume, key, "Label", true, true, 50, "50%", "1.6 / 7.3 TB", "", AlertLevel.None);
                 volume.SetTreePosition(true, v == volumeCount - 1);
-                sidebar.StorageRows.Add(volume);
+                sidebar.Storage.Rows.Add(volume);
                 expectedRows.Add(15.0);
             }
         }
@@ -822,17 +822,24 @@ public sealed class StorageDiskRowAlertStyleTests
         }
     }
 
-    /// <summary>ストレージ欄が参照する SidebarViewModel のプロパティだけを持つサンプル。行は本物の
+    /// <summary>ストレージ欄が参照する SidebarViewModel のプロパティ（<see cref="SidebarViewModel.Storage"/>）だけを持つサンプル。行は本物の
     /// <see cref="StorageRowViewModel"/> を使う。</summary>
     public sealed class StorageSectionSample
     {
-        public string StorageSummary { get; set; } = "10 ドライブ · 52% · R 1.5M W 180M";
-        public bool IsStorageExpanded { get; set; } = true;
-        public AlertLevel StorageAlertLevel { get; set; } = AlertLevel.Critical;
-        public string DiskReadLineText { get; set; } = "R 1.5 MB/s";
-        public string DiskWriteLineText { get; set; } = "W 180 MB/s";
-        public float[] DiskReadSparkline { get; set; } = [1, 2, 3, 2, 1];
-        public float[] DiskWriteSparkline { get; set; } = [3, 1, 2, 5, 1];
-        public List<StorageRowViewModel> StorageRows { get; } = [];
+        public StorageSample Storage { get; } = new();
+    }
+
+    /// <summary><see cref="StorageSectionViewModel"/> のうち、ストレージ欄が参照するプロパティだけを持つサンプル。</summary>
+    public sealed class StorageSample
+    {
+        public string Summary { get; set; } = "10 ドライブ · 52% · R 1.5M W 180M";
+        public bool IsExpanded { get; set; } = true;
+        public AlertLevel AlertLevel { get; set; } = AlertLevel.Critical;
+        public bool PulseSuppressed { get; set; }
+        public string ReadLineText { get; set; } = "R 1.5 MB/s";
+        public string WriteLineText { get; set; } = "W 180 MB/s";
+        public float[] ReadSparkline { get; set; } = [1, 2, 3, 2, 1];
+        public float[] WriteSparkline { get; set; } = [3, 1, 2, 5, 1];
+        public List<StorageRowViewModel> Rows { get; } = [];
     }
 }

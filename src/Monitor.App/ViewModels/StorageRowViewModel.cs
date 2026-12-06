@@ -6,7 +6,7 @@ using Monitor.Core.Collections;
 
 namespace Monitor.App.ViewModels;
 
-/// <summary>「ストレージ」セクション一覧の行種別。<see cref="SidebarViewModel"/> が
+/// <summary>「ストレージ」セクション一覧の行種別。<see cref="StorageSectionViewModel"/> が
 /// <see cref="StorageRowViewModel.Kind"/> を見て XAML 側のテンプレートを切り替える
 /// （ContentPresenter + DataTrigger。階層コレクションにはせず StorageRows はフラットなまま）。</summary>
 public enum StorageRowKind
@@ -25,7 +25,7 @@ public enum StorageRowKind
 /// 「ストレージ」セクション一覧の1行分。物理ディスクの見出し行（<see cref="Kind"/> = <see cref="StorageRowKind.Disk"/>）、
 /// ローカルボリューム行（<see cref="StorageRowKind.Volume"/>）、ネットワークドライブ行
 /// （<see cref="StorageRowKind.Network"/>）のいずれかを表す。
-/// <see cref="SidebarViewModel"/> が <see cref="Key"/>（ドライブレターなら "C:"、物理ディスク見出しなら
+/// <see cref="StorageSectionViewModel"/> が <see cref="Key"/>（ドライブレターなら "C:"、物理ディスク見出しなら
 /// "#3" のような合成キー）で照合しながら差分更新する。行種別ごとに使うプロパティが異なるため、
 /// 更新メソッドも <see cref="UpdateAsDisk"/> / <see cref="UpdateAsVolume"/> に分けている。
 /// </summary>
@@ -106,7 +106,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
 
     /// <summary>この行の総合警告レベル。ディスク見出し行は温度とBusy警告の高い方、
     /// ボリューム行は空き容量（<see cref="AlertEvaluator.DriveCapacity"/>）、ネットワーク行は切断
-    /// （<see cref="AlertEvaluator.NetworkDriveDisconnected"/>）から呼び出し側（<c>SidebarViewModel</c>）が
+    /// （<see cref="AlertEvaluator.NetworkDriveDisconnected"/>）から呼び出し側（<c>StorageSectionViewModel</c>）が
     /// 判定して渡す。XAML 側で使用率バー・値テキスト、ディスク見出し行の左端マーカーの警告色切り替えに使う。</summary>
     public AlertLevel AlertLevel { get => _alertLevel; private set => SetProperty(ref _alertLevel, value); }
 
@@ -194,7 +194,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     /// 行の構成が変わったときだけ値が変わる。</summary>
     public bool IsLastInGroup { get => _isLastInGroup; private set => SetProperty(ref _isLastInGroup, value); }
 
-    /// <summary>R/W のゼロ表示（<c>SidebarViewModel.ShortRate</c> が 1 B/s 未満で返す文字）。</summary>
+    /// <summary>R/W のゼロ表示（<c>StorageSectionViewModel.ShortRate</c> が 1 B/s 未満で返す文字）。</summary>
     internal const string ZeroRateText = "·";
 
     /// <summary>Busy% のゼロ表示（<see cref="Monitor.Core.Formatting.ByteFormatter.Percent"/> の 0 の結果）。</summary>
@@ -226,7 +226,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
         return true;
     }
 
-    /// <summary>ツリー線の位置を設定する。<c>SidebarViewModel</c> が行の並びを組み立てるときに呼ぶ。
+    /// <summary>ツリー線の位置を設定する。<c>StorageSectionViewModel</c> が行の並びを組み立てるときに呼ぶ。
     /// 見出し行・未解決ボリューム・ネットワーク行は (false, false)。</summary>
     public void SetTreePosition(bool isInDiskGroup, bool isLastInGroup)
     {

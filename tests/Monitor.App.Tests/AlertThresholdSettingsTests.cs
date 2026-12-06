@@ -118,8 +118,8 @@ public sealed class AlertThresholdSettingsTests
         hub.PublishSnapshotForTest(snapshot);
 
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
-        Assert.AreEqual(AlertLevel.Caution, vm.CpuAlertLevel, "上書きした注意温度 50°C を超えている（既定値なら 55°C は警告にならない）");
-        Assert.AreEqual(AlertLevel.Caution, vm.MemoryAlertLevel);
+        Assert.AreEqual(AlertLevel.Caution, vm.Cpu.AlertLevel, "上書きした注意温度 50°C を超えている（既定値なら 55°C は警告にならない）");
+        Assert.AreEqual(AlertLevel.Caution, vm.Memory.AlertLevel);
 
         hub.PublishSnapshotForTest(snapshot with
         {
@@ -127,13 +127,13 @@ public sealed class AlertThresholdSettingsTests
             Cpu = CpuSnapshot.Empty with { PackageTemperatureC = 58 },
         });
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.Critical, vm.CpuAlertLevel);
+        Assert.AreEqual(AlertLevel.Critical, vm.Cpu.AlertLevel);
 
         var defaultHub = MetricsHub.CreateForTest();
         defaultHub.PublishSnapshotForTest(snapshot);
         using var defaultVm = new SidebarViewModel(defaultHub, Dispatcher.CurrentDispatcher, new AppSettings(), _ => { });
-        Assert.AreEqual(AlertLevel.None, defaultVm.CpuAlertLevel);
-        Assert.AreEqual(AlertLevel.None, defaultVm.MemoryAlertLevel);
+        Assert.AreEqual(AlertLevel.None, defaultVm.Cpu.AlertLevel);
+        Assert.AreEqual(AlertLevel.None, defaultVm.Memory.AlertLevel);
     }
 
     // ----- B-34: 型違いの値は、その項目だけを既定値に戻す -----

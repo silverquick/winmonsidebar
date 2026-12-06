@@ -119,8 +119,8 @@ public sealed class B11SettingsTests
         var (_, vm, _) = CreateViewModel(showAllDisks: true, expanded: true);
         using (vm)
         {
-            CollectionAssert.AreEqual(new[] { "#0", "C:", "#1", "#2" }, vm.StorageRows.Select(r => r.Key).ToArray());
-            Assert.IsTrue(vm.StorageRows.All(r => !r.IsHiddenByFilter));
+            CollectionAssert.AreEqual(new[] { "#0", "C:", "#1", "#2" }, vm.Storage.Rows.Select(r => r.Key).ToArray());
+            Assert.IsTrue(vm.Storage.Rows.All(r => !r.IsHiddenByFilter));
         }
     }
 
@@ -131,10 +131,10 @@ public sealed class B11SettingsTests
         using (vm)
         {
             // 行は常に全ディスク分ある。ボリュームのないディスクだけが隠れる（Collapsed になる）。
-            CollectionAssert.AreEqual(new[] { "#0", "C:", "#1", "#2" }, vm.StorageRows.Select(r => r.Key).ToArray());
+            CollectionAssert.AreEqual(new[] { "#0", "C:", "#1", "#2" }, vm.Storage.Rows.Select(r => r.Key).ToArray());
             CollectionAssert.AreEqual(new[] { "#0", "C:" }, VisibleKeys(vm));
-            Assert.IsTrue(vm.StorageRows[1].IsInDiskGroup);
-            Assert.IsTrue(vm.StorageRows[1].IsLastInGroup);
+            Assert.IsTrue(vm.Storage.Rows[1].IsInDiskGroup);
+            Assert.IsTrue(vm.Storage.Rows[1].IsLastInGroup);
         }
     }
 
@@ -158,34 +158,34 @@ public sealed class B11SettingsTests
         var (_, vm, saved) = CreateViewModel(showAllDisks: true, expanded: true);
         using (vm)
         {
-            StorageRowViewModel[] rows = vm.StorageRows.ToArray();
+            StorageRowViewModel[] rows = vm.Storage.Rows.ToArray();
             StorageRowViewModel disk0 = rows[0], disk1 = rows[2];
-            AlertLevel level = vm.StorageAlertLevel;
-            bool suppressed = vm.StoragePulseSuppressed;
-            List<string> vmChanges = Track(vm);
+            AlertLevel level = vm.Storage.AlertLevel;
+            bool suppressed = vm.Storage.PulseSuppressed;
+            List<string> vmChanges = Track(vm.Storage);
             List<string> rowChanges = Track(disk1);
 
-            vm.ShowAllDisks = false;
-            CollectionAssert.AreEqual(rows, vm.StorageRows.ToArray(), "行の一覧と並びは変わらない。");
+            vm.Storage.ShowAllDisks = false;
+            CollectionAssert.AreEqual(rows, vm.Storage.Rows.ToArray(), "行の一覧と並びは変わらない。");
             CollectionAssert.AreEqual(new[] { "#0", "C:" }, VisibleKeys(vm));
             Assert.IsTrue(disk1.IsHiddenByFilter);
             Assert.AreEqual(1, saved.Count);
             Assert.IsFalse(saved[0].ShowAllDisks);
 
-            vm.ShowAllDisks = false; // 変化なしは保存しない
+            vm.Storage.ShowAllDisks = false; // 変化なしは保存しない
             Assert.AreEqual(1, saved.Count);
 
-            vm.ShowAllDisks = true;
+            vm.Storage.ShowAllDisks = true;
             Assert.IsFalse(disk1.IsHiddenByFilter);
             Assert.AreEqual(4, VisibleKeys(vm).Length);
             Assert.AreEqual(2, saved.Count);
 
             // 警告・パルス・スパークラインには触れない。通知は表示切替（と設定の ShowAllDisks）だけ。
-            Assert.AreEqual(level, vm.StorageAlertLevel);
-            Assert.AreEqual(suppressed, vm.StoragePulseSuppressed);
+            Assert.AreEqual(level, vm.Storage.AlertLevel);
+            Assert.AreEqual(suppressed, vm.Storage.PulseSuppressed);
             Assert.AreEqual(1, disk0.WriteHistory.Length);
             Assert.AreEqual(1, disk1.WriteHistory.Length);
-            CollectionAssert.AreEquivalent(new[] { nameof(SidebarViewModel.ShowAllDisks), nameof(SidebarViewModel.ShowAllDisks) }, vmChanges);
+            CollectionAssert.AreEquivalent(new[] { nameof(StorageSectionViewModel.ShowAllDisks), nameof(StorageSectionViewModel.ShowAllDisks) }, vmChanges);
             CollectionAssert.AreEqual(new[] { nameof(StorageRowViewModel.IsHiddenByFilter), nameof(StorageRowViewModel.IsHiddenByFilter) }, rowChanges);
         }
     }
@@ -197,10 +197,10 @@ public sealed class B11SettingsTests
         return changes;
     }
 
-    private static IEnumerable<StorageRowViewModel> VisibleRows(SidebarViewModel vm) => vm.StorageRows.Where(r => !r.IsHiddenByFilter);
+    private static IEnumerable<StorageRowViewModel> VisibleRows(SidebarViewModel vm) => vm.Storage.Rows.Where(r => !r.IsHiddenByFilter);
 
     private static string[] VisibleKeys(SidebarViewModel vm) =>
-        vm.StorageRows.Where(r => !r.IsHiddenByFilter).Select(r => r.Key).ToArray();
+        vm.Storage.Rows.Where(r => !r.IsHiddenByFilter).Select(r => r.Key).ToArray();
 
     // ----- レビュー指摘の修正 -----
 
@@ -211,19 +211,19 @@ public sealed class B11SettingsTests
         var (hub, vm, _) = CreateViewModel(showAllDisks: true, expanded: true, hiddenBusy: AlertLevel.Caution, hiddenTemperatureC: 75);
         using (vm)
         {
-            Assert.AreEqual(AlertLevel.Caution, vm.StorageAlertLevel);
-            bool suppressedBefore = vm.StoragePulseSuppressed;
+            Assert.AreEqual(AlertLevel.Caution, vm.Storage.AlertLevel);
+            bool suppressedBefore = vm.Storage.PulseSuppressed;
 
             // 温度が危険へ上がったサンプルを公開するが、UI にはまだ反映しない。
             hub.PublishSnapshotForTest(Snapshot(AlertLevel.Caution, 85) with { Timestamp = DateTimeOffset.UtcNow.AddSeconds(1) });
-            vm.ShowAllDisks = false;
+            vm.Storage.ShowAllDisks = false;
 
-            Assert.AreEqual(AlertLevel.Caution, vm.StorageAlertLevel, "未反映のサンプルの警告は見出しへ混ぜない。");
-            Assert.AreEqual(suppressedBefore, vm.StoragePulseSuppressed, "パルス抑止も反映済みのサンプルのまま。");
+            Assert.AreEqual(AlertLevel.Caution, vm.Storage.AlertLevel, "未反映のサンプルの警告は見出しへ混ぜない。");
+            Assert.AreEqual(suppressedBefore, vm.Storage.PulseSuppressed, "パルス抑止も反映済みのサンプルのまま。");
 
             vm.ApplyLatestSnapshot();
-            Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
-            Assert.IsFalse(vm.StoragePulseSuppressed, "次の更新で危険への昇格はパルスする。");
+            Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel);
+            Assert.IsFalse(vm.Storage.PulseSuppressed, "次の更新で危険への昇格はパルスする。");
         }
     }
 
@@ -237,15 +237,15 @@ public sealed class B11SettingsTests
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
 
         hub.PublishSnapshotForTest(Snapshot(AlertLevel.Caution, 85) with { Timestamp = DateTimeOffset.UtcNow.AddSeconds(1) });
-        vm.IsStorageExpanded = true; // 次の UI 更新の前に、最新サンプルを直接反映する。
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
-        bool suppressed = vm.StoragePulseSuppressed;
+        vm.Storage.IsExpanded = true; // 次の UI 更新の前に、最新サンプルを直接反映する。
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel);
+        bool suppressed = vm.Storage.PulseSuppressed;
 
-        vm.ShowAllDisks = false;
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel, "危険が古いレベルに戻らない。");
-        Assert.AreEqual(suppressed, vm.StoragePulseSuppressed);
+        vm.Storage.ShowAllDisks = false;
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel, "危険が古いレベルに戻らない。");
+        Assert.AreEqual(suppressed, vm.Storage.PulseSuppressed);
         vm.ApplyLatestSnapshot();
-        Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel);
+        Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel);
     }
 
     [STATestMethod]
@@ -399,10 +399,10 @@ public sealed class B11SettingsTests
         var (_, vm, _) = CreateViewModel(showAllDisks: false, expanded: expanded, hiddenBusy: AlertLevel.Critical);
         using (vm)
         {
-            Assert.AreEqual(expected[0], vm.StorageAlertLevel);
+            Assert.AreEqual(expected[0], vm.Storage.AlertLevel);
             if (expanded)
             {
-                Assert.IsTrue(vm.StorageRows.Single(r => r.Key == "#1").IsHiddenByFilter, "行は隠れている。");
+                Assert.IsTrue(vm.Storage.Rows.Single(r => r.Key == "#1").IsHiddenByFilter, "行は隠れている。");
                 CollectionAssert.AreEqual(new[] { "#0", "C:" }, VisibleKeys(vm));
                 Assert.IsTrue(VisibleRows(vm).All(r => r.AlertLevel == AlertLevel.None), "表示中の行に警告はない。");
             }
@@ -415,11 +415,11 @@ public sealed class B11SettingsTests
         var (hub, vm, _) = CreateViewModel(showAllDisks: false, expanded: true, hiddenTemperatureC: 95);
         using (vm)
         {
-            Assert.AreEqual(AlertLevel.Critical, vm.StorageAlertLevel, "温度の警告も見出しに出る。");
+            Assert.AreEqual(AlertLevel.Critical, vm.Storage.AlertLevel, "温度の警告も見出しに出る。");
 
             hub.PublishSnapshotForTest(Snapshot(hiddenTemperatureC: 30) with { Timestamp = DateTimeOffset.UtcNow.AddSeconds(1) });
             vm.ApplyLatestSnapshot();
-            Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel, "解消すれば見出しの警告も消える。");
+            Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel, "解消すれば見出しの警告も消える。");
         }
     }
 
@@ -435,7 +435,7 @@ public sealed class B11SettingsTests
                 UnavailableSources = MetricSources.Disk,
             });
             vm.ApplyLatestSnapshot();
-            Assert.AreEqual(AlertLevel.None, vm.StorageAlertLevel);
+            Assert.AreEqual(AlertLevel.None, vm.Storage.AlertLevel);
         }
     }
 
@@ -526,7 +526,7 @@ public sealed class B11SettingsTests
                 Assert.AreEqual(0, hiddenWide.OverflowCount);
 
                 // 表示に戻すと、元の高さに戻る。
-                ((SidebarViewModel)hiddenWindow.DataContext).ShowAllDisks = true;
+                ((SidebarViewModel)hiddenWindow.DataContext).Storage.ShowAllDisks = true;
                 Assert.AreEqual(narrow.ExtentHeight, LayoutAt(hiddenContent, 340).ExtentHeight, 0.5);
             }
             finally

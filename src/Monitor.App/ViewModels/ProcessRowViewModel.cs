@@ -7,7 +7,7 @@ using Monitor.Core.Models;
 namespace Monitor.App.ViewModels;
 
 /// <summary>
-/// プロセス一覧の1行分。<see cref="SidebarViewModel"/> が PID で照合して既存インスタンスを
+/// プロセス一覧の1行分。<see cref="ProcessSectionViewModel"/> が PID で照合して既存インスタンスを
 /// 差分更新するため、Pid 以外のすべてのプロパティは変更通知付きで再代入可能にしてある。
 /// </summary>
 public sealed class ProcessRowViewModel : INotifyPropertyChanged
