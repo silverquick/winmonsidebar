@@ -60,9 +60,10 @@ public sealed class AppBarHost : IDisposable
     /// <summary>
     /// 端と幅を変えて AppBar に反映する。UI スレッドで呼ぶ。端が変わるときは、登録と解除の直列化
     /// （<see cref="Unregister"/> / <see cref="Register"/>、B-20）を使ってシェルに登録し直す。幅だけが変わるときは
-    /// 位置の再計算（ABM_QUERYPOS / ABM_SETPOS）だけで足りる。登録していなければ値を持つだけで、次の <see cref="Register"/> で使う。
+    /// 位置の再計算（ABM_QUERYPOS / ABM_SETPOS）だけで足りる。登録していなければ（再登録に失敗したあとなど）登録をやり直す。
+    /// 戻り値は、反映後に登録できているか。
     /// </summary>
-    public void Reapply(AppBarEdge edge, int thicknessDip)
+    public bool Reapply(AppBarEdge edge, int thicknessDip)
     {
         bool edgeChanged = Edge != edge;
         Edge = edge;
@@ -70,18 +71,43 @@ public sealed class AppBarHost : IDisposable
 
         if (!IsRegistered)
         {
-            return;
+            // 前回の再登録に失敗した（ABM_NEW が拒否された）あとなどは、有効な HWND があれば登録をやり直す。
+            // HWND がまだ無い（SourceInitialized 前）ときや破棄済みのときは Register が何もせず、次の Register で値を使う。
+            Register();
+            return IsRegistered;
         }
 
         if (edgeChanged)
         {
             Unregister();
             Register();
+            if (IsRegistered)
+            {
+                RestoreZOrderAfterReregister();
+            }
         }
         else
         {
             UpdatePosition();
         }
+
+        return IsRegistered;
+    }
+
+    /// <summary>
+    /// 再登録で全画面の抑止状態を初期化したあと、実際の Z 順序を合わせ直す。位置の確定は SWP_NOZORDER なので、
+    /// 全画面のあいだに HWND_BOTTOM へ下げた順序は残る。利用者が最前面表示にしているなら最前面へ戻し、
+    /// いま全画面のアプリが前面なら改めて下げる。
+    /// </summary>
+    private void RestoreZOrderAfterReregister()
+    {
+        if (_window.Topmost && _hwnd != IntPtr.Zero)
+        {
+            User32.SetWindowPos(_hwnd, User32.HWND_TOPMOST, 0, 0, 0, 0,
+                User32.SWP_NOMOVE | User32.SWP_NOSIZE | User32.SWP_NOACTIVATE);
+        }
+
+        UpdateFullscreenSuppression();
     }
 
     public bool IsRegistered => Volatile.Read(ref _registration) is not null;

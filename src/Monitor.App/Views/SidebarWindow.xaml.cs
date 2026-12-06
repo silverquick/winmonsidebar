@@ -10,7 +10,7 @@ using Monitor.Core;
 namespace Monitor.App.Views;
 
 /// <summary>
-/// AppBar として右端に常駐するメインウィンドウ。表示ロジックは <see cref="SidebarViewModel"/> に任せ、
+/// AppBar として画面の左端または右端（設定の Edge）に常駐するメインウィンドウ。表示ロジックは <see cref="SidebarViewModel"/> に任せ、
 /// このクラスはウィンドウの組み立てと右クリックメニューのハンドリングだけを担う。
 /// </summary>
 public partial class SidebarWindow : AppBarWindow
@@ -116,7 +116,12 @@ public partial class SidebarWindow : AppBarWindow
     {
         _settings.Edge = AppSettings.NormalizeEdge(edge);
         _settings.ThicknessDip = AppSettings.NormalizeThicknessDip(thicknessDip);
-        ReapplyDock(ToAppBarEdge(_settings.Edge), _settings.ThicknessDip);
+        if (!ReapplyDock(ToAppBarEdge(_settings.Edge), _settings.ThicknessDip))
+        {
+            // シェルが登録を拒否した。設定は選んだ値のまま保存し、メニューの次の操作（同じ項目でもよい）で登録をやり直す。
+            AppLog.Write($"AppBar の登録に失敗した edge={_settings.Edge} thicknessDip={_settings.ThicknessDip}");
+        }
+
         // UI スレッドでの同期ファイル書き込みを避け、展開トグルと同じ debounce 経路で保存する。
         SettingsStore.SaveDebounced(_settings);
     }

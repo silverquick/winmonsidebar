@@ -919,8 +919,10 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             {
                 networkPath = TryGetNetworkPath(letter);
             }
-            else if (kind == VolumeKind.Fixed)
+            else if (kind is VolumeKind.Fixed or VolumeKind.Removable)
             {
+                // リムーバブル（USB メモリーなど）も、ディスクの見出しの下にまとめるため物理ディスクへ結び付ける。
+                // メディアがなく開けないときは null のまま。
                 physicalDriveNumber = StorageApi.TryGetPhysicalDriveNumber(letter);
             }
 
