@@ -79,6 +79,14 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         public string Path { get; } = path;
         public Task<VolumeReadResult> Task { get; } = task;
         public bool Consumed { get; set; }
+
+        /// <summary>完了の通知を登録済みか。照会 1 本につき 1 回だけ登録する（更新のたびに足すと、不通の共有で通知が積み上がる）。</summary>
+        public bool Watched { get; set; }
+
+        /// <summary>完了を知らせる先の更新。今の更新が持ち替え、更新を終えるときに外す。</summary>
+        public volatile RefreshRun? Target;
+
+        public void OnCompleted() => Target?.Post(WakeKind.Unc, this);
     }
 
     /// <summary>補ったドライブの状態を 1 か所にまとめる。_cacheGate の下でだけ触る。</summary>
@@ -122,12 +130,6 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         public static readonly TimerCallback TickCallback = static s => ((RefreshRun)s!).Post(WakeKind.Tick);
         public static readonly TimerCallback GraceCallback = static s => ((RefreshRun)s!).Post(WakeKind.Grace);
         public static readonly Action<object?> CancelCallback = static s => ((RefreshRun)s!).Post(WakeKind.Cancel);
-    }
-
-    /// <summary>補った UNC の照会タスクの完了を、その更新の待ち合わせへ知らせる。</summary>
-    private sealed class UncWatcher(RefreshRun run, UncRead read)
-    {
-        public void OnCompleted() => run.Post(WakeKind.Unc, read);
     }
 
     /// <summary>ローカルのドライブ 1 本ぶんの読み取り。スレッドプールで走り、結果を持ったまま <see cref="WakeKind.Local"/> を届ける。
@@ -218,6 +220,11 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
     }
 
     private RefreshScratch? _scratch;
+
+    private int _uncWatchRegistrations;
+
+    /// <summary>テスト用: UNC の照会の完了通知を登録した回数（照会 1 本につき 1 回のはず）。</summary>
+    internal int UncWatchRegistrationsForTest => Volatile.Read(ref _uncWatchRegistrations);
 
     private static bool SamePath(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
@@ -409,7 +416,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
     /// B-33: 5 秒ごとに止まらず走るので、更新あたりの確保を抑える。ドライブごとの読み取りは <see cref="ReadWork"/>
     /// （スレッドプールの作業項目）で走らせ、完了・tick・猶予・取り消しはすべて 1 本の <see cref="RefreshScratch.Inbox"/>
     /// へ <see cref="Wake"/> として届ける。以前のように、完了のたびに全タスクを <c>Task.WhenAny</c> へ登録し直さない。
-    /// 作業用のコレクションやタイマーは、更新ごとに作らず <see cref="RefreshScratch"/> で使い回す。</summary>
+    /// 作業用のコレクションは更新をまたいで <see cref="RefreshScratch"/> で使い回す（タイマーは更新ごとに作って終わりに破棄し、同じ更新の中の tick だけ張り直す）。</summary>
     private async Task RefreshCoreAsync(CancellationToken token)
     {
         string[] driveNames;
@@ -547,7 +554,18 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             grace = _time.CreateTimer(RefreshRun.GraceCallback, run, UncGraceForTest, Timeout.InfiniteTimeSpan);
             for (int i = 0; i < uncPending.Count; i++)
             {
-                uncPending[i].Task.GetAwaiter().UnsafeOnCompleted(new UncWatcher(run, uncPending[i]).OnCompleted);
+                UncRead pending = uncPending[i];
+                pending.Target = run; // 登録より先に宛先を決める（完了が先に来ても今の更新へ届く）
+                if (!pending.Watched)
+                {
+                    pending.Watched = true;
+                    Interlocked.Increment(ref _uncWatchRegistrations);
+                    pending.Task.GetAwaiter().UnsafeOnCompleted(pending.OnCompleted);
+                }
+                else if (pending.Task.IsCompleted)
+                {
+                    run.Post(WakeKind.Unc, pending); // 前の更新の途中で完了していた分。登録は 1 回きりなので自分で届ける
+                }
             }
 
             ChannelReader<Wake> inbox = scratch.Inbox.Reader;
@@ -682,6 +700,8 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         }
         finally
         {
+            // まだ進行中の照会は次の更新へ持ち越す。この更新への通知は外す（完了しても終わった更新へは届けない）。
+            for (int i = 0; i < scratch.UncPending.Count; i++) scratch.UncPending[i].Target = null;
             tick?.Dispose();
             grace?.Dispose();
             cancelRegistration.Dispose();

@@ -531,6 +531,7 @@ public sealed class NvidiaGpuSensorsNvmlTests
         /// <summary>NVML のデバイス（添字）ごとの PCI バス番号。null なら識別子なし（未対応）。</summary>
         internal uint[]? PciBuses;
         internal Nvml.NvmlReturn PciStatus = Nvml.NvmlReturn.Success;
+        internal Exception? PciException;
         internal uint LimitMw = 100_000;
         internal Nvml.NvmlReturn ShutdownStatus = Nvml.NvmlReturn.Success;
         internal bool ShutdownThrows;
@@ -583,6 +584,7 @@ public sealed class NvidiaGpuSensorsNvmlTests
         {
             domain = 0;
             bus = 0;
+            if (PciException is not null) throw PciException;
             if (PciBuses is null) return Nvml.NvmlReturn.NotSupported;
             if (PciStatus != Nvml.NvmlReturn.Success) return PciStatus;
             bus = PciBuses[(int)device - 1];
@@ -676,14 +678,67 @@ public sealed class NvidiaGpuSensorsNvmlTests
         Assert.AreEqual(1, nvml.Shutdowns);
     }
 
-    /// <summary>NVML 側の PCI 情報が一部でも取れなければ識別子なしとして列挙順へ戻る。</summary>
+    /// <summary>PCI 情報の入口がない（NOT_SUPPORTED / FUNCTION_NOT_FOUND / 入口の欠落）ときは識別子なしとして、台数一致の列挙順へ戻る。
+    /// 必須の入口は揃っているので、NVML 全体を恒久的に未対応にはしない。</summary>
     [TestMethod]
-    public void PciInfoFailure_FallsBackToEnumerationOrder()
+    [DataRow(3)]
+    [DataRow(13)]
+    [DataRow(-1)]
+    public void PciEntryUnavailable_FallsBackToEnumerationOrder(int code)
+    {
+        var nvapi = new FakeSession { EnumCount = 2, BusIds = [0x01, 0x0A] };
+        var nvml = new FakeNvml { Count = 2, PciBuses = [0x0A, 0x01], UsageByHandle = h => (uint)h * 10_000 };
+        if (code < 0) nvml.PciException = new EntryPointNotFoundException();
+        else nvml.PciStatus = (Nvml.NvmlReturn)code;
+        using NvidiaGpuSensors sensors = Create(nvapi, nvml, new Clock());
+        Assert.IsTrue(sensors.NvmlReady);
+        Assert.AreEqual(10.0, sensors.Read()[0].PowerWatts!.Value, 1e-9);
+    }
+
+    /// <summary>入口がなくて台数も違うなら、従来どおり恒久的に未対応。</summary>
+    [TestMethod]
+    public void PciEntryMissing_WithCountMismatch_IsPermanent()
+    {
+        var nvapi = new FakeSession { EnumCount = 2, BusIds = [0x01, 0x0A] };
+        var nvml = new FakeNvml { Count = 3, PciException = new EntryPointNotFoundException() };
+        using NvidiaGpuSensors sensors = Create(nvapi, nvml, new Clock());
+        Assert.IsFalse(sensors.NvmlReady);
+        Assert.IsFalse(sensors.NvmlRetryPending);
+        Assert.AreEqual(1, nvml.Shutdowns);
+    }
+
+    /// <summary>PCI 情報の一時的な失敗（GPU_IS_LOST など）では列挙順で確定せず、B-24 の再初期化で照合し直す。
+    /// 台数が一致していても確定しない。参照は失敗のたびに返し、回復後は 1 つだけ持つ。</summary>
+    [TestMethod]
+    public async Task PciTransientFailure_RetriesAndThenPairsByBus()
     {
         var nvapi = new FakeSession { EnumCount = 2, BusIds = [0x01, 0x0A] };
         var nvml = new FakeNvml { Count = 2, PciBuses = [0x0A, 0x01], PciStatus = UnknownError, UsageByHandle = h => (uint)h * 10_000 };
+        var clock = new Clock();
+        NvidiaGpuSensors sensors = Create(nvapi, nvml, clock);
+        Assert.IsFalse(sensors.NvmlReady, "列挙順では確定しない。");
+        Assert.IsTrue(sensors.NvmlRetryPending);
+        Assert.AreEqual(nvml.Inits, nvml.Shutdowns);
+
+        nvml.PciStatus = Nvml.NvmlReturn.Success;
+        clock.Advance(NvidiaGpuSensors.NvmlRetryInitialSeconds);
+        sensors.Read();
+        await AwaitWorker(sensors);
+
+        Assert.IsTrue(sensors.NvmlReady);
+        Assert.AreEqual(20.0, sensors.Read()[0].PowerWatts!.Value, 1e-9, "バス 0x01 は NVML のハンドル 2。");
+        sensors.Dispose();
+        Assert.AreEqual(nvml.Inits, nvml.Shutdowns);
+    }
+
+    /// <summary>NVAPI の GPU 3 台目より台数の多い NVML で、一部だけ PCI 取得が一時失敗しても Unsupported にならず再試行になる。</summary>
+    [TestMethod]
+    public void PciTransientFailure_WithCountMismatch_IsTransientNotPermanent()
+    {
+        var nvapi = new FakeSession { EnumCount = 2, BusIds = [0x01, 0x0A] };
+        var nvml = new FakeNvml { Count = 3, PciBuses = [0x01, 0x0A, 0x20], PciStatus = UnknownError };
         using NvidiaGpuSensors sensors = Create(nvapi, nvml, new Clock());
-        Assert.AreEqual(10.0, sensors.Read()[0].PowerWatts!.Value, 1e-9);
+        Assert.IsTrue(sensors.NvmlRetryPending);
     }
 
     /// <summary>NVAPI の GPU に対応するバス番号の NVML デバイスがなければ、その GPU は電力なし（別の GPU の値を出さない）。
@@ -716,22 +771,52 @@ public sealed class NvidiaGpuSensorsNvmlTests
         Assert.AreEqual(1, nvml.Shutdowns);
     }
 
-    /// <summary>NVAPI のバス番号が重複する（ドメイン違いなど）ときは識別子として使わない。</summary>
+    /// <summary>NVAPI のバス番号が重複する（ドメイン違いなど）GPU は曖昧なので、列挙順に戻らず電力を出さない。
+    /// 重複していない GPU は照合できる。</summary>
     [TestMethod]
-    public void DuplicateNvApiBusIds_AreNotUsed()
+    public void DuplicateNvApiBusIds_AreAmbiguous_AndShowNoPower()
     {
-        var nvapi = new FakeSession { EnumCount = 2, BusIds = [0x01, 0x01] };
-        var nvml = new FakeNvml { Count = 2, PciBuses = [0x01, 0x01], UsageByHandle = h => (uint)h * 10_000 };
+        var nvapi = new FakeSession { EnumCount = 3, BusIds = [0x01, 0x01, 0x05] };
+        var nvml = new FakeNvml { Count = 3, PciBuses = [0x01, 0x01, 0x05], UsageByHandle = h => (uint)h * 10_000 };
         using NvidiaGpuSensors sensors = Create(nvapi, nvml, new Clock());
-        Assert.AreEqual(10.0, sensors.Read()[0].PowerWatts!.Value, 1e-9, "列挙順での対応付け。");
+        IReadOnlyList<NvidiaGpuReading> readings = sensors.Read();
+        Assert.IsNull(readings[0].PowerWatts);
+        Assert.IsNull(readings[1].PowerWatts);
+        Assert.AreEqual(30.0, readings[2].PowerWatts!.Value, 1e-9);
     }
 
-    /// <summary>GPU が 1 台ずつなら識別子を見ず、そのまま対応付ける（バス番号の解釈の違いで電力を失わない）。</summary>
+    /// <summary>NVML 側で同じバス番号が複数（NVAPI 側は 1 台）なら曖昧で、電力を出さない（列挙順の入れ替わりで別 GPU の値を出さない）。</summary>
     [TestMethod]
-    public void SingleGpuOnBothSides_PairsWithoutLookingAtTheIdentifiers()
+    public void AmbiguousOnNvmlSide_ShowsNoPower()
+    {
+        var nvapi = new FakeSession { EnumCount = 2, BusIds = [0x01, 0x0A] };
+        var nvml = new FakeNvml { Count = 3, PciBuses = [0x0A, 0x01, 0x01], UsageByHandle = h => (uint)h * 10_000 };
+        using NvidiaGpuSensors sensors = Create(nvapi, nvml, new Clock());
+        IReadOnlyList<NvidiaGpuReading> readings = sensors.Read();
+        Assert.IsNull(readings[0].PowerWatts);
+        Assert.AreEqual(10.0, readings[1].PowerWatts!.Value, 1e-9);
+    }
+
+    /// <summary>GPU が 1 台ずつでも、読めたバス番号が違えば対応付けない（別の GPU の電力を出さない）。</summary>
+    [TestMethod]
+    public void SingleGpuOnBothSides_WithDifferentBuses_IsNotPaired()
     {
         var nvapi = new FakeSession { EnumCount = 1, BusIds = [0x01] };
         var nvml = new FakeNvml { Count = 1, PciBuses = [0x99], UsageByHandle = h => 33_000 };
+        using NvidiaGpuSensors sensors = Create(nvapi, nvml, new Clock());
+        Assert.IsFalse(sensors.NvmlReady);
+        Assert.IsNull(sensors.Read()[0].PowerWatts);
+        Assert.AreEqual(nvml.Inits, nvml.Shutdowns);
+    }
+
+    /// <summary>1 台ずつでバス番号が一致すれば対応付ける。識別子が読めなければ、そのまま対応付ける。</summary>
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void SingleGpuOnBothSides_PairsWhenBusMatchesOrIsUnreadable(bool readable)
+    {
+        var nvapi = new FakeSession { EnumCount = 1, BusIds = readable ? [0x0A] : null };
+        var nvml = new FakeNvml { Count = 1, PciBuses = readable ? [0x0A] : null, UsageByHandle = h => 33_000 };
         using NvidiaGpuSensors sensors = Create(nvapi, nvml, new Clock());
         Assert.AreEqual(33.0, sensors.Read()[0].PowerWatts!.Value, 1e-9);
     }

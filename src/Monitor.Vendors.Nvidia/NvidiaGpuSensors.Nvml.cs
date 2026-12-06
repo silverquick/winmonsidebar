@@ -71,18 +71,26 @@ public sealed partial class NvidiaGpuSensors
                 }
             }
 
-            // 両方が 1 台のときは対応付けに迷いがないので、識別子を見ない。
-            if (nvApiBusIds is not null && !(nvApiGpuCount == 1 && nvmlCount == 1)
-                && PairByPciBus(api, nvApiBusIds, result, out nint[]? paired, out int matched))
+            // 識別子が読めるときは、台数にかかわらずバス番号で照合する（1 台ずつでもバス番号が違えば対応付けない）。
+            if (nvApiBusIds is not null)
             {
-                if (matched == 0)
+                switch (PairByPciBus(api, nvApiBusIds, result, out nint[]? paired, out int matched))
                 {
-                    return NvmlOutcome.Unsupported; // どの GPU とも一致しない: 対応付けを信頼できない
+                    case PciPairing.Transient:
+                        return NvmlOutcome.Transient; // PCI 情報の一時的な失敗: 列挙順で確定せず、B-24 の再初期化で照合し直す
+
+                    case PciPairing.Paired:
+                        if (matched == 0)
+                        {
+                            return NvmlOutcome.Unsupported; // どの GPU とも一致しない: 対応付けを信頼できない
+                        }
+
+                        handles = paired;
+                        initialized = false; // ownership handed to the caller
+                        return NvmlOutcome.Ready;
                 }
 
-                handles = paired;
-                initialized = false; // ownership handed to the caller
-                return NvmlOutcome.Ready;
+                // Unavailable: この NVML には PCI 情報を読む入口がない。台数が一致するときだけ列挙順に戻る。
             }
 
             if (nvmlCount != (uint)nvApiGpuCount)
@@ -111,26 +119,56 @@ public sealed partial class NvidiaGpuSensors
         }
     }
 
+    internal enum PciPairing { Paired, Unavailable, Transient }
+
     /// <summary>NVAPI の各 GPU の PCI バス番号と同じバス番号を持つ NVML のデバイスを探して、NVAPI の添字の順に並べる（B-32）。
     /// NVML の列挙順は NVAPI と対応しない（NVIDIA が明記している）ため、列挙順では別の GPU の電力を拾いうる。
-    /// 一致が 1 つに定まらない GPU（同じバス番号のデバイスが複数。ドメイン違い）と、一致しない GPU は 0（電力なし）にする。
-    /// NVML の全デバイスで PCI 情報が取れなかったとき（識別子なし）は false を返し、呼び出し側が従来の対応付けへ戻す。</summary>
-    internal static bool PairByPciBus(INvmlApi api, uint[] nvApiBusIds, nint[] nvmlHandles, out nint[]? paired, out int matched)
+    /// 一致が 1 つに定まらない GPU（NVAPI 側または NVML 側で同じバス番号が複数。ドメイン違い）と、一致しない GPU は 0（電力なし）にする。
+    /// NVAPI はドメインを返さないため、ドメイン違いで NVML 側の候補が 1 台に見える場合までは区別できない。
+    /// <see cref="PciPairing.Unavailable"/>: PCI 情報を読む入口がない（<c>NOT_SUPPORTED</c> / <c>FUNCTION_NOT_FOUND</c> / 入口の欠落）。
+    /// 呼び出し側が従来の台数一致の対応付けへ戻す。<see cref="PciPairing.Transient"/>: それ以外の失敗（<c>GPU_IS_LOST</c>・<c>UNKNOWN</c> など）。
+    /// 列挙順では確定せず、B-24 の再初期化で照合し直す。</summary>
+    internal static PciPairing PairByPciBus(INvmlApi api, uint[] nvApiBusIds, nint[] nvmlHandles, out nint[]? paired, out int matched)
     {
         paired = null;
         matched = 0;
         var buses = new uint[nvmlHandles.Length];
         for (int j = 0; j < nvmlHandles.Length; j++)
         {
-            if (api.GetPciBus(nvmlHandles[j], out _, out buses[j]) != Nvml.NvmlReturn.Success)
+            Nvml.NvmlReturn status;
+            try
             {
-                return false;
+                status = api.GetPciBus(nvmlHandles[j], out _, out buses[j]);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return PciPairing.Unavailable; // 必須の入口は揃っていても、PCI 情報の入口だけ無い nvml.dll
+            }
+
+            if (status == Nvml.NvmlReturn.NotSupported || status == Nvml.NvmlReturn.FunctionNotFound)
+            {
+                return PciPairing.Unavailable;
+            }
+
+            if (status != Nvml.NvmlReturn.Success)
+            {
+                return PciPairing.Transient;
             }
         }
 
         var result = new nint[nvApiBusIds.Length];
         for (int i = 0; i < nvApiBusIds.Length; i++)
         {
+            bool uniqueOnNvApi = true;
+            for (int k = 0; k < nvApiBusIds.Length; k++)
+            {
+                if (k != i && nvApiBusIds[k] == nvApiBusIds[i])
+                {
+                    uniqueOnNvApi = false;
+                    break;
+                }
+            }
+
             int found = -1;
             int hits = 0;
             for (int j = 0; j < buses.Length; j++)
@@ -142,7 +180,7 @@ public sealed partial class NvidiaGpuSensors
                 }
             }
 
-            if (hits == 1)
+            if (uniqueOnNvApi && hits == 1)
             {
                 result[i] = nvmlHandles[found];
                 matched++;
@@ -150,10 +188,11 @@ public sealed partial class NvidiaGpuSensors
         }
 
         paired = result;
-        return true;
+        return PciPairing.Paired;
     }
 
-    /// <summary>NVAPI の各 GPU の PCI バス番号を読む。1 台でも取れない、または重複があるときは null（NVML との照合には使えない）。</summary>
+    /// <summary>NVAPI の各 GPU の PCI バス番号を読む。1 台でも取れないときは null（識別子なし。台数一致の対応付けへ戻る）。
+    /// 重複は読めた情報として返し、照合側で曖昧な GPU の電力を出さない。</summary>
     private static uint[]? ReadBusIds(INvApiSession session, NvApi.NvPhysicalGpuHandle[] handles)
     {
         try
@@ -164,11 +203,6 @@ public sealed partial class NvidiaGpuSensors
                 if (!session.TryGetBusId(i, handles[i], out ids[i]))
                 {
                     return null;
-                }
-
-                for (int k = 0; k < i; k++)
-                {
-                    if (ids[k] == ids[i]) return null;
                 }
             }
 

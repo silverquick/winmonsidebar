@@ -61,7 +61,7 @@ public sealed partial class NvidiaGpuSensors : IDisposable
 
     /// <summary>NVML のデバイスハンドル（NVAPI の GPU の添字ごと。0 は対応する NVML のデバイスなし）。
     /// NVML と NVAPI はデバイスの列挙順が独立なので、PCI のバス番号で対応付ける（B-32、<see cref="PairByPciBus"/>）。
-    /// 識別子が取れないときだけ、両方のデバイス数が一致する場合に列挙順で対応付ける（不一致は恒久的に NVML 未使用）。
+    /// PCI 情報の入口がない・NVAPI 側の番号が取れないときだけ、両方のデバイス数が一致する場合に列挙順で対応付ける（不一致は恒久的に NVML 未使用）。
     /// 初期化に成功して参照を 1 つ持っている間だけ非 null。バックグラウンドの再初期化が公開する。</summary>
     private volatile NvmlState? _nvml;
 
@@ -70,7 +70,7 @@ public sealed partial class NvidiaGpuSensors : IDisposable
         public readonly nint[] Handles = handles;
     }
 
-    /// <summary>NVAPI 側の PCI バス番号（GPU の添字ごと）。全 GPU で取れて重複がないときだけ非 null。起動時に 1 回だけ読み、
+    /// <summary>NVAPI 側の PCI バス番号（GPU の添字ごと）。全 GPU で取れたときだけ非 null（重複は照合側で曖昧として扱う）。起動時に 1 回だけ読み、
     /// NVML の再初期化（B-24）でも同じ値で対応付け直す。</summary>
     private readonly uint[]? _busIds;
 

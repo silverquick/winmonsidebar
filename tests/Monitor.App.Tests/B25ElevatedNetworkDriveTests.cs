@@ -689,6 +689,33 @@ public sealed class B25ElevatedNetworkDriveTests
         Assert.IsTrue(p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:").IsReady);
     }
 
+    /// <summary>不通の UNC の照会が何回の更新をまたいでも、完了通知は照会 1 本につき 1 回だけ登録し、
+    /// 完了後の更新で取り込まれる（B-33 のレビュー指摘: 通知が更新のたびに積み上がる）。</summary>
+    [TestMethod]
+    public async Task StalledUncRead_RegistersOneCompletionNotification_AcrossRefreshes()
+    {
+        var time = new ManualTimeProvider();
+        using var release = new ManualResetEventSlim();
+        using var p = new VolumeProvider(null, true, time)
+        {
+            ReadDriveNamesForTest = () => ["C:\\"],
+            ReadPersistentMappingsForTest = () => [("Z", Unc)],
+            ReadUncVolumeForTest = (l, path) => { release.Wait(SafetyBound); return UncReady(l, path); },
+        };
+        p.ReadVolumeForTest = n => new(Ready(n.TrimEnd((char)92), VolumeKind.Fixed), false);
+
+        var rounds = new Rounds(p, time);
+        for (int i = 0; i < 6; i++) await rounds.RunAsync(uncBlocked: true);
+        Assert.AreEqual(1, p.UncWatchRegistrationsForTest, "同じ照会に更新ごとの通知を足さない。");
+        Assert.IsFalse(p.Sample(TimeSpan.Zero).Any(v => v.DriveLetter == "Z:"));
+
+        release.Set();
+        await rounds.RunAsync(uncBlocked: false);
+        await rounds.RunAsync(uncBlocked: false);
+        Assert.IsTrue(p.Sample(TimeSpan.Zero).Single(v => v.DriveLetter == "Z:").IsReady);
+        Assert.IsFalse(p.LastSampleFailed);
+    }
+
     /// <summary>手動で進める TimeProvider（Task.Delay のタイマーを含む）。</summary>
     private sealed class ManualTimeProvider : TimeProvider
     {
