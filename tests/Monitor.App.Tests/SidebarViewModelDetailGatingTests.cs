@@ -101,6 +101,9 @@ public sealed class SidebarViewModelDetailGatingTests
             foreach (var property in section.GetType().GetProperties())
             {
                 string name = section.GetType().Name + "." + property.Name;
+                // 温度欄の説明（B-19。センサー ホストの状態で変わる）は値ではないので「—」にしない。
+                if (name == nameof(ThermalSectionViewModel) + "." + nameof(ThermalSectionViewModel.ElevationHint))
+                    continue;
                 if (property.PropertyType == typeof(string))
                     Assert.AreEqual("—", property.GetValue(section), name);
                 if (property.PropertyType == typeof(AlertLevel))

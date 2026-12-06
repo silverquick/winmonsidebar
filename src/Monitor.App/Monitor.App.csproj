@@ -7,6 +7,8 @@
     <UseWindowsForms>false</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- B-19: sensor-host の引数のときに WPF に触れずセンサー ホストへ分岐するため、生成される App.Main ではなく Program.Main を使う。 -->
+    <StartupObject>Monitor.App.Program</StartupObject>
   </PropertyGroup>
 
   <ItemGroup>

@@ -201,6 +201,11 @@
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="Root" Property="Background" Value="#14FFFFFF" />
                         </Trigger>
+                        <!-- 押せないとき（センサー ホストの起動中・接続済み・バージョン不一致。B-19）は文字を薄い色にする。 -->
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="{StaticResource SidebarSubTextBrush}" />
+                            <Setter Property="Cursor" Value="Arrow" />
+                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>

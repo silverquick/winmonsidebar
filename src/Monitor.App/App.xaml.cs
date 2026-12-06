@@ -1,13 +1,15 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 using Monitor.App.Diagnostics;
+using Monitor.App.SensorHost;
 using Monitor.App.Settings;
 using Monitor.App.Views;
 using Monitor.Core;
+using Monitor.Core.Abstractions;
 using Monitor.Core.Models;
+using Monitor.Core.SensorHost;
 using Monitor.Optional.Lhm;
 using Monitor.Vendors.Nvidia;
 using Monitor.Windows.Providers;
@@ -35,6 +37,7 @@ public partial class App : Application
 
     private SingleInstanceGuard? _singleInstance;
     private MetricsHub? _hub;
+    private RemoteThermalProvider? _sensorHost;
     private SidebarWindow? _window;
     private bool _startupCompleted;
     private Task? _hubDisposeTask;   // UI スレッドだけが触る
@@ -100,7 +103,31 @@ public partial class App : Application
                 }
             },
         };
-        var thermalProvider = new LhmThermalProvider(settings.SensorAliases, settings.HiddenSensors);
+        // 温度（B-19）。通常の権限で起動したら、温度だけを昇格したセンサー ホストから受け取る（温度欄のボタンで起動する。決定事項 2）。
+        // アプリ全体が昇格して起動されたとき（エクスプローラーの「管理者として実行」など）は、今までどおり同じプロセスの中で LHM を使う（決定事項 5 の (i)）。
+        IThermalProvider thermalProvider;
+        if (isElevated)
+        {
+            thermalProvider = new LhmThermalProvider(settings.SensorAliases, settings.HiddenSensors);
+        }
+        else
+        {
+            _sensorHost = new RemoteThermalProvider(
+                new ElevatedSensorHostLauncher(),
+                settings.SensorAliases,
+                settings.HiddenSensors,
+                static message => AppLog.Write(message),
+                new RemoteThermalProvider.Options
+                {
+                    // 接続のたびに、最初に届いた値を起動時と同じ形式で残す。
+                    FirstSampleReceived = static (snapshot, pawnIo) =>
+                        ThermalLogFormatter.Write(static m => AppLog.Write(m), "sensor-host: thermal", snapshot, sampled: true, pawnIo),
+                });
+            thermalProvider = _sensorHost;
+        }
+
+        AppLog.Write($"startup: thermal={(isElevated ? "in-process" : "sensor-host")}");
+        IThermalProviderStatus? thermalStatus = thermalProvider as IThermalProviderStatus;
         _hub = new MetricsHub(
             options,
             new CpuProvider(),
@@ -113,8 +140,7 @@ public partial class App : Application
             new VolumeProvider(static message => AppLog.Write(message)));
 
         // 温度・ファンは権限とハードウェアに強く依存し、取れないときの原因が画面からは分からない。
-        // 「管理者で起動したのに温度が出ない」ときに、権限・プロバイダ・センサーのどこで
-        // 止まっているのかをログだけで切り分けられるよう、最初の取得結果を 1 度だけ記録する。
+        // 最初の取得結果を 1 度だけ記録する（非昇格では、センサー ホストを起動する前の「未接続」が記録される）。
         // Thermal レーンの初回サンプリング前の初期値を記録しないよう、判定は ThermalStartupLogGate に任せる。
         var thermalLogGate = new ThermalStartupLogGate();
         _hub.SnapshotAvailable += snapshot =>
@@ -125,38 +151,14 @@ public partial class App : Application
                 return;
             }
 
-            AppLog.Write(
-                $"thermal: sampled={sampled} available={t.IsAvailable} elevated={t.IsElevated} pawnio={thermalProvider.PawnIoStatus} source={t.Source} " +
-                $"cpuPackage={Fmt(t.CpuPackageTemperatureC)} cpuCores={t.CpuCoreTemperatures.Count} " +
-                $"cpuPower={Fmt(t.CpuPackagePowerWatts)} motherboard={Fmt(t.MotherboardTemperatureC)} " +
-                $"vrm={Fmt(t.VrmTemperatureC)} fans={t.Fans.Count} " +
-                $"otherTemps={t.OtherTemperatures.Count} storageTemps={t.StorageTemperatures.Count}");
-
-            // センサー名はマザーボードごとに違い、VRM がどの名前で出てくるかは実機を見ないと分からない。
-            // 振り分け（VrmTemperatureC か OtherTemperatures か）を調整できるよう名前も残す。
-            if (t.IsAvailable)
-            {
-                AppLog.Write("thermal: cores    = " + Names(t.CpuCoreTemperatures));
-                AppLog.Write("thermal: others   = " + Names(t.OtherTemperatures));
-                AppLog.Write("thermal: fans     = " + Names(t.Fans));
-                AppLog.Write("thermal: storage  = " + Names(t.StorageTemperatures));
-            }
-
-            static string Fmt(double? v) =>
-                v?.ToString("F1", CultureInfo.InvariantCulture) ?? "null";
-
-            static string Names(IReadOnlyList<SensorReading> readings) =>
-                readings.Count == 0
-                    ? "(なし)"
-                    : string.Join(", ", readings.Select(r =>
-                        string.Create(CultureInfo.InvariantCulture, $"{r.Name}={r.Value:F1}")));
+            ThermalLogFormatter.Write(static m => AppLog.Write(m), "thermal", t, sampled, thermalStatus?.PawnIoStatus ?? "n/a");
         };
 
         _hub.Start();
 
         try
         {
-            _window = new SidebarWindow(_hub, settings, isElevated);
+            _window = new SidebarWindow(_hub, settings, isElevated, _sensorHost);
             _window.Show();
             _startupCompleted = true;
             AppLog.Write("startup: window shown");
@@ -314,6 +316,16 @@ public partial class App : Application
         catch
         {
             // 保存失敗でプロセス終了を妨げない（FlushPendingSaves 自体も例外を投げない想定）。
+        }
+
+        // センサー ホストへ Shutdown を送ってパイプを閉じる（Hub の破棄でも閉じる。2 回目は何もしない）。ホストの終了は待たない。
+        try
+        {
+            _sensorHost?.Dispose();
+        }
+        catch
+        {
+            // 終了処理中の例外でプロセス終了を妨げない。
         }
 
         _singleInstance?.Dispose();

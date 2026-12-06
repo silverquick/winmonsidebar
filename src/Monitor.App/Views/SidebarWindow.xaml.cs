@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using Monitor.App.Diagnostics;
+using Monitor.App.SensorHost;
 using Monitor.App.Settings;
 using Monitor.App.Shell;
 using Monitor.App.ViewModels;
@@ -18,15 +19,19 @@ public partial class SidebarWindow : AppBarWindow
     private readonly SidebarViewModel _viewModel;
     private readonly AppSettings _settings;
     private readonly bool _isElevated;
+    private readonly RemoteThermalProvider? _sensorHost;
 
     /// <param name="isElevated">管理者として昇格して動いているか。昇格しているときは「管理者で再起動」を出さない。</param>
-    public SidebarWindow(MetricsHub hub, AppSettings settings, bool isElevated)
+    /// <param name="sensorHost">温度を受け取るセンサー ホスト（B-19）。非昇格のときだけ渡す。null なら「管理者で温度を取得」を出さない。</param>
+    internal SidebarWindow(MetricsHub hub, AppSettings settings, bool isElevated, RemoteThermalProvider? sensorHost)
     {
         InitializeComponent();
 
         _settings = settings;
         _isElevated = isElevated;
-        ApplyRestartAsAdminAvailability(isElevated, RestartAsAdminMenuItem, RestartAsAdminButton);
+        _sensorHost = sensorHost;
+        ApplyRestartAsAdminAvailability(isElevated, RestartAsAdminMenuItem);
+        ApplySensorHostButtonAvailability(sensorHost is not null, StartSensorHostButton);
 
         // 端と幅は設定から復元する。不正な値（Top / Bottom・340 未満・選択肢にない幅）は丸める。
         settings.Edge = AppSettings.NormalizeEdge(settings.Edge);
@@ -36,6 +41,51 @@ public partial class SidebarWindow : AppBarWindow
 
         _viewModel = new SidebarViewModel(hub, Dispatcher, settings);
         DataContext = _viewModel;
+
+        if (sensorHost is not null)
+        {
+            _viewModel.Thermal.ApplySensorHostState(sensorHost.State);
+            sensorHost.StateChanged += OnSensorHostStateChanged;
+        }
+    }
+
+    /// <summary>センサー ホストの状態の変化（どのスレッドからも来る）を UI スレッドへ移して温度欄へ反映する。</summary>
+    private void OnSensorHostStateChanged()
+    {
+        try
+        {
+            if (Dispatcher.HasShutdownStarted)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_sensorHost is { } host)
+                {
+                    _viewModel.Thermal.ApplySensorHostState(host.State);
+                }
+            });
+        }
+        catch
+        {
+            // 終了中の Dispatcher への送信の失敗は無視する。
+        }
+    }
+
+    private void OnStartSensorHostButtonClick(object sender, RoutedEventArgs e)
+    {
+        AppLog.Write($"menu: 「管理者で温度を取得」を押した state={_sensorHost?.State}");
+        _sensorHost?.TryStart();
+    }
+
+    /// <summary>「管理者で温度を取得」は、センサー ホストを使うとき（非昇格で起動したとき）だけ出す。押せるかは温度欄の状態で決める（バインド）。</summary>
+    internal static void ApplySensorHostButtonAvailability(bool hasSensorHost, UIElement? button)
+    {
+        if (button is not null)
+        {
+            button.Visibility = hasSensorHost ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 
     private void OnTopmostMenuItemClick(object sender, RoutedEventArgs e)
@@ -51,7 +101,7 @@ public partial class SidebarWindow : AppBarWindow
     }
 
     /// <summary>
-    /// 昇格しているときは「管理者で再起動」の入口（右クリックメニューと温度欄のボタン）を隠して押せなくする。
+    /// 昇格しているときは「管理者で再起動」の入口（右クリックメニュー）を隠して押せなくする。
     /// 昇格した状態で選ぶと UAC を出さずに新しいプロセスを起動し、旧プロセスの終了が新プロセスのミューテックス待ち（15 秒）を
     /// 超えると新旧どちらも消えるため、そもそも選べないようにする。
     /// </summary>
@@ -131,11 +181,6 @@ public partial class SidebarWindow : AppBarWindow
         RestartAsAdmin("menu");
     }
 
-    private void OnRestartAsAdminButtonClick(object sender, RoutedEventArgs e)
-    {
-        RestartAsAdmin("button");
-    }
-
     /// <summary>
     /// 自身を管理者権限で起動し直し、現在のインスタンスを終了する。<see cref="AppBarWindow.OnClosed"/>
     /// 経由で AppBar の解除処理が走ってから終了するよう、<see cref="App.RequestShutdown"/>（最後に Shutdown() を呼ぶ）を使う（プロセスを直接殺さない）。
@@ -190,6 +235,11 @@ public partial class SidebarWindow : AppBarWindow
         // Shutdown を呼ぶ経路（メニューなど）が先に記録されていなければ、最後のウィンドウが閉じたことによる終了になる
         // （ShutdownMode.OnLastWindowClose）。記録済みなら上書きしない。
         ShutdownTrace.Current.TrySetReason(ShutdownReason.LastWindowClosed);
+        if (_sensorHost is not null)
+        {
+            _sensorHost.StateChanged -= OnSensorHostStateChanged;
+        }
+
         _viewModel.Dispose();
         base.OnClosed(e);
     }

@@ -171,52 +171,59 @@ public sealed class B30ShutdownTraceTests
     }
 
     [STATestMethod]
-    public void 昇格しているときは管理者で再起動のメニューとボタンを隠して押せなくする()
+    public void 昇格しているときは管理者で再起動のメニューを隠して押せなくする()
     {
         var menuItem = new MenuItem { Header = "管理者で再起動" };
-        var button = new Button { Content = "管理者で再起動" };
 
-        SidebarWindow.ApplyRestartAsAdminAvailability(isElevated: true, menuItem, button);
+        SidebarWindow.ApplyRestartAsAdminAvailability(isElevated: true, menuItem);
 
         Assert.AreEqual(Visibility.Collapsed, menuItem.Visibility);
         Assert.IsFalse(menuItem.IsEnabled);
-        Assert.AreEqual(Visibility.Collapsed, button.Visibility);
-        Assert.IsFalse(button.IsEnabled);
     }
 
     [STATestMethod]
-    public void 昇格していないときは管理者で再起動のメニューとボタンを出す()
+    public void 昇格していないときは管理者で再起動のメニューを出す()
     {
         var menuItem = new MenuItem { Header = "管理者で再起動", Visibility = Visibility.Collapsed, IsEnabled = false };
-        var button = new Button { Content = "管理者で再起動" };
 
-        SidebarWindow.ApplyRestartAsAdminAvailability(isElevated: false, menuItem, button, null);
+        SidebarWindow.ApplyRestartAsAdminAvailability(isElevated: false, menuItem, null);
 
         Assert.AreEqual(Visibility.Visible, menuItem.Visibility);
         Assert.IsTrue(menuItem.IsEnabled);
+    }
+
+    /// <summary>B-19: 温度欄のボタンは「管理者で温度を取得」（センサー ホストの起動）。センサー ホストを使うとき（非昇格）だけ出し、
+    /// 押せるかはバインド（<c>Thermal.CanStartSensorHost</c>）に任せる（IsEnabled のローカル値でバインドを壊さない）。</summary>
+    [STATestMethod]
+    public void 管理者で温度を取得のボタンはセンサーホストを使うときだけ出す()
+    {
+        var button = new Button { Content = "管理者で温度を取得" };
+        SidebarWindow.ApplySensorHostButtonAvailability(hasSensorHost: false, button);
+        Assert.AreEqual(Visibility.Collapsed, button.Visibility);
+        SidebarWindow.ApplySensorHostButtonAvailability(hasSensorHost: true, button);
         Assert.AreEqual(Visibility.Visible, button.Visibility);
-        Assert.IsTrue(button.IsEnabled);
+        Assert.IsFalse(button.ReadLocalValue(UIElement.IsEnabledProperty) is bool, "IsEnabled のローカル値を設定しない");
     }
 
     [TestMethod]
-    public void 管理者で再起動の入口はすべて名前付きでSidebarWindowから操作できる()
+    public void 管理者で再起動と管理者で温度を取得の入口はすべて名前付きでSidebarWindowから操作できる()
     {
         XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
         var document = XDocument.Load(Path.Combine(AppContext.BaseDirectory, "TestData", "SidebarWindow.xaml"));
 
-        // 右クリックメニュー（Header）と温度欄のボタン（Content）。新しい入口を足したら、ここと SidebarWindow の呼び出しを揃える。
-        var entryNames = document.Descendants()
+        // 右クリックメニューの「管理者で再起動」。新しい入口を足したら、ここと SidebarWindow の呼び出しを揃える。
+        var restartEntries = document.Descendants()
             .Where(e => (string?)e.Attribute("Header") == "管理者で再起動" || (string?)e.Attribute("Content") == "管理者で再起動")
             .Select(e => (e.Name.LocalName, Name: (string?)e.Attribute(xaml + "Name")))
-            .OrderBy(e => e.Name)
             .ToArray();
+        CollectionAssert.AreEqual(new[] { ("MenuItem", (string?)"RestartAsAdminMenuItem") }, restartEntries);
 
-        CollectionAssert.AreEqual(
-            new[] { ("Button", (string?)"RestartAsAdminButton"), ("MenuItem", (string?)"RestartAsAdminMenuItem") },
-            entryNames);
+        // 温度欄のボタン（B-19）。押せるかはバインドで決める。
+        XElement button = document.Descendants().Single(e => (string?)e.Attribute("Content") == "管理者で温度を取得");
+        Assert.AreEqual("StartSensorHostButton", (string?)button.Attribute(xaml + "Name"));
+        Assert.AreEqual("{Binding Thermal.CanStartSensorHost}", (string?)button.Attribute("IsEnabled"));
 
-        // x:Name から生成されるフィールドを、コンストラクタで ApplyRestartAsAdminAvailability に渡している。
-        foreach (string field in new[] { "RestartAsAdminMenuItem", "RestartAsAdminButton" })
+        foreach (string field in new[] { "RestartAsAdminMenuItem", "StartSensorHostButton" })
         {
             Assert.IsNotNull(
                 typeof(SidebarWindow).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),

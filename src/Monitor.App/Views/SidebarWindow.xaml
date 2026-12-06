@@ -497,9 +497,11 @@
 
                     <!-- 管理者権限が無い場合 -->
                     <StackPanel Visibility="{Binding Thermal.IsElevated, Converter={StaticResource InverseBoolToVisibilityConverter}}">
-                        <TextBlock Text="CPU・マザボ温度とファン RPM には管理者権限が必要"
+                        <!-- 説明はセンサー ホストの状態で切り替える（B-19）。どの文言も 1 行に収まる長さにし、行を増やさない。 -->
+                        <TextBlock Text="{Binding Thermal.ElevationHint}"
                                    Style="{StaticResource ElevationHintStyle}" />
-                        <Button x:Name="RestartAsAdminButton" Content="管理者で再起動" Style="{StaticResource ElevationButtonStyle}" Click="OnRestartAsAdminButtonClick" />
+                        <Button x:Name="StartSensorHostButton" Content="管理者で温度を取得" Style="{StaticResource ElevationButtonStyle}"
+                                IsEnabled="{Binding Thermal.CanStartSensorHost}" Click="OnStartSensorHostButtonClick" />
                     </StackPanel>
 
                     <!-- 管理者権限がある場合 -->
