@@ -236,7 +236,7 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
                 Devices = _deviceBuffer.ToArray(),
                 TotalReadBytesPerSec = totalRead,
                 TotalWriteBytesPerSec = totalWrite,
-                BusyPercent = ClampPercent(totalBusy),
+                BusyPercent = Percent.Clamp(totalBusy),
             };
         }
         catch
@@ -351,7 +351,7 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
             }
 
             double usedPercent = volume.TotalBytes > 0
-                ? ClampPercent(100.0 * (volume.TotalBytes - volume.FreeBytes) / volume.TotalBytes)
+                ? Percent.Clamp(Percent.Max * (volume.TotalBytes - volume.FreeBytes) / volume.TotalBytes)
                 : 0.0;
 
             list.Add(new LogicalVolumeSnapshot
@@ -466,14 +466,14 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
             }
             if (item.InstanceName.Equals(TotalInstanceName, StringComparison.OrdinalIgnoreCase))
             {
-                totalBusy = ClampPercent(item.Value);
+                totalBusy = Percent.Clamp(item.Value);
                 busyTotalOk = true;
             }
             else if (TryParseDriveNumber(item.InstanceName, out int driveNumber))
             {
                 busyDeviceOk = true;
                 ref DiskRateAccumulator acc = ref CollectionsMarshal.GetValueRefOrAddDefault(accumulators, driveNumber, out _);
-                acc.Busy = ClampPercent(item.Value);
+                acc.Busy = Percent.Clamp(item.Value);
                 acc.HasBusy = true;
             }
         }
@@ -503,7 +503,6 @@ public sealed class DiskProvider : IMetricProvider<DiskSnapshot>
         return int.TryParse(numberToken, NumberStyles.None, CultureInfo.InvariantCulture, out driveNumber);
     }
 
-    private static double ClampPercent(double value) => Math.Clamp(value, 0.0, 100.0);
 
     private struct DiskRateAccumulator
     {

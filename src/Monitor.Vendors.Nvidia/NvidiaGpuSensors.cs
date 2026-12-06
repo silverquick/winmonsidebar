@@ -357,6 +357,28 @@ public sealed class NvidiaGpuSensors : IDisposable
 
     internal enum NvmlOutcome { Ready, Unsupported, Transient }
 
+    // ---- 値の妥当性の範囲と単位換算（ドライバーの異常値を表示に出さないための上限）----
+
+    /// <summary>ファンの回転数として妥当な上限（RPM）。超える値は読み取り異常として捨てる。</summary>
+    private const int MaxPlausibleFanRpm = 20000;
+
+    /// <summary>ファンの回転率の上限（%）。</summary>
+    private const int MaxFanPercent = 100;
+
+    /// <summary>温度として妥当な範囲の開区間（℃）。範囲外（0 以下・150 以上）はセンサー無効値として捨てる。</summary>
+    private const double MinPlausibleCelsius = 0.0;
+    private const double MaxPlausibleCelsius = 150.0;
+
+    /// <summary>NVAPI の温度は 8.8 固定小数点（生の値 / 256 = ℃）。</summary>
+    private const double TemperatureFixedPointScale = 256.0;
+
+    /// <summary>NVML の電力はミリワット、NVAPI のクロックは kHz。</summary>
+    private const double MilliwattsPerWatt = 1000.0;
+    private const double KilohertzPerMegahertz = 1000.0;
+
+    /// <summary>NVAPI のドライバーバージョンは "581.29" を 58129 と符号化する（下 2 桁が小数部）。</summary>
+    private const uint DriverVersionMinorDivisor = 100;
+
     /// <summary>nvml.dll / 機能が無いことを示すステータス（恒久）。NVML_ERROR_DRIVER_NOT_LOADED (9) は
     /// 含めない: NVIDIA の定義（NVML Initialization and Cleanup / nvmlReturn_t）は「NVIDIA ドライバーが
     /// 動作していない」状態であり、ドライバーの再ロード後に回復しうるため、一時的な失敗として再試行する。
@@ -724,8 +746,8 @@ public sealed class NvidiaGpuSensors : IDisposable
             }
 
             // NVAPI encodes e.g. "581.29" as 58129.
-            uint major = rawVersion / 100;
-            uint minor = rawVersion % 100;
+            uint major = rawVersion / DriverVersionMinorDivisor;
+            uint minor = rawVersion % DriverVersionMinorDivisor;
             return string.Create(CultureInfo.InvariantCulture, $"{major}.{minor:00}");
         }
         catch
@@ -839,12 +861,11 @@ public sealed class NvidiaGpuSensors : IDisposable
             return null;
         }
 
-        // Values are 8.8 fixed-point (raw / 256 = degrees C).
-        return SanitizeTemperature(temperatures[index] / 256.0);
+        return SanitizeTemperature(temperatures[index] / TemperatureFixedPointScale);
     }
 
     private static double? SanitizeTemperature(double celsius)
-        => celsius is > 0.0 and < 150.0 ? celsius : null;
+        => celsius is > MinPlausibleCelsius and < MaxPlausibleCelsius ? celsius : null;
 
     private static (double? Percent, int? Rpm) TryGetFan(NvApi.NvPhysicalGpuHandle handle)
     {
@@ -865,8 +886,8 @@ public sealed class NvidiaGpuSensors : IDisposable
                     && status.Count > 0 && status.Items is { Length: > 0 })
                 {
                     NvApi.NvFanCoolersStatusItem first = status.Items[0];
-                    rpm = first.CurrentRpm <= 20000 ? (int)first.CurrentRpm : null;
-                    percent = first.CurrentLevel <= 100 ? first.CurrentLevel : null;
+                    rpm = first.CurrentRpm <= MaxPlausibleFanRpm ? (int)first.CurrentRpm : null;
+                    percent = first.CurrentLevel <= MaxFanPercent ? first.CurrentLevel : null;
                 }
             }
             catch
@@ -879,7 +900,7 @@ public sealed class NvidiaGpuSensors : IDisposable
         {
             try
             {
-                if (NvApi.GpuGetTachReading(handle, out int valueRpm) == NvApi.NvStatus.Ok && valueRpm is >= 0 and <= 20000)
+                if (NvApi.GpuGetTachReading(handle, out int valueRpm) == NvApi.NvStatus.Ok && valueRpm is >= 0 and <= MaxPlausibleFanRpm)
                 {
                     rpm = valueRpm;
                 }
@@ -904,7 +925,7 @@ public sealed class NvidiaGpuSensors : IDisposable
                     && settings.Count > 0 && settings.Cooler is { Length: > 0 })
                 {
                     int level = settings.Cooler[0].CurrentLevel;
-                    percent = level is >= 0 and <= 100 ? level : null;
+                    percent = level is >= 0 and <= MaxFanPercent ? level : null;
                 }
             }
             catch
@@ -948,13 +969,13 @@ public sealed class NvidiaGpuSensors : IDisposable
             double? watts = null;
             if (_nvmlApi.GetPowerUsage(device, out uint usageMw) == Native.Nvml.NvmlReturn.Success)
             {
-                watts = usageMw / 1000.0;
+                watts = usageMw / MilliwattsPerWatt;
             }
 
             double? limitWatts = null;
             if (_nvmlApi.GetPowerManagementLimit(device, out uint limitMw) == Native.Nvml.NvmlReturn.Success)
             {
-                limitWatts = limitMw / 1000.0;
+                limitWatts = limitMw / MilliwattsPerWatt;
             }
 
             return (watts, limitWatts);
@@ -1013,7 +1034,7 @@ public sealed class NvidiaGpuSensors : IDisposable
             return null;
         }
 
-        double mhz = clocks[index].Frequency / 1000.0;
+        double mhz = clocks[index].Frequency / KilohertzPerMegahertz;
         return mhz > 0.0 ? mhz : null;
     }
 

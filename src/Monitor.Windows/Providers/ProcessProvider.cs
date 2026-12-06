@@ -14,6 +14,9 @@ namespace Monitor.Windows.Providers;
 /// </summary>
 public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, IProcessAlertCandidateSource
 {
+    /// <summary>プロセスの CPU 時間・生成時刻の単位（100ns）が 1 秒あたりに何刻みか。</summary>
+    private const double HundredNsTicksPerSecond = 10_000_000.0;
+
     private readonly int _topProcessCount;
 
     /// <summary>
@@ -360,9 +363,9 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, 
             if (cpuTime100ns is ulong cpuNow && elapsedSeconds > 0)
             {
                 ulong cpuDiff = cpuNow >= prev.CpuTime100ns ? cpuNow - prev.CpuTime100ns : 0;
-                double denom = elapsedSeconds * processorCount * 10_000_000.0;
-                double cpuPercent = denom > 0 ? cpuDiff / denom * 100.0 : 0.0;
-                return Math.Clamp(cpuPercent, 0.0, 100.0);
+                double denom = elapsedSeconds * processorCount * HundredNsTicksPerSecond;
+                double cpuPercent = denom > 0 ? cpuDiff / denom * Percent.Max : 0.0;
+                return Percent.Clamp(cpuPercent);
             }
         }
 

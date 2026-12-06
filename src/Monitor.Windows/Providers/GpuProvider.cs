@@ -14,6 +14,11 @@ namespace Monitor.Windows.Providers;
 /// </summary>
 public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationRetryProvider
 {
+    // PDH のカウンター追加の結果のうち、「そのオブジェクト / カウンターが存在しない」ことを示す明示的なステータス
+    // （PDH_CSTATUS_NO_OBJECT / PDH_CSTATUS_NO_COUNTER）。これだけを恒久的な未対応として扱う。
+    private const uint PdhCStatusNoObject = 0xC0000BB8;
+    private const uint PdhCStatusNoCounter = 0xC0000BB9;
+
     private readonly Func<GpuVendorSensorsResult>? _vendorSensorsFactory;
     private readonly Action<string>? _log;
 
@@ -177,7 +182,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
                 _query.Dispose();
                 _query = null;
                 // Only explicit missing object/counter statuses mean permanent unsupported.
-                bool unsupported = engineStatus is 0xC0000BB8 or 0xC0000BB9;
+                bool unsupported = engineStatus is PdhCStatusNoObject or PdhCStatusNoCounter;
                 IsAvailable = !unsupported;
                 return unsupported ? InitializationResult.Unsupported : InitializationResult.Retry;
             }
@@ -493,7 +498,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
 
                 name ??= GetFallbackAdapterName(fallbackIndex);
 
-                double usage = Math.Clamp(acc.MaxCategoryTotal(), 0.0, 100.0);
+                double usage = Percent.Clamp(acc.MaxCategoryTotal());
                 totalUsage = Math.Max(totalUsage, usage);
 
                 adapters.Add(new GpuAdapterSnapshot
@@ -501,10 +506,10 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
                     Name = name,
                     Luid = luid,
                     UsagePercent = usage,
-                    Engine3DPercent = Math.Clamp(acc.Engine3D, 0.0, 100.0),
-                    EngineCopyPercent = Math.Clamp(acc.EngineCopy, 0.0, 100.0),
-                    EngineVideoPercent = Math.Clamp(acc.MaxVideoTotal(), 0.0, 100.0),
-                    EngineComputePercent = Math.Clamp(acc.EngineCompute, 0.0, 100.0),
+                    Engine3DPercent = Percent.Clamp(acc.Engine3D),
+                    EngineCopyPercent = Percent.Clamp(acc.EngineCopy),
+                    EngineVideoPercent = Percent.Clamp(acc.MaxVideoTotal()),
+                    EngineComputePercent = Percent.Clamp(acc.EngineCompute),
                     DedicatedUsedBytes = acc.DedicatedUsedBytes,
                     DedicatedTotalBytes = dedicatedTotal,
                 });
@@ -517,7 +522,7 @@ public sealed class GpuProvider : IMetricProvider<GpuSnapshot>, IInitializationR
             _lastSuccessfulSnapshot = new GpuSnapshot
             {
                 Adapters = adapters,
-                TotalUsagePercent = Math.Clamp(totalUsage, 0.0, 100.0),
+                TotalUsagePercent = Percent.Clamp(totalUsage),
             };
             return _lastSuccessfulSnapshot;
         }

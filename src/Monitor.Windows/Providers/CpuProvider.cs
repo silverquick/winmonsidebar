@@ -167,9 +167,9 @@ public sealed partial class CpuProvider : IMetricProvider<CpuSnapshot>, IDetailS
             _prevUser = user;
 
             ulong total = kernelDelta + userDelta;
-            double usage = total == 0 ? 0.0 : (1.0 - (double)idleDelta / total) * 100.0;
+            double usage = total == 0 ? 0.0 : (1.0 - (double)idleDelta / total) * Percent.Max;
 
-            return Math.Clamp(usage, 0.0, 100.0);
+            return Percent.Clamp(usage);
         }
         catch
         {
@@ -194,7 +194,7 @@ public sealed partial class CpuProvider : IMetricProvider<CpuSnapshot>, IDetailS
             {
                 if (TryParseCoreInstance(item.InstanceName, out long sortKey))
                 {
-                    _coreBuffer.Add((sortKey, Math.Clamp(item.Value, 0.0, 100.0)));
+                    _coreBuffer.Add((sortKey, Percent.Clamp(item.Value)));
                 }
             }
 
@@ -236,7 +236,7 @@ public sealed partial class CpuProvider : IMetricProvider<CpuSnapshot>, IDetailS
             {
                 if (TryParseCoreInstance(item.InstanceName, out long sortKey))
                 {
-                    _coreBuffer.Add((sortKey, _baseClockMhz * Math.Max(0.0, item.Value) / 100.0));
+                    _coreBuffer.Add((sortKey, _baseClockMhz * Math.Max(0.0, item.Value) / Percent.Max));
                 }
             }
 
@@ -284,7 +284,7 @@ public sealed partial class CpuProvider : IMetricProvider<CpuSnapshot>, IDetailS
                 return _baseClockMhz;
             }
 
-            return _baseClockMhz * perf / 100.0;
+            return _baseClockMhz * perf / Percent.Max;
         }
         catch
         {

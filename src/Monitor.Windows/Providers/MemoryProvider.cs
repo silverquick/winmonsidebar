@@ -196,7 +196,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
             ulong total = status.ullTotalPhys;
             ulong available = status.ullAvailPhys;
             ulong used = total > available ? total - available : 0;
-            double usedPercent = total > 0 ? (double)used / total * 100.0 : 0.0;
+            double usedPercent = total > 0 ? (double)used / total * Percent.Max : 0.0;
 
             // 代替できない内訳カウンターがあるときだけ、収集自体の失敗もサンプル失敗にする。
             bool collected = _pdhQuery?.Collect() != false;
@@ -262,7 +262,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
                 ((!collected && _pagingFileUsagePercentTotalCounter is not null) ||
                  _pagingFileUsagePercentTotalCounter?.LastReadFailed == true);
             double pageFileUsagePercent = pageFileTotal > 0
-                ? 100.0 * pageFileUsed / pageFileTotal
+                ? Percent.Max * pageFileUsed / pageFileTotal
                 : pdhPageFileUsagePercent;
 
             return new MemorySnapshot
@@ -291,7 +291,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
                 PageFileTotalBytes = pageFileTotal,
                 PageFileUsedBytes = pageFileUsed,
                 PageFilePeakBytes = pageFilePeak,
-                PageFileUsagePercent = Math.Clamp(pageFileUsagePercent, 0.0, 100.0),
+                PageFileUsagePercent = Percent.Clamp(pageFileUsagePercent),
                 Modules = _modules,
                 SlotsUsed = _slotsUsed,
                 SlotsTotal = _slotsTotal,
@@ -437,17 +437,34 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
         }
     }
 
+    /// <summary>NtQuerySystemInformation の情報クラス SystemPagefileInformation。</summary>
+    private const int SystemPagefileInformation = 18;
+
+    /// <summary>STATUS_INFO_LENGTH_MISMATCH。バッファを広げて再試行する。</summary>
+    private const uint StatusInfoLengthMismatch = 0xC0000004;
+
+    /// <summary>ページファイル一覧を読むバッファの初期サイズと、広げて再試行する最大回数。</summary>
+    private const int PagefileInitialBufferBytes = 4096;
+    private const int PagefileQueryMaxAttempts = 6;
+
+    /// <summary>GetPerformanceInfo が失敗したときに使うページサイズ（x64 Windows は 4 KB）。</summary>
+    private const ulong DefaultPageSizeBytes = 4096UL;
+
+    // SYSTEM_PAGEFILE_INFORMATION (x64) の各フィールドの先頭からのオフセット（バイト）。
+    private const int PagefileOffsetTotalSize = 4;
+    private const int PagefileOffsetTotalInUse = 8;
+    private const int PagefileOffsetPeakUsage = 12;
+    private const int PagefileOffsetNameLength = 16;   // UNICODE_STRING.Length (u16)
+    private const int PagefileOffsetNameBuffer = 24;   // UNICODE_STRING.Buffer (パディング後)
+
     /// <summary>NtQuerySystemInformation(SystemPagefileInformation) で連結リストを読む。2パス呼び出し
     /// (STATUS_INFO_LENGTH_MISMATCH でバッファを広げる)。失敗したら空リストを返す（呼び出し側が
     /// フォールバックする）。</summary>
     private static IReadOnlyList<PageFileInfo> ReadPageFilesNative(ulong pageSize)
     {
-        const int SystemPagefileInformation = 18;
-        const uint StatusInfoLengthMismatch = 0xC0000004;
+        int bufferSize = PagefileInitialBufferBytes;
 
-        int bufferSize = 4096;
-
-        for (int attempt = 0; attempt < 6; attempt++)
+        for (int attempt = 0; attempt < PagefileQueryMaxAttempts; attempt++)
         {
             IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
             try
@@ -487,11 +504,11 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
         while (true)
         {
             uint nextEntryOffset = (uint)Marshal.ReadInt32(buffer, offset);
-            uint totalPages = (uint)Marshal.ReadInt32(buffer, offset + 4);
-            uint inUsePages = (uint)Marshal.ReadInt32(buffer, offset + 8);
-            uint peakPages = (uint)Marshal.ReadInt32(buffer, offset + 12);
-            short nameLengthBytes = Marshal.ReadInt16(buffer, offset + 16);
-            IntPtr namePtr = Marshal.ReadIntPtr(buffer, offset + 24);
+            uint totalPages = (uint)Marshal.ReadInt32(buffer, offset + PagefileOffsetTotalSize);
+            uint inUsePages = (uint)Marshal.ReadInt32(buffer, offset + PagefileOffsetTotalInUse);
+            uint peakPages = (uint)Marshal.ReadInt32(buffer, offset + PagefileOffsetPeakUsage);
+            short nameLengthBytes = Marshal.ReadInt16(buffer, offset + PagefileOffsetNameLength);
+            IntPtr namePtr = Marshal.ReadIntPtr(buffer, offset + PagefileOffsetNameBuffer);
 
             string rawName = nameLengthBytes > 0 && namePtr != IntPtr.Zero
                 ? Marshal.PtrToStringUni(namePtr, nameLengthBytes / 2) ?? string.Empty
@@ -503,7 +520,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
                 ulong totalBytes = totalPages * pageSize;
                 ulong usedBytes = inUsePages * pageSize;
                 ulong peakBytes = peakPages * pageSize;
-                double usagePercent = totalBytes > 0 ? 100.0 * usedBytes / totalBytes : 0.0;
+                double usagePercent = totalBytes > 0 ? Percent.Max * usedBytes / totalBytes : 0.0;
 
                 results.Add(new PageFileInfo
                 {
@@ -511,7 +528,7 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
                     TotalBytes = totalBytes,
                     UsedBytes = usedBytes,
                     PeakBytes = peakBytes,
-                    UsagePercent = Math.Clamp(usagePercent, 0.0, 100.0),
+                    UsagePercent = Percent.Clamp(usagePercent),
                 });
             }
 
@@ -568,11 +585,11 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
 
             string path = NormalizeInstancePath(item.InstanceName);
             ulong totalBytes = TryGetFileSize(path);
-            double usagePercent = Math.Clamp(item.Value, 0.0, 100.0);
-            double peakPercent = Math.Clamp(peakLookup.GetValueOrDefault(item.InstanceName, usagePercent), 0.0, 100.0);
+            double usagePercent = Percent.Clamp(item.Value);
+            double peakPercent = Percent.Clamp(peakLookup.GetValueOrDefault(item.InstanceName, usagePercent));
 
-            ulong usedBytes = totalBytes > 0 ? (ulong)(totalBytes * (usagePercent / 100.0)) : 0;
-            ulong peakBytes = totalBytes > 0 ? (ulong)(totalBytes * (peakPercent / 100.0)) : 0;
+            ulong usedBytes = totalBytes > 0 ? (ulong)(totalBytes * (usagePercent / Percent.Max)) : 0;
+            ulong peakBytes = totalBytes > 0 ? (ulong)(totalBytes * (peakPercent / Percent.Max)) : 0;
 
             results.Add(new PageFileInfo
             {
@@ -636,12 +653,12 @@ public sealed class MemoryProvider : IMetricProvider<MemorySnapshot>
         {
             if (ReadPerformanceInfoForTest is { } read) return read();
             bool ok = Kernel32Ext.GetPerformanceInfo(out PERFORMANCE_INFORMATION info, (uint)Marshal.SizeOf<PERFORMANCE_INFORMATION>());
-            ulong pageSize = ok && (ulong)info.PageSize > 0 ? (ulong)info.PageSize : 4096UL;
+            ulong pageSize = ok && (ulong)info.PageSize > 0 ? (ulong)info.PageSize : DefaultPageSizeBytes;
             return (info, ok, pageSize);
         }
         catch
         {
-            return (default, false, 4096UL);
+            return (default, false, DefaultPageSizeBytes);
         }
     }
 
@@ -733,11 +750,17 @@ internal struct WIN32_FIND_DATA
     public uint dwReserved0;
     public uint dwReserved1;
 
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = MaxPath)]
     public string cFileName;
 
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = AlternateNameChars)]
     public string cAlternateFileName;
+
+    /// <summary>MAX_PATH。</summary>
+    private const int MaxPath = 260;
+
+    /// <summary>8.3 形式の短い名前（"12345678.123" + NUL）の文字数。</summary>
+    private const int AlternateNameChars = 14;
 }
 
 /// <summary>この Provider が必要とする追加の kernel32/psapi 宣言。GetPerformanceInfo と

@@ -968,7 +968,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                     TotalBytes = total,
                     FreeBytes = free,
                     UsedBytes = used,
-                    UsedPercent = total > 0 ? ClampPercent(100.0 * used / total) : 0.0,
+                    UsedPercent = total > 0 ? Percent.Clamp(Percent.Max * used / total) : 0.0,
                     IsReady = true,
                 }, false);
             }
@@ -1047,7 +1047,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                     total = totalBytes;
                     free = totalFreeBytes;
                     used = total >= free ? total - free : 0;
-                    usedPercent = total > 0 ? ClampPercent(100.0 * used / total) : 0.0;
+                    usedPercent = total > 0 ? Percent.Clamp(Percent.Max * used / total) : 0.0;
                     isReady = true;
                 }
                 else
@@ -1164,7 +1164,6 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         _ => VolumeKind.Unknown,
     };
 
-    private static double ClampPercent(double value) => Math.Clamp(value, 0.0, 100.0);
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetDriveTypeW", StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint GetDriveTypeW(string lpRootPathName);
