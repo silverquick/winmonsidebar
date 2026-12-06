@@ -238,7 +238,8 @@
 - 影響: 複数の NVIDIA GPU で列挙順が異なると、温度と電力が別 GPU の組になる。単一 GPU の構成では起きない。実機で順が不一致になる構成は未確認。
 - 対応案: `nvmlDeviceGetPciInfo` / UUID と NVAPI 側の PCI バス情報などの共通の識別子で照合し、照合できないときは電力を出さない。
 
-### B-33 VolumeProvider の更新（5 秒ごと）が 1 回あたり約 10 KB を確保する
+### ~~B-33 VolumeProvider の更新（5 秒ごと）が 1 回あたり約 10 KB を確保する~~ ✅ 対応済み（2026-12-06）
+- 対応: ドライブごとの `Task.Run` と、完了のたびに全タスクを登録し直す `Task.WhenAny`（待機リストの再作成を含む）をやめ、読み取りをスレッドプールの作業項目（`IThreadPoolWorkItem`）にして、完了・tick・猶予・取り消しを 1 本の `Channel` に通知として届ける形にした。tick と猶予は `TimeProvider.CreateTimer` の単発タイマー（tick は `Change` で張り直し、更新の最後に Dispose）で、取り消しは `UnsafeRegister`。作業用の辞書・集合・リスト・チャネル・作業項目は `RefreshScratch` にまとめて更新をまたいで使い回す（同時に 1 つの更新だけが持つ。取り消しで読み取りが走ったまま抜けたときは捨てる。前の更新から遅れて届いた通知は、更新ごとの識別子で捨てる）。結果の並べ替えは `OrderBy` をやめて配列の整列、`Keys.ToArray()` / `ToArray()` による一時配列と `foreach` の列挙子は index・struct 列挙に、`HKCU\Network` の読み取り先は 2 本の辞書の入れ替えにした。本番の読み取りでは、`GetVolumeInformationW` の `StringBuilder` 2 本（ドライブ 1 本あたり約 1.2 KB）をスタックの `char` バッファ（`LibraryImport`）に、ドライブ列挙を `DriveInfo.GetDrives()` から `Environment.GetLogicalDrives()` にした。B-25 / B-26 の途中公開・猶予・競合・ログの規則とテストはそのまま通る。`VolumeProviderAllocationTests`（ドライブ 8 本・補完 1 本）で、1 回あたり 約 10,300 B → 約 1,300 B、約 11,900 B → 約 1,900 B（読み取りは注入）、上限は 3,000 B / 4,000 B。残り: 補った UNC の照会（`Task.Run` 1 本とクロージャ）とレジストリ読み取り（`ReadPersistentMappings` の `RegistryKey`・配列）は本番で確保が残る（昇格時のみ）。
 - 種別: 性能 / 規模: S〜M
 - 根拠: B-07 の計測（`GC.GetTotalAllocatedBytes`、ドライブ 8 本、読み取りは注入）で、`VolumeProvider.RefreshAsync` 1 回あたり約 10,100 B、補ったネットワークドライブ 1 本を加えると約 12,100 B。ドライブごとの `Task.Run`、`Task.WhenAny` の待機リスト（ループのたびに作る `List<Task>`）、`Task.Delay` の再作成、作業用の Dictionary と List、結果の並べ替えが主な内訳（`src/Monitor.Windows/Providers/VolumeProvider.cs` の `RefreshCoreAsync`、着手時の :330-470 付近）。
 - 影響: 1 秒あたりに直すと約 2 KB で、B-07 前の SidebarViewModel の更新（約 24 KB/秒）より小さい。ただし常駐中は止まらない。更新は B-25 / B-26 の途中公開・猶予・競合の規則に依存するため、確保を減らすだけで挙動が変わらないことのテストが要る。

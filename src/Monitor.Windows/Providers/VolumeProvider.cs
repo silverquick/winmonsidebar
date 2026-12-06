@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 using Microsoft.Win32;
 using Monitor.Core.Abstractions;
 using Monitor.Core.Models;
@@ -100,6 +101,123 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             CachedFrom.Clear();
         }
     }
+
+    private enum WakeKind : byte { Local, Unc, Tick, Grace, Cancel }
+
+    /// <summary>更新中の待ち合わせに届く通知。<see cref="Run"/> が今の更新と違うものは、前の更新から遅れて届いたので捨てる。</summary>
+    private readonly struct Wake(RefreshRun run, WakeKind kind, object? payload)
+    {
+        public RefreshRun Run { get; } = run;
+        public WakeKind Kind { get; } = kind;
+        public object? Payload { get; } = payload;
+    }
+
+    /// <summary>更新 1 回ぶんの識別子。タイマー・取り消し・読み取りの完了が、通知の宛先を区別するために持つ。</summary>
+    private sealed class RefreshRun(ChannelWriter<Wake> inbox, CancellationToken token)
+    {
+        public CancellationToken Token { get; } = token;
+
+        public void Post(WakeKind kind, object? payload = null) => inbox.TryWrite(new Wake(this, kind, payload));
+
+        public static readonly TimerCallback TickCallback = static s => ((RefreshRun)s!).Post(WakeKind.Tick);
+        public static readonly TimerCallback GraceCallback = static s => ((RefreshRun)s!).Post(WakeKind.Grace);
+        public static readonly Action<object?> CancelCallback = static s => ((RefreshRun)s!).Post(WakeKind.Cancel);
+    }
+
+    /// <summary>補った UNC の照会タスクの完了を、その更新の待ち合わせへ知らせる。</summary>
+    private sealed class UncWatcher(RefreshRun run, UncRead read)
+    {
+        public void OnCompleted() => run.Post(WakeKind.Unc, read);
+    }
+
+    /// <summary>ローカルのドライブ 1 本ぶんの読み取り。スレッドプールで走り、結果を持ったまま <see cref="WakeKind.Local"/> を届ける。
+    /// 更新をまたいで使い回す（読み取りが済んで取り込まれたあとだけ）。</summary>
+    private sealed class ReadWork : IThreadPoolWorkItem
+    {
+        private VolumeProvider? _owner;
+        private RefreshRun? _run;
+        private string _driveName = "";
+        public VolumeReadResult Result;
+        public Exception? Error;
+
+        public void Start(VolumeProvider owner, RefreshRun run, string driveName)
+        {
+            _owner = owner;
+            _run = run;
+            _driveName = driveName;
+            Result = default;
+            Error = null;
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+
+        public void Execute()
+        {
+            RefreshRun run = _run!;
+            if (!run.Token.IsCancellationRequested)
+            {
+                try
+                {
+                    VolumeProvider owner = _owner!;
+                    Result = owner.ReadVolumeForTest is { } read ? read(_driveName) : ReadVolumeSafe(_driveName);
+                }
+                catch (Exception ex)
+                {
+                    Error = ex;
+                }
+            }
+
+            run.Post(WakeKind.Local, this);
+        }
+    }
+
+    /// <summary>更新 1 回ぶんの作業用の入れ物。更新をまたいで使い回し、同時に 1 つの更新だけが持つ。</summary>
+    private sealed class RefreshScratch
+    {
+        public readonly Channel<Wake> Inbox = Channel.CreateUnbounded<Wake>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            AllowSynchronousContinuations = false,
+        });
+        public readonly Dictionary<string, VolumeSnapshot> Working = new(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<string> ActiveLetters = new(StringComparer.OrdinalIgnoreCase);
+        public readonly List<UncRead> UncPending = new();
+        public readonly Dictionary<string, string> Supplements = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>HKCU\Network を読み込む先。取り込めたら「最後に観測できた記憶先」と入れ替える。</summary>
+        public Dictionary<string, string> Observed = new(StringComparer.OrdinalIgnoreCase);
+        public readonly List<string> Keys = new();
+        public readonly List<ReadWork> Works = new();
+        /// <summary>読み取りに出して、まだ取り込んでいない件数。0 でなければ入れ物は使い回さない。</summary>
+        public int LocalPending;
+        private readonly Dictionary<string, string> _letters = new(StringComparer.Ordinal);
+
+        public ReadWork WorkAt(int index)
+        {
+            while (Works.Count <= index) Works.Add(new ReadWork());
+            return Works[index];
+        }
+
+        /// <summary>"C:\" から "C:" を求める。ドライブ名は変わらないので、文字列を作り直さず覚える（上限つき）。</summary>
+        public string LetterOf(string driveName)
+        {
+            if (_letters.TryGetValue(driveName, out string? letter)) return letter;
+            letter = driveName.TrimEnd('\\');
+            if (_letters.Count < 64) _letters[driveName] = letter;
+            return letter;
+        }
+
+        public void Reset()
+        {
+            Working.Clear();
+            ActiveLetters.Clear();
+            UncPending.Clear();
+            Supplements.Clear();
+            Observed.Clear();
+            Keys.Clear();
+            LocalPending = 0;
+        }
+    }
+
+    private RefreshScratch? _scratch;
 
     private static bool SamePath(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
@@ -286,13 +404,18 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
     /// <summary>Enumerates every logical drive and queries each one's capacity/label/network-path/
     /// physical-disk-number in parallel, publishing each drive's result into <see cref="_cache"/> as
     /// soon as it resolves (rather than waiting for the slowest one) so one unresponsive network drive
-    /// does not delay every other drive's data from showing up.</summary>
+    /// does not delay every other drive's data from showing up.
+    ///
+    /// B-33: 5 秒ごとに止まらず走るので、更新あたりの確保を抑える。ドライブごとの読み取りは <see cref="ReadWork"/>
+    /// （スレッドプールの作業項目）で走らせ、完了・tick・猶予・取り消しはすべて 1 本の <see cref="RefreshScratch.Inbox"/>
+    /// へ <see cref="Wake"/> として届ける。以前のように、完了のたびに全タスクを <c>Task.WhenAny</c> へ登録し直さない。
+    /// 作業用のコレクションやタイマーは、更新ごとに作らず <see cref="RefreshScratch"/> で使い回す。</summary>
     private async Task RefreshCoreAsync(CancellationToken token)
     {
         string[] driveNames;
         try
         {
-            driveNames = ReadDriveNamesForTest?.Invoke() ?? DriveInfo.GetDrives().Select(d => d.Name).ToArray();
+            driveNames = ReadDriveNamesForTest?.Invoke() ?? Environment.GetLogicalDrives();
         }
         catch (Exception ex)
         {
@@ -302,133 +425,247 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
 
         if (token.IsCancellationRequested) return;
 
-        var activeLetters = new HashSet<string>(driveNames.Length, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < driveNames.Length; i++)
+        // 作業用の入れ物は同時に 1 つの更新だけが持つ（Dispose で放棄された古い更新と取り合わない）。
+        RefreshScratch scratch = Interlocked.Exchange(ref _scratch, null) ?? new RefreshScratch();
+        ITimer? tick = null;
+        ITimer? grace = null;
+        CancellationTokenRegistration cancelRegistration = default;
+        try
         {
-            activeLetters.Add(driveNames[i].TrimEnd('\\'));
-        }
-
-        // 管理者セッションには、通常権限で割り当てたネットワークドライブが見えない（UAC の分割トークン）。
-        // 昇格しているときだけ、HKCU\Network に記憶されている接続先のうち見えていない文字を UNC で補う。
-        // レジストリの読み取り（ロックの外。ブロックしうる）に失敗した回は「観測できなかった」として前回の割り当て先を保つ。
-        Dictionary<string, string>? observed = null;
-        bool observedOk = _supplementEnabled && TryReadMappings(out observed);
-
-        var working = new Dictionary<string, VolumeSnapshot>(StringComparer.OrdinalIgnoreCase);
-        var uncPending = new List<UncRead>();
-        bool dirty;
-        lock (_cacheGate)
-        {
-            if (_disposed || token.IsCancellationRequested) return;
-
-            SupplementState state = _supplement;
-            if (observedOk) state.LastObserved = observed;
-            Dictionary<string, string>? supplements = FilterSupplements(state.LastObserved, activeLetters);
-            SyncStateLocked(supplements);
-            if (supplements is not null)
+            Dictionary<string, VolumeSnapshot> working = scratch.Working;
+            HashSet<string> activeLetters = scratch.ActiveLetters;
+            List<UncRead> uncPending = scratch.UncPending;
+            for (int i = 0; i < driveNames.Length; i++)
             {
-                foreach (string letter in supplements.Keys)
+                activeLetters.Add(scratch.LetterOf(driveNames[i]));
+            }
+
+            // 管理者セッションには、通常権限で割り当てたネットワークドライブが見えない（UAC の分割トークン）。
+            // 昇格しているときだけ、HKCU\Network に記憶されている接続先のうち見えていない文字を UNC で補う。
+            // レジストリの読み取り（ロックの外。ブロックしうる）に失敗した回は「観測できなかった」として前回の割り当て先を保つ。
+            bool observedOk = _supplementEnabled && TryReadMappings(scratch.Observed);
+
+            bool dirty;
+            lock (_cacheGate)
+            {
+                if (_disposed || token.IsCancellationRequested) return;
+
+                SupplementState state = _supplement;
+                if (observedOk)
                 {
-                    activeLetters.Add(letter);
+                    // 読み取った辞書を「最後に観測できた記憶先」にし、古い方を次回の読み取り用に戻す。
+                    (state.LastObserved, scratch.Observed) = (scratch.Observed, state.LastObserved ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+                }
+
+                Dictionary<string, string>? supplements = FilterSupplements(state.LastObserved, activeLetters, scratch.Supplements);
+                SyncStateLocked(supplements, scratch.Keys);
+                if (supplements is not null)
+                {
+                    foreach (string letter in supplements.Keys)
+                    {
+                        activeLetters.Add(letter);
+                    }
+                }
+
+                // キャッシュは、照会元（補完か見えているドライブか）と接続先が前回と同じ場合だけ再利用する。
+                IReadOnlyList<VolumeSnapshot> cached = _cache;
+                for (int i = 0; i < cached.Count; i++)
+                {
+                    VolumeSnapshot existing = cached[i];
+                    if (!activeLetters.Contains(existing.DriveLetter))
+                    {
+                        continue;
+                    }
+
+                    bool wasSupplemental = state.CachedFrom.TryGetValue(existing.DriveLetter, out string? cachedPath);
+                    string? currentPath = null;
+                    bool isSupplemental = supplements is not null && supplements.TryGetValue(existing.DriveLetter, out currentPath);
+                    bool reusable = isSupplemental
+                        ? wasSupplemental && SamePath(cachedPath, currentPath) && SamePath(existing.NetworkPath, currentPath)
+                        : !wasSupplemental;
+                    if (reusable)
+                    {
+                        working[existing.DriveLetter] = existing;
+                    }
+                }
+
+                List<string> staleKeys = scratch.Keys;
+                staleKeys.Clear();
+                foreach (string letter in state.CachedFrom.Keys)
+                {
+                    if (!working.ContainsKey(letter)) staleKeys.Add(letter);
+                }
+
+                for (int i = 0; i < staleKeys.Count; i++) state.CachedFrom.Remove(staleKeys[i]);
+
+                dirty = working.Count != cached.Count; // 行を外した差分も、途中公開の対象にする
+
+                // 補った UNC は文字ごとに同時に 1 本まで。進行中のあいだにパスが変わっても新しくは起動せず、
+                // 終わった時点で現在のパスと一致しなければ捨て、次の更新で新しいパスの照会を始める。
+                if (supplements is not null)
+                {
+                    foreach ((string letter, string remotePath) in supplements)
+                    {
+                        if (!state.InFlight.TryGetValue(letter, out UncRead? read))
+                        {
+                            read = new UncRead(letter, remotePath, Task.Run(() => RunUncRead(letter, remotePath)));
+                            state.InFlight[letter] = read;
+                            if (UncReadCompletedForTest is { } completedHook)
+                            {
+                                read.Task.ContinueWith(_ => completedHook(letter), TaskScheduler.Default);
+                            }
+                        }
+
+                        if (SamePath(read.Path, remotePath))
+                        {
+                            uncPending.Add(read);
+                        }
+                    }
                 }
             }
 
-            // キャッシュは、照会元（補完か見えているドライブか）と接続先が前回と同じ場合だけ再利用する。
-            IReadOnlyList<VolumeSnapshot> cached = _cache;
-            foreach (VolumeSnapshot existing in cached)
+            if (activeLetters.Count == 0)
             {
-                if (!activeLetters.Contains(existing.DriveLetter))
+                PublishCache(Array.Empty<VolumeSnapshot>(), refreshSucceeded: true);
+                return;
+            }
+
+            bool refreshSucceeded = true;
+            var run = new RefreshRun(scratch.Inbox.Writer, token);
+            cancelRegistration = token.UnsafeRegister(RefreshRun.CancelCallback, run);
+            for (int i = 0; i < driveNames.Length; i++)
+            {
+                scratch.LocalPending++;
+                scratch.WorkAt(i).Start(this, run, driveNames[i]);
+            }
+
+            DateTimeOffset? lastPublish = null;
+            // 更新の途中ではログを書かず溜め、結果の公開（PublishCache）のあとにまとめて書く（B-26）。
+            List<string>? pendingLogs = null;
+            bool graceExpired = false;
+            tick = _time.CreateTimer(RefreshRun.TickCallback, run, PublishIntervalForTest, Timeout.InfiniteTimeSpan);
+            grace = _time.CreateTimer(RefreshRun.GraceCallback, run, UncGraceForTest, Timeout.InfiniteTimeSpan);
+            for (int i = 0; i < uncPending.Count; i++)
+            {
+                uncPending[i].Task.GetAwaiter().UnsafeOnCompleted(new UncWatcher(run, uncPending[i]).OnCompleted);
+            }
+
+            ChannelReader<Wake> inbox = scratch.Inbox.Reader;
+
+            // ローカル側がすべて終われば更新を終える。UNC は猶予（UncGrace）内に終わった分だけ今回に取り込み、
+            // 終わらないものは次の更新へ持ち越す。待機中も一定間隔で、完了済みの結果を公開する。
+            while (scratch.LocalPending > 0 || (uncPending.Count > 0 && !graceExpired))
+            {
+                if (token.IsCancellationRequested)
                 {
+                    return;
+                }
+
+                if (!inbox.TryRead(out Wake wake))
+                {
+                    await inbox.WaitToReadAsync().ConfigureAwait(false);
                     continue;
                 }
 
-                bool wasSupplemental = state.CachedFrom.TryGetValue(existing.DriveLetter, out string? cachedPath);
-                string? currentPath = null;
-                bool isSupplemental = supplements is not null && supplements.TryGetValue(existing.DriveLetter, out currentPath);
-                bool reusable = isSupplemental
-                    ? wasSupplemental && SamePath(cachedPath, currentPath) && SamePath(existing.NetworkPath, currentPath)
-                    : !wasSupplemental;
-                if (reusable)
+                if (!ReferenceEquals(wake.Run, run)) continue; // 前の更新から遅れて届いた通知
+                if (token.IsCancellationRequested)
                 {
-                    working[existing.DriveLetter] = existing;
+                    return;
                 }
-            }
 
-            foreach (string letter in state.CachedFrom.Keys.ToArray())
-            {
-                if (!working.ContainsKey(letter)) state.CachedFrom.Remove(letter);
-            }
-
-            dirty = working.Count != cached.Count; // 行を外した差分も、途中公開の対象にする
-
-            // 補った UNC は文字ごとに同時に 1 本まで。進行中のあいだにパスが変わっても新しくは起動せず、
-            // 終わった時点で現在のパスと一致しなければ捨て、次の更新で新しいパスの照会を始める。
-            if (supplements is not null)
-            {
-                foreach ((string letter, string remotePath) in supplements)
+                if (wake.Kind == WakeKind.Tick)
                 {
-                    if (!state.InFlight.TryGetValue(letter, out UncRead? read))
+                    if (dirty)
                     {
-                        read = new UncRead(letter, remotePath, Task.Run(() => RunUncRead(letter, remotePath)));
-                        state.InFlight[letter] = read;
-                        if (UncReadCompletedForTest is { } completedHook)
-                        {
-                            read.Task.ContinueWith(_ => completedHook(letter), TaskScheduler.Default);
-                        }
+                        PublishCache(OrderedSnapshots(working), refreshSucceeded: false);
+                        FlushLogs(ref pendingLogs);
+                        lastPublish = _time.GetUtcNow();
+                        dirty = false;
                     }
 
-                    if (SamePath(read.Path, remotePath))
+                    tick.Change(PublishIntervalForTest, Timeout.InfiniteTimeSpan);
+                    continue;
+                }
+
+                if (wake.Kind == WakeKind.Grace)
+                {
+                    graceExpired = true;
+                    continue;
+                }
+
+                UncRead? unc = null;
+                VolumeReadResult result = default;
+                if (wake.Kind == WakeKind.Local)
+                {
+                    var work = (ReadWork)wake.Payload!;
+                    scratch.LocalPending--;
+                    if (work.Error is { } readError)
                     {
-                        uncPending.Add(read);
+                        refreshSucceeded = false;
+                        RecordRefreshException(readError);
+                        continue; // ReadVolumeSafe never throws, but guard defensively; skip this drive for this round.
+                    }
+
+                    result = work.Result;
+                }
+                else if (wake.Kind == WakeKind.Unc)
+                {
+                    unc = (UncRead)wake.Payload!;
+                    if (!uncPending.Remove(unc)) continue; // 取り込み済み（同じ照会の通知が重なった）
+
+                    try
+                    {
+                        result = await unc.Task.ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 例外で終わった補完の照会も、完了として消費する（次の更新で再試行できる）。取得不能の行として扱う。
+                        result = new VolumeReadResult(UnavailableSnapshot(unc.Letter, unc.Path), true, 0, ex.GetType());
                     }
                 }
-            }
-        }
+                else
+                {
+                    continue; // Cancel: 先頭の取り消し確認で抜ける
+                }
 
-        if (activeLetters.Count == 0)
-        {
-            PublishCache(Array.Empty<VolumeSnapshot>(), refreshSucceeded: true);
-            return;
-        }
+                string? mergedLetter = null;
+                lock (_cacheGate)
+                {
+                    // Dispose 後に完了した結果は、取り込まず、ログも出さない。
+                    if (_disposed || token.IsCancellationRequested)
+                    {
+                        return;
+                    }
 
-        bool refreshSucceeded = true;
-        var local = new List<Task<VolumeReadResult>>(driveNames.Length);
-        foreach (string driveName in driveNames)
-        {
-            local.Add(Task.Run(() => ReadVolumeForTest is { } read ? read(driveName) : ReadVolumeSafe(driveName), token));
-        }
+                    SupplementState state = _supplement;
+                    if (unc is not null) unc.Consumed = true;
+                    if (unc is null && result.Failed)
+                    {
+                        refreshSucceeded = false;
+                        RecordRefreshFailure(result);
+                        continue; // 失敗を not-ready の観測と取り違えて、正常な容量キャッシュを上書きしない。
+                    }
 
-        DateTimeOffset? lastPublish = null;
-        // 更新の途中ではログを書かず溜め、結果の公開（PublishCache）のあとにまとめて書く（B-26）。
-        List<string>? pendingLogs = null;
-        bool graceExpired = false;
-        Task tick = Task.Delay(PublishIntervalForTest, _time, token);
-        Task grace = Task.Delay(UncGraceForTest, _time, token);
+                    VolumeSnapshot snapshot = result.Snapshot;
+                    if (unc is not null)
+                    {
+                        // 補ったドライブの取得失敗は、プロバイダ全体の失敗にせず、その行の取得不能と診断ログだけで表す。
+                        if (result.Failed) snapshot = UnavailableSnapshot(unc.Letter, unc.Path);
+                        state.CachedFrom[snapshot.DriveLetter] = unc.Path;
+                        string? logMessage = BuildUnavailableLogLocked(state, snapshot, result);
+                        if (logMessage is not null) (pendingLogs ??= new List<string>(1)).Add(logMessage);
+                    }
+                    else
+                    {
+                        state.CachedFrom.Remove(snapshot.DriveLetter);
+                    }
 
-        // ローカル側がすべて終われば更新を終える。UNC は猶予（UncGrace）内に終わった分だけ今回に取り込み、
-        // 終わらないものは次の更新へ持ち越す。待機中も一定間隔で、完了済みの結果を公開する。
-        while (local.Count > 0 || (uncPending.Count > 0 && !graceExpired))
-        {
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
+                    working[snapshot.DriveLetter] = snapshot;
+                    mergedLetter = snapshot.DriveLetter;
+                }
 
-            var waits = new List<Task>(local.Count + uncPending.Count + 2);
-            for (int i = 0; i < local.Count; i++) waits.Add(local[i]);
-            for (int i = 0; i < uncPending.Count; i++) waits.Add(uncPending[i].Task);
-            waits.Add(tick);
-            if (!graceExpired) waits.Add(grace);
-
-            Task done = await Task.WhenAny(waits).ConfigureAwait(false);
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
-
-            if (ReferenceEquals(done, tick))
-            {
-                if (dirty)
+                dirty = true;
+                if (lastPublish is null || _time.GetUtcNow() - lastPublish.Value >= PublishIntervalForTest)
                 {
                     PublishCache(OrderedSnapshots(working), refreshSucceeded: false);
                     FlushLogs(ref pendingLogs);
@@ -436,102 +673,25 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
                     dirty = false;
                 }
 
-                tick = Task.Delay(PublishIntervalForTest, _time, token);
-                continue;
+                ResultMergedForTest?.Invoke(mergedLetter);
             }
 
-            if (ReferenceEquals(done, grace))
-            {
-                graceExpired = true;
-                continue;
-            }
-
-            UncRead? unc = null;
-            Task<VolumeReadResult> completed;
-            int localIndex = local.IndexOf((Task<VolumeReadResult>)done);
-            if (localIndex >= 0)
-            {
-                completed = local[localIndex];
-                local.RemoveAt(localIndex);
-            }
-            else
-            {
-                int uncIndex = uncPending.FindIndex(u => ReferenceEquals(u.Task, done));
-                if (uncIndex < 0) continue;
-                unc = uncPending[uncIndex];
-                completed = unc.Task;
-                uncPending.RemoveAt(uncIndex);
-            }
-
-            VolumeReadResult result;
-            try
-            {
-                result = await completed.ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                if (unc is null)
-                {
-                    refreshSucceeded = false;
-                    RecordRefreshException(ex);
-                    continue; // ReadVolumeSafe never throws, but guard defensively; skip this drive for this round.
-                }
-
-                // 例外で終わった補完の照会も、完了として消費する（次の更新で再試行できる）。取得不能の行として扱う。
-                result = new VolumeReadResult(UnavailableSnapshot(unc.Letter, unc.Path), true, 0, ex.GetType());
-            }
-
-            string? mergedLetter = null;
-            lock (_cacheGate)
-            {
-                // Dispose 後に完了した結果は、取り込まず、ログも出さない。
-                if (_disposed || token.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                SupplementState state = _supplement;
-                if (unc is not null) unc.Consumed = true;
-                if (unc is null && result.Failed)
-                {
-                    refreshSucceeded = false;
-                    RecordRefreshFailure(result);
-                    continue; // 失敗を not-ready の観測と取り違えて、正常な容量キャッシュを上書きしない。
-                }
-
-                VolumeSnapshot snapshot = result.Snapshot;
-                if (unc is not null)
-                {
-                    // 補ったドライブの取得失敗は、プロバイダ全体の失敗にせず、その行の取得不能と診断ログだけで表す。
-                    if (result.Failed) snapshot = UnavailableSnapshot(unc.Letter, unc.Path);
-                    state.CachedFrom[snapshot.DriveLetter] = unc.Path;
-                    string? logMessage = BuildUnavailableLogLocked(state, snapshot, result);
-                    if (logMessage is not null) (pendingLogs ??= new List<string>(1)).Add(logMessage);
-                }
-                else
-                {
-                    state.CachedFrom.Remove(snapshot.DriveLetter);
-                }
-
-                working[snapshot.DriveLetter] = snapshot;
-                mergedLetter = snapshot.DriveLetter;
-            }
-
-            dirty = true;
-            if (lastPublish is null || _time.GetUtcNow() - lastPublish.Value >= PublishIntervalForTest)
-            {
-                PublishCache(OrderedSnapshots(working), refreshSucceeded: false);
-                FlushLogs(ref pendingLogs);
-                lastPublish = _time.GetUtcNow();
-                dirty = false;
-            }
-
-            ResultMergedForTest?.Invoke(mergedLetter);
+            if (token.IsCancellationRequested) return;
+            PublishCache(OrderedSnapshots(working), refreshSucceeded);
+            FlushLogs(ref pendingLogs);
         }
-
-        if (token.IsCancellationRequested) return;
-        PublishCache(OrderedSnapshots(working), refreshSucceeded);
-        FlushLogs(ref pendingLogs);
+        finally
+        {
+            tick?.Dispose();
+            grace?.Dispose();
+            cancelRegistration.Dispose();
+            // 読み取りがまだ走っている（取り消しで抜けた）入れ物は、書き込まれうるので使い回さず捨てる。
+            if (scratch.LocalPending == 0)
+            {
+                scratch.Reset();
+                Volatile.Write(ref _scratch, scratch);
+            }
+        }
     }
 
     /// <summary>溜めたログを書き出す。結果の公開のあとに呼ぶ。ログはロックの外で出し（ログ I/O で Sample / Dispose を止めない）、
@@ -553,46 +713,59 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         }
     }
 
-    private static VolumeSnapshot[] OrderedSnapshots(Dictionary<string, VolumeSnapshot> working) =>
-        working.Values.OrderBy(v => v.DriveLetter, StringComparer.Ordinal).ToArray();
+    private static readonly Comparison<VolumeSnapshot> CompareByDriveLetter =
+        static (a, b) => string.CompareOrdinal(a.DriveLetter, b.DriveLetter);
+
+    private static VolumeSnapshot[] OrderedSnapshots(Dictionary<string, VolumeSnapshot> working)
+    {
+        if (working.Count == 0) return Array.Empty<VolumeSnapshot>();
+        var result = new VolumeSnapshot[working.Count];
+        working.Values.CopyTo(result, 0);
+        Array.Sort(result, CompareByDriveLetter);
+        return result;
+    }
 
     /// <summary>記憶先から、見えているドライブ文字を除いた (文字 → UNC パス) を求める。無ければ null。</summary>
-    private static Dictionary<string, string>? FilterSupplements(Dictionary<string, string>? observed, HashSet<string> visibleLetters)
+    private static Dictionary<string, string>? FilterSupplements(Dictionary<string, string>? observed, HashSet<string> visibleLetters, Dictionary<string, string> result)
     {
+        result.Clear();
         if (observed is null) return null;
-        Dictionary<string, string>? result = null;
         foreach ((string letter, string path) in observed)
         {
             if (visibleLetters.Contains(letter)) continue;
-            result ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             result[letter] = path;
         }
 
-        return result;
+        return result.Count > 0 ? result : null;
     }
 
     /// <summary>今回の補完先に合わせて、ログの状態と、不要になった照会を捨てる（_cacheGate の下で呼ぶ）。
     /// 進行中の照会は外さない（文字ごとに 1 本まで。終わってから捨てるか取り込む）。</summary>
-    private void SyncStateLocked(Dictionary<string, string>? supplements)
+    private void SyncStateLocked(Dictionary<string, string>? supplements, List<string> removeKeys)
     {
         SupplementState state = _supplement;
-        foreach (string letter in state.UnavailableLogged.Keys.ToArray())
+        removeKeys.Clear();
+        foreach ((string letter, string loggedPath) in state.UnavailableLogged)
         {
-            if (supplements is null || !supplements.TryGetValue(letter, out string? p)
-                || !SamePath(p, state.UnavailableLogged[letter]))
+            if (supplements is null || !supplements.TryGetValue(letter, out string? p) || !SamePath(p, loggedPath))
             {
-                state.UnavailableLogged.Remove(letter);
+                removeKeys.Add(letter);
             }
         }
 
-        foreach ((string letter, UncRead read) in state.InFlight.ToArray())
+        for (int i = 0; i < removeKeys.Count; i++) state.UnavailableLogged.Remove(removeKeys[i]);
+
+        removeKeys.Clear();
+        foreach ((string letter, UncRead read) in state.InFlight)
         {
             bool current = supplements is not null && supplements.TryGetValue(letter, out string? p) && SamePath(p, read.Path);
             if (read.Consumed || (read.Task.IsCompleted && !current))
             {
-                state.InFlight.Remove(letter);
+                removeKeys.Add(letter);
             }
         }
+
+        for (int i = 0; i < removeKeys.Count; i++) state.InFlight.Remove(removeKeys[i]);
     }
 
     /// <summary>補った UNC の照会タスクの本体。開始時に終了済みかを確かめ、終了済みなら Win32 を呼ばずに抜ける。</summary>
@@ -615,10 +788,9 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         DriveLetter = letter, Kind = VolumeKind.Network, NetworkPath = path, IsReady = false, IsAuthFailed = true,
     };
 
-    /// <summary>HKCU\Network に記憶されている接続先（検証済み）を読む。読み取りに失敗したら false（割り当ての消失とは区別する）。</summary>
-    private bool TryReadMappings(out Dictionary<string, string>? mappings)
+    /// <summary>HKCU\Network に記憶されている接続先（検証済み）を <paramref name="mappings"/> へ読む。読み取りに失敗したら false（割り当ての消失とは区別する。そのとき <paramref name="mappings"/> は変えない）。</summary>
+    private bool TryReadMappings(Dictionary<string, string> mappings)
     {
-        mappings = null;
         (string Letter, string? RemotePath)[] raw;
         try
         {
@@ -631,16 +803,15 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             return false;
         }
 
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        mappings.Clear();
         foreach ((string rawLetter, string? remotePath) in raw)
         {
             if (TryNormalizeMapping(rawLetter, remotePath, out string letter, out string path))
             {
-                result.TryAdd(letter, path);
+                mappings.TryAdd(letter, path);
             }
         }
 
-        mappings = result;
         return true;
     }
 
@@ -831,9 +1002,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
         try
         {
             if (!TryGetShareRoot(remotePath, out string shareRoot)) return null;
-            var fsBuffer = new StringBuilder(261);
-            return GetVolumeInformationW(shareRoot, new StringBuilder(261), 261, out _, out _, out _, fsBuffer, (uint)fsBuffer.Capacity)
-                && fsBuffer.Length > 0 ? fsBuffer.ToString() : null;
+            return TryReadVolumeInformation(shareRoot, readLabel: false, out _, out string? fileSystem) ? fileSystem : null;
         }
         catch
         {
@@ -860,23 +1029,7 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
             string? fileSystem = null;
             try
             {
-                var labelBuffer = new StringBuilder(261);
-                var fsBuffer = new StringBuilder(261);
-                bool ok = GetVolumeInformationW(
-                    driveNamePath,
-                    labelBuffer,
-                    (uint)labelBuffer.Capacity,
-                    out _,
-                    out _,
-                    out _,
-                    fsBuffer,
-                    (uint)fsBuffer.Capacity);
-
-                if (ok)
-                {
-                    label = labelBuffer.Length > 0 ? labelBuffer.ToString() : null;
-                    fileSystem = fsBuffer.Length > 0 ? fsBuffer.ToString() : null;
-                }
+                TryReadVolumeInformation(driveNamePath, readLabel: true, out label, out fileSystem);
             }
             catch (Exception ex)
             {
@@ -1027,17 +1180,46 @@ public sealed partial class VolumeProvider : IMetricProvider<IReadOnlyList<Volum
     [LibraryImport("mpr.dll", EntryPoint = "WNetGetConnectionW", StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint WNetGetConnectionW(string lpLocalName, IntPtr lpRemoteName, ref uint lpnLength);
 
-    // GetVolumeInformationW takes two caller-allocated StringBuilder buffers; the LibraryImport source
-    // generator does not support marshalling System.Text.StringBuilder, so this one stays on DllImport
-    // per this codebase's "LibraryImport in principle, DllImport only where marshalling doesn't fit" rule.
-    [DllImport("kernel32.dll", EntryPoint = "GetVolumeInformationW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool GetVolumeInformationW(
+    /// <summary>ボリュームのラベルとファイルシステム名を読む。バッファはスタックに取り（B-33: StringBuilder を 2 本作らない）、
+    /// 文字列は中身があるときだけ作る。API が失敗したら false で、両方 null。</summary>
+    private static unsafe bool TryReadVolumeInformation(string rootPath, bool readLabel, out string? label, out string? fileSystem)
+    {
+        const int MaxVolumeNameChars = 261; // MAX_PATH + 1
+        Span<char> labelBuffer = stackalloc char[MaxVolumeNameChars];
+        Span<char> fsBuffer = stackalloc char[MaxVolumeNameChars];
+        label = null;
+        fileSystem = null;
+        fixed (char* labelPtr = labelBuffer)
+        fixed (char* fsPtr = fsBuffer)
+        {
+            if (!GetVolumeInformationW(rootPath, readLabel ? labelPtr : null, readLabel ? (uint)MaxVolumeNameChars : 0,
+                    null, null, null, fsPtr, MaxVolumeNameChars))
+            {
+                return false;
+            }
+        }
+
+        if (readLabel) label = TextUntilNul(labelBuffer);
+        fileSystem = TextUntilNul(fsBuffer);
+        return true;
+    }
+
+    private static string? TextUntilNul(ReadOnlySpan<char> buffer)
+    {
+        int length = buffer.IndexOf('\0');
+        if (length < 0) length = buffer.Length;
+        return length > 0 ? new string(buffer[..length]) : null;
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetVolumeInformationW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool GetVolumeInformationW(
         string lpRootPathName,
-        StringBuilder lpVolumeNameBuffer,
+        char* lpVolumeNameBuffer,
         uint nVolumeNameSize,
-        out uint lpVolumeSerialNumber,
-        out uint lpMaximumComponentLength,
-        out uint lpFileSystemFlags,
-        StringBuilder lpFileSystemNameBuffer,
+        uint* lpVolumeSerialNumber,
+        uint* lpMaximumComponentLength,
+        uint* lpFileSystemFlags,
+        char* lpFileSystemNameBuffer,
         uint nFileSystemNameSize);
 }
