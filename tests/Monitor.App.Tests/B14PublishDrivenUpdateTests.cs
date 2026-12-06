@@ -255,7 +255,7 @@ public sealed class B14PublishDrivenUpdateTests
             Assert.AreEqual(warm + measured, applied.Count);
             long publishPerCycle = publish / measured;
             long alonePerCycle = alonePublish / measured;
-            long uiPerCycle = (uiEnd - uiStart) / (measured - 1);
+            long uiPerCycle = (uiEnd - uiStart) / measured; // 開始（warm 回目の反映）と終了（warm + measured 回目）の間は measured 回
             Assert.IsTrue(publishPerCycle <= alonePerCycle + 8, $"公開側: 購読ありで {publishPerCycle} B/回、購読なしで {alonePerCycle} B/回");
             Assert.IsTrue(uiPerCycle < 400, $"UI 側: {uiPerCycle} B/回（上限 400 B）");
         }
@@ -296,5 +296,71 @@ public sealed class B14PublishDrivenUpdateTests
         hub.PublishSnapshotForTest(Snapshot(3), appendHistory: false);
 
         CollectionAssert.AreEqual(new[] { "snapshot", "snapshot", "history", "snapshot" }, order);
+    }
+
+    private static int PendingFlag(SidebarViewModel vm) => (int)typeof(SidebarViewModel)
+        .GetField("_applyPending", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+        .GetValue(vm)!;
+
+    private static UiThreadSignal Signal(SidebarViewModel vm) => (UiThreadSignal)typeof(SidebarViewModel)
+        .GetField("_applySignal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+        .GetValue(vm)!;
+
+    /// <summary>合図を積んだあと、受け取る前に破棄しても、予約中のフラグを残さない（積んだ合図はウィンドウと一緒に捨てられる）。</summary>
+    [STATestMethod]
+    public void Dispose_WithASignalAlreadyPosted_ClearsThePendingFlag()
+    {
+        (MetricsHub hub, SidebarViewModel vm, List<MetricsSnapshot> applied) = Create();
+        hub.PublishSnapshotForTest(Snapshot(1));
+        Assert.AreEqual(1, PendingFlag(vm), "合図を積んで予約中");
+
+        vm.Dispose();
+
+        Assert.AreEqual(0, PendingFlag(vm));
+        Assert.IsFalse(Signal(vm).IsValid);
+        RunScheduled();
+        Assert.AreEqual(0, applied.Count);
+    }
+
+    /// <summary>
+    /// VM を破棄する前に Dispatcher が終了しても、終了の開始でハンドルを無効にし、破棄済みの（再利用されうる）ハンドルへは送らない。
+    /// 積んであった合図の予約中のフラグも下ろす。終了のあとの公開は送らずに戻る（B-14 の再レビュー指摘）。
+    /// </summary>
+    [TestMethod]
+    public void DispatcherShutdown_InvalidatesTheHandle_AndLaterPublishesDoNotPost()
+    {
+        var hub = MetricsHub.CreateForTest();
+        SidebarViewModel? vm = null;
+        Exception? failure = null;
+        int pendingAfterShutdown = -1;
+        bool validAfterShutdown = true;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, new AppSettings(), _ => { });
+                hub.PublishSnapshotForTest(Snapshot(1)); // 合図を積んだまま終了する
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+                pendingAfterShutdown = PendingFlag(vm);
+                validAfterShutdown = Signal(vm).IsValid;
+                hub.PublishSnapshotForTest(Snapshot(2)); // 終了のあと、破棄の前の公開
+                pendingAfterShutdown |= PendingFlag(vm);
+                vm.Dispose(); // 終了のあとの破棄でも例外を出さない
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.IsNull(failure, failure?.ToString());
+        Assert.AreEqual(0, pendingAfterShutdown, "終了で捨てられた合図の予約中のフラグを下ろす");
+        Assert.IsFalse(validAfterShutdown, "終了の開始でハンドルを無効にする");
+
+        // ハンドルが無効なので、どのスレッドからでも PostMessage を呼ばずに false を返す。
+        Assert.IsFalse(Signal(vm!).Post());
     }
 }

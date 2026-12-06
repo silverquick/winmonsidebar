@@ -63,7 +63,8 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         Process = new ProcessSectionViewModel(_context, Math.Max(1, settings.TopProcessCount));
         _context.AvailabilityChanged = OnAvailabilityChanged;
 
-        _applySignal = new UiThreadSignal(ApplyScheduled);
+        // Dispatcher の終了でハンドルが無効になると、積んだ合図は届かない。予約中のフラグを下ろしておく。
+        _applySignal = new UiThreadSignal(ApplyScheduled, ClearPendingApply);
         _historyAppendedHandler = OnHistoryAppended;
         _clockTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
@@ -211,5 +212,9 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         _hub.HistoryAppended -= _historyAppendedHandler;
         _clockTimer.Stop();
         _applySignal.Dispose();
+        // 積んであった合図はウィンドウと一緒に捨てられ、ApplyScheduled は呼ばれない。予約中のフラグを残さない。
+        ClearPendingApply();
     }
+
+    private void ClearPendingApply() => Volatile.Write(ref _applyPending, 0);
 }
