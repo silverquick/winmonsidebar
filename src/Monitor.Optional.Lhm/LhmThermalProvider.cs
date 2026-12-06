@@ -4,6 +4,7 @@ using System.Security.Principal;
 using LibreHardwareMonitor.Hardware;
 using Monitor.Core.Abstractions;
 using Monitor.Core.Models;
+using Monitor.Core.SensorHost;
 
 namespace Monitor.Optional.Lhm;
 
@@ -12,7 +13,7 @@ namespace Monitor.Optional.Lhm;
 /// 管理者権限で起動されたときだけ有効化される。管理者でなければ何もせず、
 /// 常に空の <see cref="ThermalSnapshot"/> を返す（アプリ本体は通常どおり動き続ける）。
 /// </summary>
-public sealed partial class LhmThermalProvider : IThermalProvider, IInitializationRetryProvider
+public sealed partial class LhmThermalProvider : IThermalProvider, IInitializationRetryProvider, IThermalProviderStatus
 {
     private readonly IReadOnlyDictionary<string, string> _sensorAliases;
     private readonly HashSet<string> _hiddenSensors;
@@ -76,6 +77,8 @@ public sealed partial class LhmThermalProvider : IThermalProvider, IInitializati
             return result;
         }, time);
     }
+
+    public bool InitializationPending => _initialization.Pending;
 
     public string? LastFailureReason => _initialization.Pending ? "LHM initialization pending retry" : "LHM sensor sample failed";
     public void Initialize() => _initialization.Initialize();

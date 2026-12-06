@@ -400,7 +400,7 @@ public static class ThermalWire
     /// の文字列を使い回す（サンプルごとに文字列を作らない）。確保は一覧の配列 4 つ（件数ちょうど）とスナップショットだけ。
     /// 名前の表のバージョンが違う・番号が表の範囲外・件数や長さが合わないなら <c>false</c>。
     /// </summary>
-    public static bool TryDecodeThermalSample(ReadOnlySpan<byte> payload, SensorNameList names, out ThermalSampleHeader header, out ThermalSnapshot? snapshot)
+    public static bool TryDecodeThermalSample(ReadOnlySpan<byte> payload, SensorNameList names, out ThermalSampleHeader header, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ThermalSnapshot? snapshot)
     {
         snapshot = null;
         if (!TryReadThermalSampleHeader(payload, out header) || header.NamesVersion != names.Version)
