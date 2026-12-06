@@ -5,7 +5,8 @@ namespace Monitor.Core.Alerts;
 
 /// <summary>
 /// 1 つのプロセスが CPU を張り付かせ続ける状態（B-12）を判定するステートフル部品。Hub のプロセスのレーンが、取得できた
-/// サンプルごとに <see cref="Update"/> を呼び、結果を <see cref="ProcessSnapshot.Alert"/> に付けて返す。
+/// サンプルごとに <see cref="Update"/> を呼び、結果を 警告レベルを返す（スナップショットには <see cref="MetricsSnapshot.ProcessAlertLevel"/> として載る）。
+/// 入力は、表示用の上位 K 件と、K の外にいる張り付き候補（<see cref="Abstractions.IProcessAlertCandidateSource"/>）の両方。
 /// 判定: プロセスの CPU 使用率を 1 コア分を 100 とした値（全体の % × 論理プロセッサ数）に直し、
 /// <see cref="AlertThresholdSet.ProcessCpuCorePercent"/> 以上が <see cref="AlertThresholdSet.ProcessCpuDuration"/> 続いたら注意。
 /// 基準を 1 コア分にした理由は <see cref="AlertThresholds.ProcessCpuCorePercent"/> のコメントを参照。
@@ -34,6 +35,7 @@ public sealed class ProcessCpuAlertTracker
     private readonly int _logicalProcessors;
     private readonly TimeSpan _maxSampleGap;
     private readonly List<Entry> _entries = new();
+    private volatile ProcessAlertInfo? _current;
 
     /// <param name="logicalProcessors">論理プロセッサ数（既定は <see cref="Environment.ProcessorCount"/>）。
     /// <see cref="ProcessInfo.CpuPercent"/> は全体を 100 とした値なので、この数を掛けて 1 コア分を 100 とした値に直す。</param>
@@ -48,20 +50,38 @@ public sealed class ProcessCpuAlertTracker
         _maxSampleGap = maxSampleGap ?? DefaultMaxSampleGap;
     }
 
-    /// <param name="snapshot">取得できたプロセスのスナップショット（CPU 使用率の降順の上位）。</param>
+    /// <summary>警告中の対象（いちばん長く張り付いているプロセス）。警告中でなければ null。別のスレッドから読める。</summary>
+    public ProcessAlertInfo? Current => _current;
+
+    /// <summary>取得失敗などで観測が途切れた。まだ発報していない継続は捨てる（欠測をまたいで高負荷を継続と数えない）。
+    /// 発報済みの警告は、次の有効な判定まで保つ。</summary>
+    public void Invalidate()
+    {
+        for (int i = _entries.Count - 1; i >= 0; i--)
+        {
+            if (_entries[i].Sustained < _duration)
+            {
+                _entries.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <param name="top">取得できたプロセス（CPU 使用率の降順の上位 K 件）。</param>
+    /// <param name="extra">上位 K 件の外の張り付き候補（無ければ null）。</param>
     /// <param name="elapsed">前回のサンプルからの経過時間。</param>
-    public ProcessSnapshot Update(ProcessSnapshot snapshot, TimeSpan elapsed)
+    public AlertLevel Update(IReadOnlyList<ProcessInfo> top, IReadOnlyList<ProcessInfo>? extra, TimeSpan elapsed)
     {
         if (!_enabled)
         {
-            return snapshot;
+            return AlertLevel.None;
         }
 
         if (elapsed <= TimeSpan.Zero || elapsed > _maxSampleGap)
         {
             // 長い空白（スリープ復帰など）をまたいだ継続は数えない。
             _entries.Clear();
-            return snapshot;
+            _current = null;
+            return AlertLevel.None;
         }
 
         Span<Entry> entries = CollectionsMarshal.AsSpan(_entries);
@@ -70,41 +90,13 @@ public sealed class ProcessCpuAlertTracker
             entries[i].Seen = false;
         }
 
-        IReadOnlyList<ProcessInfo> processes = snapshot.Processes;
-        for (int i = 0; i < processes.Count; i++)
+        Observe(top, elapsed);
+        if (extra is not null)
         {
-            ProcessInfo p = processes[i];
-            double corePercent = p.CpuPercent * _logicalProcessors;
-            if (corePercent < _release)
-            {
-                continue;
-            }
-
-            int index = Find(p);
-            if (index >= 0)
-            {
-                ref Entry entry = ref CollectionsMarshal.AsSpan(_entries)[index];
-                if (corePercent >= _threshold)
-                {
-                    entry.Sustained += elapsed;
-                }
-                else if (entry.Sustained < _duration)
-                {
-                    // 閾値を下回った。まだ発報していなければ、継続は途切れた（下の掃除で捨てる）。発報後は維持する。
-                    continue;
-                }
-
-                entry.LastCorePercent = corePercent;
-                entry.Seen = true;
-            }
-            else if (corePercent >= _threshold)
-            {
-                // 新しく閾値以上になった。この間隔の計測値が閾値以上だったので、継続はこの間隔から数える。
-                _entries.Add(new Entry { Pid = p.Pid, Name = p.Name, Sustained = elapsed, LastCorePercent = corePercent, Seen = true });
-            }
+            Observe(extra, elapsed);
         }
 
-        // 見えなくなった（閾値の維持の下限を下回った・上位から外れた・終了した）プロセスを捨てる。
+        // 見えなくなった（閾値の維持の下限を下回った・候補から外れた・終了した）プロセスを捨てる。
         for (int i = _entries.Count - 1; i >= 0; i--)
         {
             if (!_entries[i].Seen)
@@ -124,11 +116,58 @@ public sealed class ProcessCpuAlertTracker
 
         if (worst < 0)
         {
-            return snapshot;
+            _current = null;
+            return AlertLevel.None;
         }
 
         Entry w = _entries[worst];
-        return snapshot with { Alert = new ProcessAlert(AlertLevel.Caution, w.Pid, w.Name, w.LastCorePercent) };
+        ProcessAlertInfo? current = _current;
+        if (current is null || current.Pid != w.Pid || !string.Equals(current.Name, w.Name, StringComparison.Ordinal))
+        {
+            _current = new ProcessAlertInfo(w.Pid, w.Name, w.LastCorePercent);
+        }
+        else
+        {
+            current.CorePercent = w.LastCorePercent;
+        }
+
+        return AlertLevel.Caution;
+    }
+
+    private void Observe(IReadOnlyList<ProcessInfo> processes, TimeSpan elapsed)
+    {
+        for (int i = 0; i < processes.Count; i++)
+        {
+            ProcessInfo p = processes[i];
+            double corePercent = p.CpuPercent * _logicalProcessors;
+            if (corePercent < _release)
+            {
+                continue;
+            }
+
+            int index = Find(p);
+            if (index >= 0)
+            {
+                ref Entry entry = ref CollectionsMarshal.AsSpan(_entries)[index];
+                if (corePercent >= _threshold)
+                {
+                    entry.Sustained += elapsed;
+                }
+                else if (entry.Sustained < _duration)
+                {
+                    // 閾値を下回った。まだ発報していなければ、継続は途切れた（呼び出し側の掃除で捨てる）。発報後は維持する。
+                    continue;
+                }
+
+                entry.LastCorePercent = corePercent;
+                entry.Seen = true;
+            }
+            else if (corePercent >= _threshold)
+            {
+                // 新しく閾値以上になった。この間隔の計測値が閾値以上だったので、継続はこの間隔から数える。
+                _entries.Add(new Entry { Pid = p.Pid, Name = p.Name, Sustained = elapsed, LastCorePercent = corePercent, Seen = true });
+            }
+        }
     }
 
     private int Find(ProcessInfo p)

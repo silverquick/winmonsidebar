@@ -102,7 +102,7 @@ public sealed class AlertThresholdSet
         DiskTempCriticalFallbackMarginC = Pick(
             o?.DiskTemperatureCriticalMargin, AlertThresholds.DiskTempCriticalFallbackMarginC, 0, MaxTemperatureMarginC);
 
-        ProcessCpuAlertEnabled = o?.ProcessCpu?.Enabled ?? true;
+        ProcessCpuAlertEnabled = o?.ProcessCpu?.Enabled ?? false;
         ProcessCpuCorePercent = Pick(o?.ProcessCpu?.CorePercent, AlertThresholds.ProcessCpuCorePercent, MinProcessCorePercent, MaxProcessCorePercent);
         ProcessCpuDuration = TimeSpan.FromSeconds(Pick(
             o?.ProcessCpu?.Seconds, AlertThresholds.ProcessCpuDuration.TotalSeconds, MinProcessSeconds, MaxSeconds));
@@ -142,11 +142,17 @@ public sealed class AlertThresholdSet
     public double DiskTempCriticalFallbackMarginC { get; }
 
     // プロセスの CPU 張り付き（B-12）
-    /// <summary>false なら警告せず、折りたたんだ間のプロセス計測も止める（従来どおり）。</summary>
+    /// <summary>true にすると警告し、折りたたんでもプロセスを計測する。既定は false（従来どおり、折りたたみ中は計測しない）。
+    /// 有効にすると、計測のためのヒープ確保が折りたたみ中も 2 秒ごとに約 1 MB（開発機の実測）増える。</summary>
     public bool ProcessCpuAlertEnabled { get; }
 
     /// <summary>1 コア分を 100 とした CPU 使用率（%）。</summary>
     public double ProcessCpuCorePercent { get; }
+
+    /// <summary>警告の維持の下限（閾値の <see cref="AlertThresholds.ProcessCpuReleaseRatio"/>）を、全体を 100 とした
+    /// CPU 使用率に直した値。警告が無効なら 0（プロバイダは警告用の候補を集めない）。</summary>
+    public double ProcessCpuReleaseTotalPercent(int logicalProcessors) =>
+        ProcessCpuAlertEnabled ? ProcessCpuCorePercent * AlertThresholds.ProcessCpuReleaseRatio / Math.Max(1, logicalProcessors) : 0.0;
 
     /// <summary>この使用率以上が続いたら注意にする時間。</summary>
     public TimeSpan ProcessCpuDuration { get; }

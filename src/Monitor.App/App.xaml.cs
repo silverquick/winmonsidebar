@@ -108,7 +108,7 @@ public partial class App : Application
             new DiskProvider(),
             new NetworkProvider(),
             new GpuProvider(NvidiaVendorSensors.TryCreate, static message => AppLog.Write(message)),
-            new ProcessProvider(options.TopProcessCount),
+            new ProcessProvider(options.TopProcessCount, options.Thresholds.ProcessCpuReleaseTotalPercent(Environment.ProcessorCount)),
             thermalProvider,
             new VolumeProvider(static message => AppLog.Write(message)));
 

@@ -61,7 +61,8 @@ public sealed class B12NetworkProcessAlertTests
         var down = up with
         {
             Timestamp = up.Timestamp.AddSeconds(1),
-            Network = NetworkSnapshot.Empty with { LinkAlertLevel = AlertLevel.Caution, LinkLostName = "Ethernet" },
+            Network = NetworkSnapshot.Empty,
+            NetworkAlertLevel = AlertLevel.Caution,
         };
         hub.PublishSnapshotForTest(down);
         vm.ApplyLatestSnapshot();
@@ -80,10 +81,7 @@ public sealed class B12NetworkProcessAlertTests
     public void Network_Collapsed_StillShowsTheWarning_AndUnavailableClearsIt()
     {
         var hub = MetricsHub.CreateForTest();
-        var down = MetricsSnapshot.Empty with
-        {
-            Network = NetworkSnapshot.Empty with { LinkAlertLevel = AlertLevel.Caution, LinkLostName = "Wi-Fi" },
-        };
+        var down = MetricsSnapshot.Empty with { NetworkAlertLevel = AlertLevel.Caution };
         hub.PublishSnapshotForTest(down);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(networkExpanded: false), _ => { });
         Assert.AreEqual(AlertLevel.Caution, vm.NetworkAlertLevel, "折りたたんでいても見出しに出る");
@@ -106,22 +104,33 @@ public sealed class B12NetworkProcessAlertTests
 
     // ----- ViewModel: プロセス -----
 
+    private static readonly AlertThresholdSet ProcessAlertEnabled = AlertThresholdSet.FromOverrides(
+        new AlertThresholdOverrides { ProcessCpu = new ProcessCpuOverride { Enabled = true } });
+
+    private static MetricsHub ProcessHub() => MetricsHub.CreateForTest(new MetricsHubOptions { Thresholds = ProcessAlertEnabled });
+
+    /// <summary>トラッカーに 1 コア分の張り付きを 30 秒入力して、警告中の対象を作る。</summary>
+    private static void Peg(MetricsHub hub, int pid, string name)
+    {
+        ProcessInfo[] top = [Proc(pid, name, 99.0 / Environment.ProcessorCount)];
+        for (int i = 0; i < 16; i++)
+        {
+            hub.ProcessAlertTrackerForTest.Update(top, null, TimeSpan.FromSeconds(2));
+        }
+    }
+
     [STATestMethod]
     public void Process_Alert_ReplacesTheSummaryWithTheProcess_AndRestoresIt()
     {
-        var hub = MetricsHub.CreateForTest();
+        MetricsHub hub = ProcessHub();
         var normal = MetricsSnapshot.Empty with { Processes = new ProcessSnapshot([Proc(1, "idle", 1)]) };
         hub.PublishSnapshotForTest(normal);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(), _ => { });
         Assert.AreEqual(AlertLevel.None, vm.ProcessAlertLevel);
         Assert.AreEqual("上位 8 件", vm.ProcessSummary);
 
-        var alert = new ProcessAlert(AlertLevel.Caution, 4242, "stuck", 99);
-        var stuck = normal with
-        {
-            Timestamp = normal.Timestamp.AddSeconds(1),
-            Processes = new ProcessSnapshot([Proc(4242, "stuck", 6)], alert),
-        };
+        Peg(hub, 4242, "stuck");
+        var stuck = normal with { Timestamp = normal.Timestamp.AddSeconds(1), ProcessAlertLevel = AlertLevel.Caution };
         hub.PublishSnapshotForTest(stuck);
         vm.ApplyLatestSnapshot();
         Assert.AreEqual(AlertLevel.Caution, vm.ProcessAlertLevel);
@@ -142,9 +151,9 @@ public sealed class B12NetworkProcessAlertTests
     [STATestMethod]
     public void Process_Collapsed_StillShowsTheWarning_AndUnavailableShowsDash()
     {
-        var hub = MetricsHub.CreateForTest();
-        var alert = new ProcessAlert(AlertLevel.Caution, 7, "loop", 99);
-        var stuck = MetricsSnapshot.Empty with { Processes = new ProcessSnapshot([Proc(7, "loop", 6)], alert) };
+        MetricsHub hub = ProcessHub();
+        Peg(hub, 7, "loop");
+        var stuck = MetricsSnapshot.Empty with { ProcessAlertLevel = AlertLevel.Caution };
         hub.PublishSnapshotForTest(stuck);
         using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, Settings(processExpanded: false), _ => { });
         Assert.AreEqual(AlertLevel.Caution, vm.ProcessAlertLevel);
@@ -219,13 +228,13 @@ public sealed class B12NetworkProcessAlertTests
         };
         var hub = Hub(options, new ScriptedNetwork(), new Fixed<ProcessSnapshot>(ProcessSnapshot.Empty));
         using var warned = new ManualResetEventSlim();
-        hub.SnapshotAvailable += s => { if (s.Network.LinkAlertLevel == AlertLevel.Caution) warned.Set(); };
+        hub.SnapshotAvailable += s => { if (s.NetworkAlertLevel == AlertLevel.Caution) warned.Set(); };
         hub.Start();
         try { Assert.IsTrue(warned.Wait(TimeSpan.FromSeconds(10))); }
         finally { await hub.DisposeAsync(); }
 
-        Assert.AreEqual(AlertLevel.Caution, hub.Latest!.Network.LinkAlertLevel);
-        Assert.AreEqual("Ethernet", hub.Latest.Network.LinkLostName);
+        Assert.AreEqual(AlertLevel.Caution, hub.Latest!.NetworkAlertLevel);
+        Assert.AreEqual("Ethernet", hub.NetworkLinkLostName);
         string[] logged = lines.ToArray();
         Assert.AreEqual(1, logged.Count(l => l.Contains("発報 Network", StringComparison.Ordinal)));
         StringAssert.Contains(logged.Single(l => l.Contains("Network", StringComparison.Ordinal)), "last in use: Ethernet");
@@ -247,44 +256,76 @@ public sealed class B12NetworkProcessAlertTests
         public void Dispose() { }
     }
 
-    [TestMethod]
-    public async Task Hub_SamplesProcessesWhileCollapsed_WhenTheAlertIsEnabled()
+    private static MetricsHubOptions ProcessOptions(AlertThresholdSet? thresholds) => new()
     {
-        var options = new MetricsHubOptions
-        {
-            FastInterval = TimeSpan.FromHours(1), ProcessInterval = TimeSpan.FromMilliseconds(20),
-            ThermalInterval = TimeSpan.FromHours(1), VolumeInterval = TimeSpan.FromHours(1),
-        };
+        FastInterval = TimeSpan.FromHours(1), ProcessInterval = TimeSpan.FromMilliseconds(10),
+        ThermalInterval = TimeSpan.FromHours(1), VolumeInterval = TimeSpan.FromHours(1),
+        Thresholds = thresholds ?? AlertThresholdSet.Default,
+    };
+
+    [TestMethod]
+    public async Task Hub_SamplesProcessesWhileCollapsed_OnlyWhenTheAlertIsEnabled()
+    {
         var processes = new PeggedProcesses();
-        var hub = Hub(options, new Fixed<NetworkSnapshot>(NetworkSnapshot.Empty), processes);
+        var hub = Hub(ProcessOptions(ProcessAlertEnabled), new Fixed<NetworkSnapshot>(NetworkSnapshot.Empty), processes);
         hub.SetProcessSamplingEnabled(false); // 折りたたんだ状態
         hub.Start();
-        // 継続時間の判定は ProcessCpuAlertTrackerTests で確かめる。ここでは「折りたたんでも計測する」ことだけを確かめる。
         try { Assert.IsTrue(SpinWait.SpinUntil(() => processes.Samples >= 3, TimeSpan.FromSeconds(10))); }
         finally { await hub.DisposeAsync(); }
-        Assert.IsTrue(hub.Latest!.Processes.Processes.Count > 0, "折りたたんでいても、警告が有効なら計測した一覧を公開する");
+        Assert.IsTrue(hub.Latest!.Processes.Processes.Count > 0, "警告を有効にしたときは、折りたたんでいても計測した一覧を公開する");
     }
 
     [TestMethod]
-    public async Task Hub_DoesNotSampleProcessesWhileCollapsed_WhenTheAlertIsDisabled()
+    public async Task Hub_DoesNotSampleProcessesWhileCollapsed_ByDefault()
     {
-        var options = new MetricsHubOptions
-        {
-            FastInterval = TimeSpan.FromHours(1), ProcessInterval = TimeSpan.FromMilliseconds(10),
-            ThermalInterval = TimeSpan.FromHours(1), VolumeInterval = TimeSpan.FromHours(1),
-            Thresholds = AlertThresholdSet.FromOverrides(new AlertThresholdOverrides
-            {
-                ProcessCpu = new ProcessCpuOverride { Enabled = false },
-            }),
-        };
+        // 回帰: 既定で折りたたみ中も計測して、2 秒ごとに約 1 MB のヒープ確保が増えていた。
         var processes = new PeggedProcesses();
-        var hub = Hub(options, new Fixed<NetworkSnapshot>(NetworkSnapshot.Empty), processes);
+        var hub = Hub(ProcessOptions(null), new Fixed<NetworkSnapshot>(NetworkSnapshot.Empty), processes);
         hub.SetProcessSamplingEnabled(false);
         hub.Start();
         await Task.Delay(300);
-        Assert.AreEqual(0, processes.Samples, "従来どおり、折りたたんだ間は計測しない");
+        Assert.AreEqual(0, processes.Samples, "既定では、従来どおり折りたたんだ間は計測しない");
         hub.SetProcessSamplingEnabled(true);
         Assert.IsTrue(SpinWait.SpinUntil(() => processes.Samples >= 1, TimeSpan.FromSeconds(10)), "展開すれば計測する");
         await hub.DisposeAsync();
+    }
+
+    // ----- プロバイダ: 上位 K 件の外の候補 -----
+
+    [TestMethod]
+    public void ProcessProvider_WithoutAlertMinimum_CollectsNoCandidates()
+    {
+        using var provider = new ProcessProvider(topProcessCount: 1);
+        provider.Initialize();
+        provider.Sample(TimeSpan.FromSeconds(1));
+        Thread.Sleep(200);
+        provider.Sample(TimeSpan.FromMilliseconds(200));
+        Assert.AreEqual(0, provider.AlertCandidates.Count, "警告を無効にしている（既定）ときは、候補を集めず確保も増やさない");
+    }
+
+    [TestMethod]
+    public void ProcessProvider_WithAlertMinimum_ReturnsBusyProcessesOutsideTheTopK()
+    {
+        using var provider = new ProcessProvider(topProcessCount: 1, alertMinCpuPercent: 0.0001);
+        provider.Initialize();
+        provider.Sample(TimeSpan.FromSeconds(1));
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            Thread.Sleep(250);
+            ProcessSnapshot snapshot = provider.Sample(TimeSpan.FromMilliseconds(250));
+            if (provider.AlertCandidates.Count > 0)
+            {
+                Assert.AreEqual(1, snapshot.Processes.Count);
+                foreach (ProcessInfo extra in provider.AlertCandidates)
+                {
+                    Assert.AreNotEqual(snapshot.Processes[0].Pid, extra.Pid, "上位 K 件と重複しない");
+                    Assert.IsTrue(extra.CpuPercent >= 0.0001);
+                }
+
+                return;
+            }
+        }
+
+        Assert.Inconclusive("5 秒のあいだ、上位 1 件の外に CPU を使うプロセスが見つからなかった。");
     }
 }

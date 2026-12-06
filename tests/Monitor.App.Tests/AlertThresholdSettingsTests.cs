@@ -135,4 +135,67 @@ public sealed class AlertThresholdSettingsTests
         Assert.AreEqual(AlertLevel.None, defaultVm.CpuAlertLevel);
         Assert.AreEqual(AlertLevel.None, defaultVm.MemoryAlertLevel);
     }
+
+    // ----- B-33: 型違いの値は、その項目だけを既定値に戻す -----
+
+    [TestMethod]
+    public void Lenient_OneWrongTypedThreshold_KeepsEveryOtherSetting()
+    {
+        // 回帰: 閾値 1 つの型違いで、TopProcessCount などの設定全体が既定値に戻っていた。
+        string json = """
+            {
+              "TopProcessCount": 4,
+              "ExpandedSections": { "cpu": false, "gpu": "yes", "memory": true },
+              "AlertThresholds": {
+                "CpuTemperature": { "Caution": "80", "Critical": 92 },
+                "Hdd": { "TemperatureCaution": 50, "BusyCautionPercent": [1] },
+                "Drive": 5,
+                "Nvme": { "TemperatureCritical": 85 }
+              }
+            }
+            """;
+        Assert.ThrowsExactly<JsonException>(() => JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.AppSettings));
+
+        AppSettings? settings = SettingsStore.ParseLeniently(json);
+        Assert.IsNotNull(settings);
+        settings.Normalize();
+        Assert.AreEqual(4, settings.TopProcessCount);
+        Assert.IsFalse(settings.ExpandedSections["cpu"]);
+        Assert.IsTrue(settings.ExpandedSections["memory"]);
+        Assert.IsFalse(settings.ExpandedSections.ContainsKey("gpu"), "型違いの項目だけを捨てる");
+        AlertThresholdSet t = settings.ResolveAlertThresholds();
+        Assert.AreEqual(85.0, t.CpuTempCautionC, "型違いの項目は既定値");
+        Assert.AreEqual(92.0, t.CpuTempCriticalC, "同じ組の正しい項目は生かす");
+        Assert.AreEqual(50.0, t.ForMedia(DiskMedia.Hdd).TemperatureCautionC, "媒体ごとの正常値は生かす");
+        Assert.AreEqual(95.0, t.ForMedia(DiskMedia.Hdd).BusyCautionPercent);
+        Assert.AreEqual(32.0, t.DriveFreeGbCaution);
+        Assert.AreEqual(85.0, t.ForMedia(DiskMedia.Nvme).TemperatureCriticalC);
+    }
+
+    [TestMethod]
+    public void Lenient_SyntaxErrorsAndNonObjectRoots_StillThrow_SoTheyAreBackedUp()
+    {
+        Assert.Throws<JsonException>(() => SettingsStore.ParseLeniently("{ \"TopProcessCount\": 4,"));
+        Assert.Throws<JsonException>(() => SettingsStore.ParseLeniently("[1, 2]"));
+    }
+
+    [TestMethod]
+    public void OverflowedNumber_IsDroppedSoTheSettingsCanStillBeSaved()
+    {
+        // 回帰: 1e309（Infinity）が元の設定に残り、保存のシリアライズが失敗し続けていた。
+        AppSettings settings = Read("{ \"TopProcessCount\": 4, \"AlertThresholds\": { \"CpuTemperature\": { \"Caution\": 1e309, \"Critical\": 90 } } }");
+        Assert.AreEqual(4, settings.TopProcessCount);
+        Assert.IsNull(settings.AlertThresholds!.CpuTemperature!.Caution);
+        Assert.AreEqual(90.0, settings.AlertThresholds.CpuTemperature.Critical);
+        settings.TopProcessCount = 3;
+        string json = JsonSerializer.Serialize(settings, AppSettingsJsonContext.Default.AppSettings);
+        Assert.AreEqual(3, Read(json).TopProcessCount);
+
+        var inMemory = new AppSettings { AlertThresholds = new AlertThresholdOverrides { MotherboardTemperatureCaution = double.PositiveInfinity } };
+        inMemory.Normalize();
+        Assert.IsNull(inMemory.AlertThresholds!.MotherboardTemperatureCaution);
+        Assert.IsFalse(AppSettingsCanBeSerialized(inMemory) is null);
+    }
+
+    private static string? AppSettingsCanBeSerialized(AppSettings s) => JsonSerializer.Serialize(s, AppSettingsJsonContext.Default.AppSettings);
 }

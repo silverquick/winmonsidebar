@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Monitor.App.Diagnostics;
 
 namespace Monitor.App.Settings;
@@ -67,7 +68,19 @@ public static class SettingsStore
                 }
 
                 string json = File.ReadAllText(FilePath);
-                AppSettings? settings = JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.AppSettings);
+                AppSettings? settings;
+                try
+                {
+                    settings = JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.AppSettings);
+                }
+                catch (JsonException)
+                {
+                    // 型が合わない値（閾値に文字列を書いたなど）があっても、ほかの設定を捨てない。型が合わない項目だけを
+                    // 既定値へ戻して読み直す。JSON として壊れている（構文エラー）場合は、ここでも JsonException になり、
+                    // 従来どおり .bak へ退避する（B-05）。
+                    settings = ParseLeniently(json);
+                }
+
                 if (settings is null)
                 {
                     TryBackupCorruptedFile(FilePath);
@@ -87,6 +100,72 @@ public static class SettingsStore
                 // 破損した設定ファイル/権限不足/その他 I/O エラーはすべて既定値へフォールバックする。
                 return new AppSettings();
             }
+        }
+    }
+
+    /// <summary>
+    /// 型が合わない項目だけを取り除いて読み込む（B-33）。項目ごとに、その項目だけを持つ最小の JSON を読めるかを確かめ、
+    /// 読めない項目を捨てる（入れ子のオブジェクトは中の項目まで掘り下げる）。捨てた項目はログに残す。ファイルはこの場では
+    /// 書き換えない（次の保存で、捨てた項目を除いた内容になる）。構文エラーや、ルートがオブジェクトでない JSON は
+    /// <see cref="JsonException"/> のままにして、破損として退避させる。
+    /// </summary>
+    internal static AppSettings? ParseLeniently(string json)
+    {
+        if (JsonNode.Parse(json) is not JsonObject root)
+        {
+            throw new JsonException("設定のルートがオブジェクトではありません。");
+        }
+
+        var dropped = new List<string>();
+        DropInvalidMembers(root, root, new List<string>(), dropped);
+        if (dropped.Count > 0)
+        {
+            AppLog.Write("settings: 型が合わない項目を既定値に戻した: " + string.Join(", ", dropped));
+        }
+
+        return root.Deserialize(AppSettingsJsonContext.Default.AppSettings);
+    }
+
+    private static void DropInvalidMembers(JsonObject root, JsonObject node, List<string> path, List<string> dropped)
+    {
+        foreach (string key in node.Select(static pair => pair.Key).ToList())
+        {
+            JsonNode? value = node[key];
+            path.Add(key);
+            if (!CanRead(root, path, value))
+            {
+                if (value is JsonObject child)
+                {
+                    DropInvalidMembers(root, child, path, dropped);
+                }
+
+                if (!CanRead(root, path, node[key]))
+                {
+                    node.Remove(key);
+                    dropped.Add(string.Join('.', path));
+                }
+            }
+
+            path.RemoveAt(path.Count - 1);
+        }
+    }
+
+    /// <summary>ルートからの経路 <paramref name="path"/> の位置に <paramref name="value"/> だけを置いた JSON が読めるか。</summary>
+    private static bool CanRead(JsonObject root, List<string> path, JsonNode? value)
+    {
+        JsonNode? leaf = value?.DeepClone();
+        for (int i = path.Count - 1; i >= 0; i--)
+        {
+            leaf = new JsonObject { [path[i]] = leaf };
+        }
+
+        try
+        {
+            return leaf.Deserialize(AppSettingsJsonContext.Default.AppSettings) is not null;
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 

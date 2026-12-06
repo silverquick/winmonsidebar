@@ -87,6 +87,7 @@ public sealed class AppSettings
     /// </summary>
     public void Normalize()
     {
+        AlertThresholds?.DropNonFinite();
         ThicknessDip = NormalizeThicknessDip(ThicknessDip);
         Edge = NormalizeEdge(Edge);
 

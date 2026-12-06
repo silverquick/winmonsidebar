@@ -16,8 +16,19 @@ public sealed class AlertSnapshotObserver
     private readonly object _gate = new();
     private readonly AlertThresholdSet _thresholds;
 
+    private readonly NetworkLinkAlertTracker? _networkTracker;
+    private readonly ProcessCpuAlertTracker? _processTracker;
+
     /// <param name="thresholds">警告の閾値（既定は <see cref="AlertThresholdSet.Default"/>）。</param>
-    public AlertSnapshotObserver(AlertThresholdSet? thresholds = null) => _thresholds = thresholds ?? AlertThresholdSet.Default;
+    /// <param name="networkTracker">リンク切断の警告の詳細（アダプター名）を読むトラッカー。</param>
+    /// <param name="processTracker">CPU 張り付きの警告の詳細（プロセス）を読むトラッカー。</param>
+    public AlertSnapshotObserver(
+        AlertThresholdSet? thresholds = null, NetworkLinkAlertTracker? networkTracker = null, ProcessCpuAlertTracker? processTracker = null)
+    {
+        _thresholds = thresholds ?? AlertThresholdSet.Default;
+        _networkTracker = networkTracker;
+        _processTracker = processTracker;
+    }
 
     /// <summary>スナップショットを評価し、遷移があれば記録する 1 行ずつの文字列を返す（無ければ null）。</summary>
     public string[]? Observe(MetricsSnapshot snapshot)
@@ -119,10 +130,10 @@ public sealed class AlertSnapshotObserver
             return;
         }
 
-        // リンク切断の判定は Hub のサンプルごとに NetworkLinkAlertTracker が付けたレベルを使う（状態を持つため、ここでは再判定しない）。
+        // リンク切断の判定は Hub のサンプルごとに NetworkLinkAlertTracker が付けたレベル（スナップショットの NetworkAlertLevel）を使う（状態を持つため、ここでは再判定しない）。
         Add(_log.Update(
-            AlertSection.Network, s.Network.LinkAlertLevel, true,
-            new AlertCause(AlertCauseKind.NetworkLinkDown, 0, s.Network.LinkLostName, double.NaN)));
+            AlertSection.Network, s.NetworkAlertLevel, true,
+            new AlertCause(AlertCauseKind.NetworkLinkDown, 0, _networkTracker?.LastInUse, double.NaN)));
     }
 
     private void ObserveProcess(MetricsSnapshot s)
@@ -132,10 +143,10 @@ public sealed class AlertSnapshotObserver
             return;
         }
 
-        ProcessAlert alert = s.Processes.Alert;
+        ProcessAlertInfo? info = _processTracker?.Current;
         Add(_log.Update(
-            AlertSection.Process, alert.Level, true,
-            new AlertCause(AlertCauseKind.ProcessCpu, alert.Pid, alert.Name, alert.CorePercent)));
+            AlertSection.Process, s.ProcessAlertLevel, true,
+            info is null ? default : new AlertCause(AlertCauseKind.ProcessCpu, info.Pid, info.Name, info.CorePercent)));
     }
 
     private void ObserveStorage(MetricsSnapshot s)

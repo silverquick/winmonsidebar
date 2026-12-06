@@ -271,7 +271,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             if (value && _hub.Latest is MetricsSnapshot latest)
             {
                 UpdateAvailability(latest);
-                ApplyNetwork(latest.Network);
+                ApplyNetwork(latest.Network, latest.NetworkAlertLevel);
             }
         }
     }
@@ -730,8 +730,8 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         ApplyGpu(s.Gpu);
         ApplyMemory(s.Memory);
         ApplyStorage(s.Disk, s.Volumes, s.Thermal);
-        ApplyNetwork(s.Network);
-        ApplyProcessAlert(s.Processes.Alert);
+        ApplyNetwork(s.Network, s.NetworkAlertLevel);
+        ApplyProcessAlert(s.ProcessAlertLevel);
 
         // モジュール、ページファイル、温度、プロセスは低頻度プロバイダが返す同じリスト/インスタンスを
         // fast tick にそのまま載せている。参照が変わった時だけ行 VM を作り直す。
@@ -1582,7 +1582,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private const string NetworkLinkDownSummary = "リンク切断";
 
     /// <summary>プロセスの CPU 張り付きの警告を見出しに反映する（折りたたみ中も更新）。要約は警告の対象のプロセスに替える。</summary>
-    private void ApplyProcessAlert(ProcessAlert alert)
+    private void ApplyProcessAlert(AlertLevel level)
     {
         bool unavailable = IsUnavailable(MetricSources.Processes);
         ProcessPulseSuppressed = NextPulseSuppressed(unavailable, ref _processWasUnavailable);
@@ -1593,8 +1593,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        ProcessAlertLevel = alert.Level;
-        if (alert.Level == AlertLevel.None)
+        // 警告の対象はトラッカーから読む（スナップショットには載せない）。対象が取れなければ、要約は通常のまま。
+        ProcessAlertInfo? alert = level == AlertLevel.None ? null : _hub.ProcessAlertInfo;
+        ProcessAlertLevel = level;
+        if (alert is null)
         {
             if (_processAlertSummaryPid >= 0)
             {
@@ -1614,10 +1616,10 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void ApplyNetwork(NetworkSnapshot network)
+    private void ApplyNetwork(NetworkSnapshot network, AlertLevel linkAlertLevel)
     {
         NetworkPulseSuppressed = NextPulseSuppressed(IsUnavailable(MetricSources.Network), ref _networkWasUnavailable);
-        NetworkAlertLevel = IsUnavailable(MetricSources.Network) ? AlertLevel.None : network.LinkAlertLevel;
+        NetworkAlertLevel = IsUnavailable(MetricSources.Network) ? AlertLevel.None : linkAlertLevel;
         if (IsUnavailable(MetricSources.Network))
         {
             NetworkSummary = NetworkAllSummary = NetworkNicName = NetworkDownText = NetworkUpText = "—";
@@ -1629,7 +1631,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
 
         string downText = TextInterner.Concat("↓ ", ByteFormatter.Bits(network.TotalReceiveBytesPerSec));
         string upText = TextInterner.Concat("↑ ", ByteFormatter.Bits(network.TotalSendBytesPerSec));
-        NetworkSummary = network.LinkAlertLevel != AlertLevel.None
+        NetworkSummary = linkAlertLevel != AlertLevel.None
             ? NetworkLinkDownSummary
             : TextInterner.Concat(downText, " ", upText);
 

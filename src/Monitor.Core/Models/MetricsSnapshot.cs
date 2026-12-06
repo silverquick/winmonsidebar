@@ -23,6 +23,13 @@ public sealed record MetricsSnapshot(
 {
     public MetricSources UnavailableSources { get; init; }
 
+    // リンク切断（B-12）とプロセスの CPU 張り付き（B-12）の警告レベル。Hub のトラッカーが付ける。1 バイトずつで、
+    // 公開ごとのスナップショットのサイズは増えない（AlertLevel のコメント参照）。詳細（アダプター名・プロセス）は
+    // MetricsHub.NetworkLinkLostName / ProcessAlertInfo から読む。
+    public Alerts.AlertLevel NetworkAlertLevel { get; init; }
+
+    public Alerts.AlertLevel ProcessAlertLevel { get; init; }
+
     public static MetricsSnapshot Empty { get; } = new(
         Timestamp: DateTimeOffset.UnixEpoch,
         Cpu: CpuSnapshot.Empty,

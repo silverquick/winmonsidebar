@@ -8,18 +8,35 @@ namespace Monitor.Core.Tests;
 [TestClass]
 public sealed class NetworkProcessAlertLogTests
 {
-    private static MetricsSnapshot Snapshot(
-        AlertLevel link = AlertLevel.None, string? lost = null, ProcessAlert alert = default, MetricSources unavailable = MetricSources.None) =>
-        MetricsSnapshot.Empty with
-        {
-            Network = NetworkSnapshot.Empty with { LinkAlertLevel = link, LinkLostName = lost },
-            Processes = ProcessSnapshot.Empty with { Alert = alert },
-            UnavailableSources = unavailable,
-        };
+    private static readonly AlertThresholdSet Enabled = AlertThresholdSet.FromOverrides(
+        new AlertThresholdOverrides { ProcessCpu = new ProcessCpuOverride { Enabled = true } });
 
-    private static List<string> Run(params MetricsSnapshot[] snapshots)
+    private static MetricsSnapshot Snapshot(
+        AlertLevel link = AlertLevel.None, AlertLevel process = AlertLevel.None, MetricSources unavailable = MetricSources.None) =>
+        MetricsSnapshot.Empty with { NetworkAlertLevel = link, ProcessAlertLevel = process, UnavailableSources = unavailable };
+
+    private static NetworkLinkAlertTracker NetworkTracker(string name)
     {
-        var observer = new AlertSnapshotObserver();
+        var tracker = new NetworkLinkAlertTracker();
+        tracker.Update(NetworkSnapshot.Empty with { Interfaces = [new NetworkInterfaceSnapshot(name, name, 1, 0, 0, true, true)] }, TimeSpan.FromSeconds(1));
+        return tracker;
+    }
+
+    private static ProcessCpuAlertTracker ProcessTracker(int pid, string name, double corePercent)
+    {
+        var tracker = new ProcessCpuAlertTracker(Enabled, 16);
+        ProcessInfo[] top = [new ProcessInfo(pid, name, corePercent / 16, 1)];
+        for (int i = 0; i < 16; i++)
+        {
+            tracker.Update(top, null, TimeSpan.FromSeconds(2));
+        }
+
+        return tracker;
+    }
+
+    private static List<string> Run(NetworkLinkAlertTracker? network, ProcessCpuAlertTracker? process, params MetricsSnapshot[] snapshots)
+    {
+        var observer = new AlertSnapshotObserver(Enabled, network, process);
         var lines = new List<string>();
         foreach (MetricsSnapshot s in snapshots)
         {
@@ -32,10 +49,10 @@ public sealed class NetworkProcessAlertLogTests
     [TestMethod]
     public void NetworkLinkDown_IsRecordedOnTransitionsOnly()
     {
-        List<string> lines = Run(
+        List<string> lines = Run(NetworkTracker("Ethernet"), null,
             Snapshot(),
-            Snapshot(AlertLevel.Caution, "Ethernet"),
-            Snapshot(AlertLevel.Caution, "Ethernet"),
+            Snapshot(link: AlertLevel.Caution),
+            Snapshot(link: AlertLevel.Caution),
             Snapshot());
         Assert.HasCount(2, lines);
         StringAssert.Contains(lines[0], "alert: 発報 Network None→Caution");
@@ -47,8 +64,8 @@ public sealed class NetworkProcessAlertLogTests
     [TestMethod]
     public void ProcessCpu_IsRecordedWithTheProcess()
     {
-        var alert = new ProcessAlert(AlertLevel.Caution, 4242, "stuck", 99.04);
-        List<string> lines = Run(Snapshot(), Snapshot(alert: alert), Snapshot(alert: alert), Snapshot());
+        List<string> lines = Run(null, ProcessTracker(4242, "stuck", 99),
+            Snapshot(), Snapshot(process: AlertLevel.Caution), Snapshot(process: AlertLevel.Caution), Snapshot());
         Assert.HasCount(2, lines);
         StringAssert.Contains(lines[0], "alert: 発報 Process None→Caution");
         StringAssert.Contains(lines[0], "cause=process stuck (pid 4242) sustained CPU 99% of one core");
@@ -58,11 +75,10 @@ public sealed class NetworkProcessAlertLogTests
     [TestMethod]
     public void UnavailableSources_KeepThePreviousLevel()
     {
-        var alert = new ProcessAlert(AlertLevel.Caution, 1, "p", 99);
-        List<string> lines = Run(
-            Snapshot(AlertLevel.Caution, "Wi-Fi", alert),
+        List<string> lines = Run(NetworkTracker("Wi-Fi"), ProcessTracker(1, "p", 99),
+            Snapshot(AlertLevel.Caution, AlertLevel.Caution),
             Snapshot(unavailable: MetricSources.Network | MetricSources.Processes),
-            Snapshot(AlertLevel.Caution, "Wi-Fi", alert));
+            Snapshot(AlertLevel.Caution, AlertLevel.Caution));
         Assert.HasCount(2, lines, "取得不能のあいだは解除せず、復帰して同じレベルなら再発報もしない");
         StringAssert.Contains(lines[0], "Network");
         StringAssert.Contains(lines[1], "Process");
@@ -71,7 +87,6 @@ public sealed class NetworkProcessAlertLogTests
     [TestMethod]
     public void OtherSectionsAreUnaffected()
     {
-        // 既存の 5 セクションの記録は変わらない（CPU の発報はこれまでどおり）。
         var observer = new AlertSnapshotObserver();
         string[]? lines = observer.Observe(MetricsSnapshot.Empty with { Cpu = CpuSnapshot.Empty with { PackageTemperatureC = 99 } });
         Assert.IsNotNull(lines);

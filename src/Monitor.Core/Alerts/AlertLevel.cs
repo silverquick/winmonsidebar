@@ -7,7 +7,8 @@ namespace Monitor.Core.Alerts;
 /// 警告するのは「枯渇」「温度」「障害」および異常に長く継続した場合のディスク高 Busy（観測警告）。
 /// 判定ロジックは <see cref="AlertEvaluator"/> に、閾値の定数は <see cref="AlertThresholds"/> に集約する（各 ViewModel には散らばらせない）。
 /// </summary>
-public enum AlertLevel
+/// <remarks>1 バイトにしてあるのは、<see cref="Models.MetricsSnapshot"/> に警告レベルを足しても公開ごとのサイズが増えないように（既存の余白に収める）するため。</remarks>
+public enum AlertLevel : byte
 {
     /// <summary>警告なし。既定値。</summary>
     None,

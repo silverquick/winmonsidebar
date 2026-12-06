@@ -12,7 +12,7 @@ namespace Monitor.Windows.Providers;
 /// 前回収集情報（PrevSamples）は全件更新する。
 /// 2 秒間隔（MetricsHub の SlowInterval）でバックグラウンドスレッドから呼ばれる想定。
 /// </summary>
-public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
+public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>, IProcessAlertCandidateSource
 {
     private readonly int _topProcessCount;
 
@@ -68,10 +68,25 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
     /// <summary>プロセスのハンドルから作成時刻と CPU 時間（カーネル+ユーザー、100ns 単位）を読む。開けなければ <c>false</c>。</summary>
     internal delegate bool ProcessTimesReader(int pid, out ulong creation100ns, out ulong cpuTime100ns);
 
-    public ProcessProvider(int topProcessCount = 8)
-        : this(topProcessCount, null, null, null, null)
+    // CPU 張り付きの警告（B-12）用。表示の上位 K 件に入らなくても、この使用率（全体を 100 とした %）以上のプロセスは
+    // AlertCandidates に載せる。0 なら集めない（既定。警告を無効にしているときは確保も増えない）。
+    private readonly double _alertMinCpuPercent;
+    private readonly List<ProcessCandidate> _alertScratch = new();
+    private readonly List<ProcessInfo> _alertCandidates = new();
+    private static readonly IReadOnlyList<ProcessInfo> NoCandidates = Array.Empty<ProcessInfo>();
+
+    // 取得に失敗した間隔。次の成功では、前回の成功からの CPU 時間の差を、この間隔を足した時間で割る
+    // （失敗をまたいだ差分を 1 回分の間隔で割って、使用率を水増ししない）。
+    private TimeSpan _pendingElapsed;
+
+    /// <param name="alertMinCpuPercent">警告の維持の下限に当たる、全体を 100 とした CPU 使用率。0 なら警告用の候補を集めない。</param>
+    public ProcessProvider(int topProcessCount = 8, double alertMinCpuPercent = 0)
+        : this(topProcessCount, null, null, null, null, alertMinCpuPercent)
     {
     }
+
+    /// <inheritdoc />
+    public IReadOnlyList<ProcessInfo> AlertCandidates => _alertCandidates.Count == 0 ? NoCandidates : _alertCandidates;
 
     /// <param name="list">プロセスの一覧。null なら <see cref="SystemProcessTable"/>（このプロバイダが所有して破棄する）。</param>
     /// <param name="readTimes">CPU 時間の読み取り。null なら <c>OpenProcess</c> + <c>GetProcessTimes</c>。</param>
@@ -82,9 +97,11 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
         IProcessList? list,
         ProcessTimesReader? readTimes,
         Func<bool>? isElevated,
-        Func<bool>? enableDebugPrivilege)
+        Func<bool>? enableDebugPrivilege,
+        double alertMinCpuPercent = 0)
     {
         _topProcessCount = Math.Max(1, topProcessCount);
+        _alertMinCpuPercent = Math.Max(0.0, alertMinCpuPercent);
         _ownedTable = list is null ? new SystemProcessTable() : null;
         _table = list ?? _ownedTable!;
         _readTimes = readTimes ?? ReadProcessTimes;
@@ -147,11 +164,24 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
         LastSampleFailed = false;
         try
         {
-            return SampleCore(elapsed);
+            ProcessSnapshot snapshot = SampleCore(elapsed + _pendingElapsed);
+            if (LastSampleFailed)
+            {
+                _pendingElapsed += elapsed;
+                _alertCandidates.Clear();
+            }
+            else
+            {
+                _pendingElapsed = TimeSpan.Zero;
+            }
+
+            return snapshot;
         }
         catch
         {
             LastSampleFailed = true;
+            _pendingElapsed += elapsed;
+            _alertCandidates.Clear();
             return ProcessSnapshot.Empty;
         }
     }
@@ -167,6 +197,9 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
             LastSampleFailed = true;
             return ProcessSnapshot.Empty;
         }
+
+        _alertScratch.Clear();
+        _alertCandidates.Clear();
 
         // 前回値は「今回生きているプロセスの分」だけを別の辞書に積み直す。
         Dictionary<int, PrevSample> nextPrevSamples = _nextPrevSamples;
@@ -196,7 +229,12 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
                 nextPrevSamples[pid] = new PrevSample(creation100ns, cpuTime100ns);
             }
 
-            AddCandidate(heap, new ProcessCandidate(offset, pid, cpuPercent), _topProcessCount);
+            var candidate = new ProcessCandidate(offset, pid, cpuPercent);
+            AddCandidate(heap, candidate, _topProcessCount);
+            if (_alertMinCpuPercent > 0 && cpuPercent >= _alertMinCpuPercent)
+            {
+                _alertScratch.Add(candidate);
+            }
         }
 
         // 辞書を入れ替える（今回の分が次回の「前回値」になる）。
@@ -215,6 +253,30 @@ public sealed partial class ProcessProvider : IMetricProvider<ProcessSnapshot>
                 NameOf(candidate.Pid, _table.ShortName(candidate.Index)),
                 candidate.CpuPercent,
                 _table.WorkingSetBytes(candidate.Index));
+        }
+
+        // 上位 K 件の外にいる張り付き候補（警告用）。名前は候補になったプロセスだけ取る。
+        for (int i = 0; i < _alertScratch.Count; i++)
+        {
+            ProcessCandidate extra = _alertScratch[i];
+            bool inTop = false;
+            for (int j = 0; j < count; j++)
+            {
+                if (_topBuffer[j].Index == extra.Index)
+                {
+                    inTop = true;
+                    break;
+                }
+            }
+
+            if (inTop)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<char> extraName = _table.ShortName(extra.Index);
+            _alertCandidates.Add(new ProcessInfo(
+                extra.Pid, extraName.IsEmpty ? FallbackName(extra.Pid) : new string(extraName), extra.CpuPercent, 0));
         }
 
         _lastResults = results;

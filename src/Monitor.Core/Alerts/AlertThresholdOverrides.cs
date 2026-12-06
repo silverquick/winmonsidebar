@@ -14,6 +14,13 @@ public sealed class LevelOverride
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? Critical { get; set; }
+
+    /// <summary>数値でない値（NaN・無限大。JSON の 1e309 など）を未指定に戻す。保存で書き出せない値を持ち続けないため。</summary>
+    public void DropNonFinite()
+    {
+        Caution = AlertThresholdOverrides.Finite(Caution);
+        Critical = AlertThresholdOverrides.Finite(Critical);
+    }
 }
 
 /// <summary>ドライブ空き容量。使用率と絶対空き容量の AND で判定する（既定は 90% かつ 32GB 未満で注意、95% かつ 10GB 未満で危険）。</summary>
@@ -30,6 +37,15 @@ public sealed class DriveCapacityOverride
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? FreeGbCritical { get; set; }
+
+    /// <summary>数値でない値（NaN・無限大。JSON の 1e309 など）を未指定に戻す。保存で書き出せない値を持ち続けないため。</summary>
+    public void DropNonFinite()
+    {
+        UsedPercentCaution = AlertThresholdOverrides.Finite(UsedPercentCaution);
+        FreeGbCaution = AlertThresholdOverrides.Finite(FreeGbCaution);
+        UsedPercentCritical = AlertThresholdOverrides.Finite(UsedPercentCritical);
+        FreeGbCritical = AlertThresholdOverrides.Finite(FreeGbCritical);
+    }
 }
 
 /// <summary>ディスクの媒体（HDD / SSD / NVMe）ごとの閾値。温度はドライブが申告した値が無いときの既定値、
@@ -67,12 +83,25 @@ public sealed class DiskMediaOverride
     /// <summary>解除までに <see cref="BusyRecoveryPercent"/> 未満が続く時間（秒）。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? BusyRecoverySeconds { get; set; }
+
+    /// <summary>数値でない値（NaN・無限大。JSON の 1e309 など）を未指定に戻す。保存で書き出せない値を持ち続けないため。</summary>
+    public void DropNonFinite()
+    {
+        TemperatureCaution = AlertThresholdOverrides.Finite(TemperatureCaution);
+        TemperatureCritical = AlertThresholdOverrides.Finite(TemperatureCritical);
+        BusyCautionPercent = AlertThresholdOverrides.Finite(BusyCautionPercent);
+        BusyCautionSeconds = AlertThresholdOverrides.Finite(BusyCautionSeconds);
+        BusyCriticalPercent = AlertThresholdOverrides.Finite(BusyCriticalPercent);
+        BusyCriticalSeconds = AlertThresholdOverrides.Finite(BusyCriticalSeconds);
+        BusyRecoveryPercent = AlertThresholdOverrides.Finite(BusyRecoveryPercent);
+        BusyRecoverySeconds = AlertThresholdOverrides.Finite(BusyRecoverySeconds);
+    }
 }
 
 /// <summary>プロセスの CPU 張り付き警告（B-12）。</summary>
 public sealed class ProcessCpuOverride
 {
-    /// <summary>false にすると警告しない（折りたたんだ間のプロセスの計測も止まる）。</summary>
+    /// <summary>true にすると警告する（既定は false）。有効にすると、折りたたんでもプロセスを計測する（計測のヒープ確保が増える）。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Enabled { get; set; }
 
@@ -83,6 +112,13 @@ public sealed class ProcessCpuOverride
     /// <summary>注意になるまでに <see cref="CorePercent"/> 以上が続く時間（秒）。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? Seconds { get; set; }
+
+    /// <summary>数値でない値（NaN・無限大。JSON の 1e309 など）を未指定に戻す。保存で書き出せない値を持ち続けないため。</summary>
+    public void DropNonFinite()
+    {
+        CorePercent = AlertThresholdOverrides.Finite(CorePercent);
+        Seconds = AlertThresholdOverrides.Finite(Seconds);
+    }
 }
 
 /// <summary>ネットワークのリンク切断警告（B-12）。</summary>
@@ -143,4 +179,22 @@ public sealed class AlertThresholdOverrides
     /// <summary>ネットワークのリンク切断警告。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NetworkLinkOverride? NetworkLink { get; set; }
+
+    internal static double? Finite(double? value) => value is double v && double.IsFinite(v) ? v : null;
+
+    /// <summary>数値でない値（NaN・無限大）を、入れ子の項目も含めて未指定に戻す。</summary>
+    public void DropNonFinite()
+    {
+        MotherboardTemperatureCaution = Finite(MotherboardTemperatureCaution);
+        DiskTemperatureCriticalMargin = Finite(DiskTemperatureCriticalMargin);
+        Drive?.DropNonFinite();
+        MemoryCommitPercent?.DropNonFinite();
+        CpuTemperature?.DropNonFinite();
+        GpuCoreTemperature?.DropNonFinite();
+        GpuHotspotTemperature?.DropNonFinite();
+        Hdd?.DropNonFinite();
+        Ssd?.DropNonFinite();
+        Nvme?.DropNonFinite();
+        ProcessCpu?.DropNonFinite();
+    }
 }

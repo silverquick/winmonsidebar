@@ -14,149 +14,160 @@ public sealed class ProcessCpuAlertTrackerTests
     // 1 コア分を 100 とした値を、プロバイダの CPU%（全体を 100 とした値）に直す。
     private static ProcessInfo P(int pid, string name, double corePercent) => new(pid, name, corePercent / Cores, 1000);
 
-    private static ProcessSnapshot Snapshot(params ProcessInfo[] processes) => new(processes);
+    private static readonly AlertThresholdSet Enabled = AlertThresholdSet.FromOverrides(
+        new AlertThresholdOverrides { ProcessCpu = new ProcessCpuOverride { Enabled = true } });
 
-    private static ProcessCpuAlertTracker Tracker(AlertThresholdSet? t = null) => new(t, Cores);
+    private static ProcessCpuAlertTracker Tracker(AlertThresholdSet? t = null) => new(t ?? Enabled, Cores);
 
-    private static ProcessAlert Run(ProcessCpuAlertTracker tracker, ProcessSnapshot snapshot, int samples) =>
-        RunAll(tracker, snapshot, samples).Alert;
-
-    private static ProcessSnapshot RunAll(ProcessCpuAlertTracker tracker, ProcessSnapshot snapshot, int samples)
+    private static AlertLevel Run(ProcessCpuAlertTracker tracker, ProcessInfo[] top, int samples, ProcessInfo[]? extra = null)
     {
-        ProcessSnapshot result = snapshot;
+        AlertLevel level = AlertLevel.None;
         for (int i = 0; i < samples; i++)
         {
-            result = tracker.Update(snapshot, Interval);
+            level = tracker.Update(top, extra, Interval);
         }
 
-        return result;
+        return level;
+    }
+
+    private static ProcessInfo[] L(params ProcessInfo[] processes) => processes;
+
+    [TestMethod]
+    public void DisabledByDefault()
+    {
+        Assert.IsFalse(AlertThresholdSet.Default.ProcessCpuAlertEnabled, "既定は無効（折りたたみ中の計測を増やさない）");
+        Assert.AreEqual(0.0, AlertThresholdSet.Default.ProcessCpuReleaseTotalPercent(16), "無効ならプロバイダは候補を集めない");
+        Assert.AreEqual(AlertLevel.None, Run(new ProcessCpuAlertTracker(null, Cores), L(P(1, "a", 99)), 100));
     }
 
     [TestMethod]
     public void OneCorePegged_For30Seconds_RaisesCaution()
     {
         ProcessCpuAlertTracker tracker = Tracker();
-        ProcessSnapshot busy = Snapshot(P(10, "stuck", 99), P(11, "idle", 1));
-        Assert.AreEqual(AlertLevel.None, Run(tracker, busy, 14).Level, "28 秒");
-        ProcessAlert alert = Run(tracker, busy, 1);
-        Assert.AreEqual(AlertLevel.Caution, alert.Level, "30 秒");
-        Assert.AreEqual(10, alert.Pid);
-        Assert.AreEqual("stuck", alert.Name);
-        Assert.AreEqual(99.0, alert.CorePercent, 1e-9);
+        ProcessInfo[] busy = L(P(10, "stuck", 99), P(11, "idle", 1));
+        Assert.AreEqual(AlertLevel.None, Run(tracker, busy, 14), "28 秒");
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, busy, 1), "30 秒");
+        Assert.AreEqual(10, tracker.Current!.Pid);
+        Assert.AreEqual("stuck", tracker.Current.Name);
+        Assert.AreEqual(99.0, tracker.Current.CorePercent, 1e-9);
     }
 
     [TestMethod]
-    public void MeasurementJitterBelow100_StillCounts_ButLowerUseDoesNot()
+    public void Threshold_IsInclusive_AndLowerUseDoesNotCount()
     {
-        ProcessCpuAlertTracker tracker = Tracker();
-        Assert.AreEqual(AlertLevel.Caution, Run(tracker, Snapshot(P(1, "a", 95)), 15).Level, "閾値ちょうどは含む");
-        tracker = Tracker();
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "a", 94.9)), 60).Level, "1 コア分の 95% 未満は張り付きとみなさない");
+        Assert.AreEqual(AlertLevel.Caution, Run(Tracker(), L(P(1, "a", 95)), 15));
+        Assert.AreEqual(AlertLevel.None, Run(Tracker(), L(P(1, "a", 94.9)), 60));
     }
 
     [TestMethod]
-    public void MultiThreadedLoad_AboveOneCore_Counts_AndTotal90PercentIsCovered()
+    public void MultiThreadedLoad_AboveOneCore_Counts()
     {
-        // 全体の 90% = 1 コア分の 1440%（16 スレッド）。1 コア分の基準を超えるので、当然警告になる。
-        ProcessCpuAlertTracker tracker = Tracker();
-        Assert.AreEqual(AlertLevel.Caution, Run(tracker, Snapshot(P(1, "build", 1440)), 15).Level);
+        Assert.AreEqual(AlertLevel.Caution, Run(Tracker(), L(P(1, "build", 1440)), 15), "全体の 90% も 1 コア分の基準に含まれる");
     }
 
     [TestMethod]
     public void ADipBelowThreshold_BeforeAlerting_RestartsTheCount()
     {
         ProcessCpuAlertTracker tracker = Tracker();
-        Run(tracker, Snapshot(P(1, "a", 99)), 14);
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "a", 50)), 1).Level);
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "a", 99)), 14).Level, "数え直し");
-        Assert.AreEqual(AlertLevel.Caution, Run(tracker, Snapshot(P(1, "a", 99)), 1).Level);
+        Run(tracker, L(P(1, "a", 99)), 14);
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 50)), 1));
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 99)), 14), "数え直し");
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 1));
     }
 
     [TestMethod]
     public void OnceAlerting_HoldsUntilBelowEightyPercentOfTheThreshold()
     {
         ProcessCpuAlertTracker tracker = Tracker();
-        Run(tracker, Snapshot(P(1, "a", 99)), 15);
-        Assert.AreEqual(AlertLevel.Caution, Run(tracker, Snapshot(P(1, "a", 80)), 3).Level, "閾値の 80%（76）以上なら維持する");
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "a", 75)), 1).Level, "76 未満で解除");
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "a", 99)), 14).Level, "解除後は 30 秒数え直す");
+        Run(tracker, L(P(1, "a", 99)), 15);
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 80)), 3), "閾値の 80%（76）以上なら維持する");
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 75)), 1), "76 未満で解除");
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 99)), 14), "解除後は 30 秒数え直す");
+        Assert.IsNull(tracker.Current);
     }
 
     [TestMethod]
-    public void ProcessExitsOrLeavesTheTop_Clears_AndPidReuseDoesNotInheritTheCount()
+    public void ProcessExits_Clears_AndPidReuseDoesNotInheritTheCount()
     {
         ProcessCpuAlertTracker tracker = Tracker();
-        Run(tracker, Snapshot(P(1, "a", 99)), 15);
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(2, "b", 3)), 1).Level, "上位から外れたら解除");
+        Run(tracker, L(P(1, "a", 99)), 15);
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(2, "b", 3)), 1), "どこにも見えなくなったら解除");
 
         tracker = Tracker();
-        Run(tracker, Snapshot(P(1, "a", 99)), 14);
-        // 同じ PID に別の名前のプロセス: 継続を引き継がない。
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "other", 99)), 1).Level);
+        Run(tracker, L(P(1, "a", 99)), 14);
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "other", 99)), 1), "同じ PID の別の名前は継続を引き継がない");
+    }
+
+    [TestMethod]
+    public void ProcessOutsideTheTopK_IsStillTracked()
+    {
+        // 回帰: 表示の上位 K 件（K=1）から外れた張り付きのプロセスを見失い、継続も警告も消えていた。
+        ProcessCpuAlertTracker tracker = Tracker();
+        ProcessInfo loop = P(1, "loop", 99);
+        ProcessInfo build = P(2, "build", 1200);
+        Run(tracker, L(loop), 14);
+        // 並列ビルドが上位になり、loop は K の外（extra）に出る。解除の下限以上を使い続けている。
+        Assert.AreEqual(AlertLevel.Caution, tracker.Update(L(build), L(loop), Interval), "28 + 2 秒で loop は発報する");
+        Assert.AreEqual(1, tracker.Current!.Pid);
+        // 発報済みの loop が K の外にいる間も解除しない。
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(build), 5, L(loop)));
+        // 候補からも消えたら解除する。
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(build), 1));
     }
 
     [TestMethod]
     public void ReportsTheLongestPeggedProcess()
     {
         ProcessCpuAlertTracker tracker = Tracker();
-        Run(tracker, Snapshot(P(1, "first", 99)), 8);
-        ProcessAlert alert = Run(tracker, Snapshot(P(1, "first", 99), P(2, "second", 99)), 8);
-        Assert.AreEqual(AlertLevel.Caution, alert.Level);
-        Assert.AreEqual(1, alert.Pid);
+        Run(tracker, L(P(1, "first", 99)), 8);
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "first", 99), P(2, "second", 99)), 8));
+        Assert.AreEqual(1, tracker.Current!.Pid);
+    }
+
+    [TestMethod]
+    public void Invalidate_DropsTheUnalertedCount_ButKeepsAnAlert()
+    {
+        // 回帰: 取得失敗をはさんで高負荷を継続と数えていた。
+        ProcessCpuAlertTracker tracker = Tracker();
+        Run(tracker, L(P(1, "a", 99)), 14);
+        tracker.Invalidate();
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 99)), 14), "失敗の前の 28 秒は引き継がない");
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 1));
+        tracker.Invalidate();
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(1, "a", 99)), 1), "発報済みは保つ");
     }
 
     [TestMethod]
     public void LongGap_DropsTheCount()
     {
         ProcessCpuAlertTracker tracker = Tracker();
-        Run(tracker, Snapshot(P(1, "a", 99)), 14);
-        Assert.AreEqual(AlertLevel.None, tracker.Update(Snapshot(P(1, "a", 99)), TimeSpan.FromMinutes(10)).Alert.Level);
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "a", 99)), 14).Level);
+        Run(tracker, L(P(1, "a", 99)), 14);
+        Assert.AreEqual(AlertLevel.None, tracker.Update(L(P(1, "a", 99)), null, TimeSpan.FromMinutes(10)));
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 99)), 14));
     }
 
     [TestMethod]
-    public void Settings_ChangeThresholdAndDuration()
+    public void Settings_ChangeThresholdAndDuration_AndAreRounded()
     {
         AlertThresholdSet t = AlertThresholdSet.FromOverrides(new AlertThresholdOverrides
         {
-            ProcessCpu = new ProcessCpuOverride { CorePercent = 200, Seconds = 10 },
+            ProcessCpu = new ProcessCpuOverride { Enabled = true, CorePercent = 200, Seconds = 10 },
         });
         Assert.AreEqual(200.0, t.ProcessCpuCorePercent);
         Assert.AreEqual(TimeSpan.FromSeconds(10), t.ProcessCpuDuration);
+        Assert.AreEqual(200.0 * 0.8 / 16, t.ProcessCpuReleaseTotalPercent(16), 1e-9);
 
         ProcessCpuAlertTracker tracker = Tracker(t);
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(1, "a", 150)), 30).Level, "1 コア分の 150% は 200% 未満");
-        Assert.AreEqual(AlertLevel.None, Run(tracker, Snapshot(P(2, "b", 250)), 4).Level);
-        Assert.AreEqual(AlertLevel.Caution, Run(tracker, Snapshot(P(2, "b", 250)), 1).Level, "10 秒");
-    }
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(1, "a", 150)), 30), "1 コア分の 150% は 200% 未満");
+        Assert.AreEqual(AlertLevel.None, Run(tracker, L(P(2, "b", 250)), 4));
+        Assert.AreEqual(AlertLevel.Caution, Run(tracker, L(P(2, "b", 250)), 1), "10 秒");
 
-    [TestMethod]
-    public void Disabled_NeverWarns_AndKeepsTheSnapshot()
-    {
-        AlertThresholdSet t = AlertThresholdSet.FromOverrides(new AlertThresholdOverrides { ProcessCpu = new ProcessCpuOverride { Enabled = false } });
-        Assert.IsFalse(t.ProcessCpuAlertEnabled);
-        ProcessCpuAlertTracker tracker = Tracker(t);
-        ProcessSnapshot busy = Snapshot(P(1, "a", 99));
-        Assert.AreEqual(busy, tracker.Update(busy, Interval));
-        Assert.AreEqual(AlertLevel.None, Run(tracker, busy, 100).Level);
-    }
-
-    [TestMethod]
-    public void SettingsAreRounded()
-    {
-        AlertThresholdSet t = AlertThresholdSet.FromOverrides(new AlertThresholdOverrides
-        {
-            ProcessCpu = new ProcessCpuOverride { CorePercent = 1, Seconds = 1 },
-        });
+        t = AlertThresholdSet.FromOverrides(new AlertThresholdOverrides { ProcessCpu = new ProcessCpuOverride { CorePercent = 1, Seconds = 1 } });
         Assert.AreEqual(10.0, t.ProcessCpuCorePercent);
         Assert.AreEqual(TimeSpan.FromSeconds(5), t.ProcessCpuDuration);
-        t = AlertThresholdSet.FromOverrides(new AlertThresholdOverrides
-        {
-            ProcessCpu = new ProcessCpuOverride { CorePercent = double.NaN, Seconds = 99999 },
-        });
+        t = AlertThresholdSet.FromOverrides(new AlertThresholdOverrides { ProcessCpu = new ProcessCpuOverride { CorePercent = double.NaN, Seconds = 99999 } });
         Assert.AreEqual(95.0, t.ProcessCpuCorePercent);
         Assert.AreEqual(TimeSpan.FromSeconds(3600), t.ProcessCpuDuration);
-        Assert.IsTrue(AlertThresholdSet.Default.ProcessCpuAlertEnabled);
         Assert.IsTrue(AlertThresholdSet.Default.NetworkLinkAlertEnabled);
     }
 
@@ -164,30 +175,31 @@ public sealed class ProcessCpuAlertTrackerTests
     public void SteadyState_DoesNotAllocate()
     {
         ProcessCpuAlertTracker tracker = Tracker();
-        ProcessSnapshot busy = Snapshot(P(10, "stuck", 99), P(11, "idle", 1), P(12, "x", 30));
+        ProcessInfo[] busy = L(P(10, "stuck", 99), P(11, "idle", 1), P(12, "x", 30));
+        ProcessInfo[] extra = L(P(13, "loop", 99));
         for (int i = 0; i < 40; i++)
         {
-            tracker.Update(busy, Interval);
+            tracker.Update(busy, extra, Interval);
         }
 
         long before = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < 10_000; i++)
         {
-            tracker.Update(busy, Interval);
+            tracker.Update(busy, extra, Interval);
         }
 
         Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before, "張り付き中の定常の更新で確保しない");
 
-        ProcessSnapshot idle = Snapshot(P(11, "idle", 1));
+        ProcessInfo[] idle = L(P(11, "idle", 1));
         for (int i = 0; i < 10; i++)
         {
-            tracker.Update(idle, Interval);
+            tracker.Update(idle, null, Interval);
         }
 
         before = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < 10_000; i++)
         {
-            tracker.Update(idle, Interval);
+            tracker.Update(idle, null, Interval);
         }
 
         Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before, "正常のときも確保しない");
