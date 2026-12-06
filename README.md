@@ -98,9 +98,9 @@ dotnet run --project tools\WindowCapture
 ## 警告表示
 
 見出し左の3pxアクセントバーと、該当する値のテキストが、注意（琥珀）/危険（赤）の2段階
-（`AlertLevel`: `None` / `Caution` / `Critical`）で色を変える。閾値は `AlertThresholds.cs` に、
+（`AlertLevel`: `None` / `Caution` / `Critical`）で色を変える。閾値の既定値は `AlertThresholds.cs` に、
 判定ロジックは `AlertEvaluator.cs` に集約してあり、各セクションの ViewModel には閾値を
-散らばらせていない。
+散らばらせていない。既定値は `settings.json` の `AlertThresholds` で上書きできる（後述）。
 
 ### 警告する条件を絞った理由
 
@@ -128,8 +128,11 @@ dotnet run --project tools\WindowCapture
 <sup>※3</sup> マザーボード側専用の「注意」閾値表が無いため、CPU の注意閾値をそのまま暫定流用している。
 <sup>※4</sup> コピーが正常か、I/O 詰まりが異常かを Busy% だけで断定するものではなく、「高負荷が継続」という観測事実を知らせる警告。発報後は 85% 未満が 15 秒継続するまで維持する（ヒステリシス）。
 
-閾値は `AlertThresholds.cs` に定数として置いてあるだけで、`settings.json` から変更する機能は
-無い（今回は未実装）。
+この表は既定値で、`settings.json` の `AlertThresholds` から変えられる（「設定とログ」の「警告閾値の上書き」）。
+上書きは起動時に 1 回だけ読み、`AlertThresholdSet`（読み取り専用）に解決して使うので、評価のたびに設定を引いたりメモリを確保したりしない。
+ディスクの温度（ドライブの申告値が無いときの既定値）と高 Busy 継続の閾値は、媒体（HDD / SSD / NVMe）ごとに持つ。
+媒体は、バス種別が `NVMe` なら NVMe、そうでなく SSD なら SSD、それ以外は HDD とする。既定値は 3 媒体で今までと同じ
+（温度は HDD が 55 / 65°C、SSD と NVMe が 70 / 80°C。高 Busy は 3 媒体とも同じ）。
 
 ### ドライブ容量は率と絶対値の AND
 
@@ -439,6 +442,42 @@ VRM の欄に入る。
 
 サイドバーを右クリックすると「最前面表示」「管理者で再起動」「幅」（340 / 380 / 420 / 480。単位は DIP で、画面の拡大率が 150% なら 480 は実際には 720 物理 px）「幅をリセット」（340 px に戻す）「左端に表示」「右端に表示」「ボリュームのないディスクを隠す」「終了」が出る。幅・端・ディスクの表示は選ぶと即座に反映され、設定へ保存して次回の起動で復元する。管理者として昇格しているときは「管理者で再起動」を出さない（温度欄の同じボタンも隠す）。
 
+### 警告閾値の上書き
+
+`AlertThresholds` に書いた項目だけが既定値を置き換える（省略した項目・オブジェクトは既定値）。実行中の変更は反映せず、起動時に 1 回読む。
+
+```json
+{
+  "AlertThresholds": {
+    "CpuTemperature": { "Caution": 80, "Critical": 92 },
+    "Drive": { "FreeGbCaution": 64 },
+    "Hdd": { "BusyCautionPercent": 98, "BusyCautionSeconds": 15, "BusyRecoveryPercent": 90 },
+    "Nvme": { "TemperatureCaution": 75, "TemperatureCritical": 85 }
+  }
+}
+```
+
+| キー | 項目 | 既定値 | 丸める範囲 |
+| --- | --- | --- | --- |
+| `Drive.UsedPercentCaution` / `FreeGbCaution` | ドライブ空き容量・注意（使用率 % と、これ未満の空き GB の AND） | 90 / 32 | 1〜100 / 0〜1,000,000 |
+| `Drive.UsedPercentCritical` / `FreeGbCritical` | 同・危険 | 95 / 10 | 同上 |
+| `MemoryCommitPercent.Caution` / `Critical` | メモリのコミット量（%） | 85 / 95 | 1〜100 |
+| `CpuTemperature.Caution` / `Critical` | CPU 温度（°C） | 85 / 95 | 0〜150 |
+| `GpuCoreTemperature.Caution` / `Critical` | GPU コア温度（°C） | 80 / 87 | 0〜150 |
+| `GpuHotspotTemperature.Caution` / `Critical` | GPU ホットスポット温度（°C） | 95 / 105 | 0〜150 |
+| `MotherboardTemperatureCaution` | 冷却異常に使うマザーボード温度の注意閾値（°C）。既定は CPU の注意閾値と同じ値で、CPU の上書きには追従しない | 85 | 0〜150 |
+| `DiskTemperatureCriticalMargin` | ドライブが警告温度だけ申告するときの、危険温度の補い（°C） | 10 | 0〜100 |
+| `Hdd` / `Ssd` / `Nvme` の `TemperatureCaution` / `TemperatureCritical` | ドライブの申告値が無いときの注意・危険温度（°C） | HDD 55 / 65、SSD・NVMe 70 / 80 | 0〜150 |
+| `Hdd` / `Ssd` / `Nvme` の `BusyCautionPercent` / `BusyCautionSeconds` | 高 Busy 継続の注意（Busy % 以上が秒数続く） | 95 / 5 | 1〜100 / 1〜3600 |
+| 同 `BusyCriticalPercent` / `BusyCriticalSeconds` | 同・危険 | 99 / 15 | 同上 |
+| 同 `BusyRecoveryPercent` / `BusyRecoverySeconds` | 解除（Busy % 未満が秒数続く） | 85 / 15 | 同上 |
+
+不正な値の扱いは、`TopProcessCount` などの検証（B-05）に合わせて「丸めるか無視」する。数値でない値（`NaN`・無限大）は無視して既定値にし、範囲外は上の範囲に丸める。
+注意と危険が逆転した組（注意の温度 > 危険の温度、注意の使用率 > 危険の使用率、注意の空き GB < 危険の空き GB、注意の Busy % > 危険の Busy %、解除の Busy % ≥ 注意の Busy %）は、
+その組を既定値へ戻す（ほかの組には影響しない）。ドライブ空き容量は 4 つ、Busy の割合は 3 つ、温度と注意・危険の組は 2 つで 1 組として戻す。
+JSON の型が合わない値（文字列を書いたなど）は、`settings.json` 全体が壊れている扱いになり、`.bak` へ退避して既定値で起動する。
+Busy% の分布のログ（`busy-distribution:`）の境界（85 / 95 / 99%）は、設定を変えても動かさず既定値のまま採取する（ログを設定をまたいで比べるため）。
+
 ### 警告の遷移のログ
 
 警告の発報・昇格・降格・解除を、`app.log` に 1 行ずつ残す（B-13）。通知（トースト）は出さない。
@@ -687,7 +726,7 @@ CPU のコア別使用率・クロック項目は厳密に判定し、1 コア�
   署名検証の失敗でも 5 になりうるが、その場合も警告にならない（見えているドライブの 5 は従来どおり切断の警告）。
 - `HKCU\Network` は「記憶されている接続先」で、切断済みの割り当ての記憶が残っていると、管理者では現れる
   （通常権限では現れない）。昇格していないときは補完しない。
-- 警告の閾値（`AlertThresholds.cs`）は固定値で、`settings.json` から変更する機能は無い。
+- 警告の閾値の上書きは起動時に 1 回だけ読む。実行中の変更は反映せず、再起動が要る。
 
 ## ライセンス
 

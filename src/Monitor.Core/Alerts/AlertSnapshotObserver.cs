@@ -14,6 +14,10 @@ public sealed class AlertSnapshotObserver
     private readonly AlertTransitionLog _log = new();
     private readonly List<string> _lines = new();
     private readonly object _gate = new();
+    private readonly AlertThresholdSet _thresholds;
+
+    /// <param name="thresholds">警告の閾値（既定は <see cref="AlertThresholdSet.Default"/>）。</param>
+    public AlertSnapshotObserver(AlertThresholdSet? thresholds = null) => _thresholds = thresholds ?? AlertThresholdSet.Default;
 
     /// <summary>スナップショットを評価し、遷移があれば記録する 1 行ずつの文字列を返す（無ければ null）。</summary>
     public string[]? Observe(MetricsSnapshot snapshot)
@@ -51,7 +55,7 @@ public sealed class AlertSnapshotObserver
         bool thermalUnavailable = IsUnavailable(s, MetricSources.Thermal);
         double? temperature = s.Cpu.PackageTemperatureC ?? (thermalUnavailable ? null : s.Thermal.CpuPackageTemperatureC);
         Add(_log.Update(
-            AlertSection.Cpu, AlertEvaluator.CpuTemperature(temperature), s.Cpu.PackageTemperatureC is not null || !thermalUnavailable,
+            AlertSection.Cpu, AlertEvaluator.CpuTemperature(_thresholds, temperature), s.Cpu.PackageTemperatureC is not null || !thermalUnavailable,
             new AlertCause(AlertCauseKind.CpuTemperature, 0, null, temperature ?? double.NaN)));
     }
 
@@ -63,8 +67,8 @@ public sealed class AlertSnapshotObserver
         }
 
         GpuAdapterSnapshot adapter = s.Gpu.Adapters.Count > 0 ? s.Gpu.Adapters[0] : GpuAdapterSnapshot.Empty;
-        AlertLevel core = AlertEvaluator.GpuCoreTemperature(adapter.TemperatureC);
-        AlertLevel hotspot = AlertEvaluator.GpuHotspotTemperature(adapter.HotspotTemperatureC);
+        AlertLevel core = AlertEvaluator.GpuCoreTemperature(_thresholds, adapter.TemperatureC);
+        AlertLevel hotspot = AlertEvaluator.GpuHotspotTemperature(_thresholds, adapter.HotspotTemperatureC);
         // 機種によって持たない温度（ホットスポットなど）は None として扱う。取得できている値だけで判定する。
         bool useHotspot = hotspot > core;
         Add(_log.Update(
@@ -82,7 +86,7 @@ public sealed class AlertSnapshotObserver
         }
 
         Add(_log.Update(
-            AlertSection.Memory, AlertEvaluator.MemoryCommit(s.Memory.CommittedBytes, s.Memory.CommitLimitBytes), true,
+            AlertSection.Memory, AlertEvaluator.MemoryCommit(_thresholds, s.Memory.CommittedBytes, s.Memory.CommitLimitBytes), true,
             new AlertCause(AlertCauseKind.MemoryCommit, 0, null, (double)s.Memory.CommittedBytes / s.Memory.CommitLimitBytes * 100.0)));
     }
 
@@ -97,8 +101,8 @@ public sealed class AlertSnapshotObserver
         double? cpu = t.CpuPackageTemperatureC;
         double? board = t.MotherboardTemperatureC;
         // マザーボード温度を持たない構成は None として扱い、ファンの回転など現在の値だけで解除を確定できる。
-        AlertLevel level = AlertEvaluator.CoolingFault(cpu, board, t.Fans);
-        bool cpuHot = cpu is double c && c >= AlertThresholds.CpuTempCautionC;
+        AlertLevel level = AlertEvaluator.CoolingFault(_thresholds, cpu, board, t.Fans);
+        bool cpuHot = cpu is double c && c >= _thresholds.CpuTempCautionC;
         Add(_log.Update(
             AlertSection.Thermal, level, true,
             cpuHot
@@ -123,7 +127,7 @@ public sealed class AlertSnapshotObserver
             {
                 DiskDeviceSnapshot d = devices[i];
                 double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
-                AlertLevel temperatureLevel = AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd);
+                AlertLevel temperatureLevel = AlertEvaluator.DiskTemperature(_thresholds, temperature, d.WarningTemperatureC, d.CriticalTemperatureC, _thresholds.ForDisk(d.BusType, d.IsSsd));
                 if (temperatureLevel > best)
                 {
                     best = temperatureLevel;
@@ -157,7 +161,7 @@ public sealed class AlertSnapshotObserver
                 }
                 else if (v.IsReady && v.TotalBytes > 0)
                 {
-                    AlertLevel level = AlertEvaluator.DriveCapacity(v.UsedPercent, v.FreeBytes);
+                    AlertLevel level = AlertEvaluator.DriveCapacity(_thresholds, v.UsedPercent, v.FreeBytes);
                     if (level > best)
                     {
                         best = level;

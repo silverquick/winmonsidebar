@@ -33,6 +33,10 @@ public sealed class MetricsHubOptions
     /// <summary>警告の遷移（発報・昇格・降格・解除）を 1 行ずつ書く先（B-13）。null なら記録しない。サンプルを公開する経路
     /// （バックグラウンドのスレッド）から呼ばれるため、実装はスレッドセーフであること。</summary>
     public Action<string>? AlertLog { get; init; }
+
+    /// <summary>警告の閾値（B-06）。起動時に設定から 1 回だけ解決したものを渡す。未指定なら既定値。
+    /// Hub の警告トラッカー・遷移の記録と、<see cref="MetricsHub.Thresholds"/> を通じて ViewModel が使う。</summary>
+    public AlertThresholdSet Thresholds { get; init; } = AlertThresholdSet.Default;
 }
 
 /// <summary>
@@ -112,8 +116,9 @@ public sealed class MetricsHub : IAsyncDisposable
         _options = options;
         // B-28: Busy% の分布（1 時間ごと・終了時）を診断ログへ出す。出力先が無ければ採取しない。
         _diskAlertTracker = new DiskBusyAlertTracker(
-            distributionLog: options.Log is null ? null : message => LogSafe(message, null));
-        _alertObserver = options.AlertLog is null ? null : new AlertSnapshotObserver();
+            distributionLog: options.Log is null ? null : message => LogSafe(message, null),
+            thresholds: options.Thresholds);
+        _alertObserver = options.AlertLog is null ? null : new AlertSnapshotObserver(options.Thresholds);
         _cpu = cpu;
         _memory = memory;
         _disk = disk;
@@ -155,6 +160,9 @@ public sealed class MetricsHub : IAsyncDisposable
     public MetricsHistory History { get; }
 
     /// <summary>プロセス一覧の需要を通知する。非表示時は全プロセス走査を止める。</summary>
+    /// <summary>警告の閾値（B-06）。ViewModel が表示側の判定に使う。</summary>
+    public AlertThresholdSet Thresholds => _options.Thresholds;
+
     public void SetProcessSamplingEnabled(bool enabled) =>
         Volatile.Write(ref _processSamplingEnabled, enabled ? 1 : 0);
 

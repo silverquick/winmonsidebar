@@ -1,8 +1,8 @@
 namespace Monitor.Core.Alerts;
 
 /// <summary>
-/// <see cref="AlertEvaluator"/> が使う閾値の定数。1箇所に集約することで、将来 settings.json から
-/// 上書きできるようにする余地を残す（今回は設定ファイル対応そのものは未実装）。
+/// 警告閾値の既定値（定数）。実際の判定は、これを既定として settings.json の上書き（<see cref="AlertThresholdOverrides"/>）を
+/// 重ねた <see cref="AlertThresholdSet"/> を使う（B-06）。上書きが無い項目は、ここの値になる。
 /// 各値の根拠はグループごとのコメントを参照。
 /// </summary>
 public static class AlertThresholds

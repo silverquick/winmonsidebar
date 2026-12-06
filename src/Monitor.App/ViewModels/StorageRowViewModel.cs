@@ -117,7 +117,7 @@ public sealed class StorageRowViewModel : INotifyPropertyChanged
     public AlertLevel TemperatureAlertLevel { get => _temperatureAlertLevel; private set => SetProperty(ref _temperatureAlertLevel, value); }
 
     /// <summary>Busy 継続警告は発報中（<see cref="BusyAlertLevel"/> が None 以外）だが、現在の Busy% は発報閾値
-    /// （<see cref="AlertThresholds.DiskBusyCautionPercent"/>）を下回り、解除待ち（ヒステリシスで保持中）である。
+    /// （<see cref="DiskMediaThresholds.BusyCautionPercent"/>）を下回り、解除待ち（ヒステリシスで保持中）である。
     /// XAML 側は Busy バッジの枠を破線にし、Busy の数字を通常色に戻す（左端マーカーは警告色のまま）。
     /// bool なので、解除待ちに入るとき・出るときだけ通知する。</summary>
     public bool IsBusyAlertHolding { get => _isBusyAlertHolding; private set => SetProperty(ref _isBusyAlertHolding, value); }

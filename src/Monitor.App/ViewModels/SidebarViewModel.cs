@@ -25,6 +25,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
     private readonly AppSettings _settings;
     private readonly Action<AppSettings> _saveSettings;
     private readonly int _topProcessCount;
+    private readonly AlertThresholdSet _thresholds;
     private bool _disposed;
     private MetricSources _unavailableSources;
     private bool IsUnavailable(MetricSources source) => (_unavailableSources & source) != 0;
@@ -87,6 +88,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         _settings = settings;
         _saveSettings = saveSettings;
         _topProcessCount = Math.Max(1, settings.TopProcessCount);
+        _thresholds = hub.Thresholds;
 
         Processes = new ObservableCollection<ProcessRowViewModel>();
         StorageRows = new ObservableCollection<StorageRowViewModel>();
@@ -753,7 +755,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         CpuPulseSuppressed = NextPulseSuppressed(packageTemp is null, ref _cpuWasUnavailable);
 
         // 警告レベル（見出しアクセントバー用）は折りたたみ中も常時更新
-        CpuTemperatureAlertLevel = AlertEvaluator.CpuTemperature(packageTemp);
+        CpuTemperatureAlertLevel = AlertEvaluator.CpuTemperature(_thresholds, packageTemp);
         CpuAlertLevel = CpuTemperatureAlertLevel;
 
         // 要約テキスト（折りたたみ時表示）も常時更新
@@ -800,8 +802,8 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         GpuPulseSuppressed = NextPulseSuppressed(adapter.TemperatureC is null && adapter.HotspotTemperatureC is null, ref _gpuWasUnavailable);
 
         // 警告レベル（見出しアクセントバー用）は折りたたみ中も常時更新
-        AlertLevel gpuCoreLevel = AlertEvaluator.GpuCoreTemperature(adapter.TemperatureC);
-        AlertLevel gpuHotspotLevel = AlertEvaluator.GpuHotspotTemperature(adapter.HotspotTemperatureC);
+        AlertLevel gpuCoreLevel = AlertEvaluator.GpuCoreTemperature(_thresholds, adapter.TemperatureC);
+        AlertLevel gpuHotspotLevel = AlertEvaluator.GpuHotspotTemperature(_thresholds, adapter.HotspotTemperatureC);
         GpuTemperatureAlertLevel = MaxLevel(gpuCoreLevel, gpuHotspotLevel);
         GpuAlertLevel = GpuTemperatureAlertLevel;
 
@@ -852,7 +854,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         }
 
         // 警告レベル（見出しアクセントバー用）は折りたたみ中も常時更新
-        MemoryCommitAlertLevel = AlertEvaluator.MemoryCommit(memory.CommittedBytes, memory.CommitLimitBytes);
+        MemoryCommitAlertLevel = AlertEvaluator.MemoryCommit(_thresholds, memory.CommittedBytes, memory.CommitLimitBytes);
         MemoryAlertLevel = MemoryCommitAlertLevel;
 
         // 要約テキスト（折りたたみ時表示）も常時更新
@@ -1199,7 +1201,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
                 DiskDeviceSnapshot d = devices[i];
                 double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
                 if (temperature is not null) knownTemperatures++;
-                temperatureLevel = MaxLevel(temperatureLevel, AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd));
+                temperatureLevel = MaxLevel(temperatureLevel, AlertEvaluator.DiskTemperature(_thresholds, temperature, d.WarningTemperatureC, d.CriticalTemperatureC, _thresholds.ForDisk(d.BusType, d.IsSsd)));
                 if (IsBusyAlertHolding(d))
                 {
                     holdingLevel = MaxLevel(holdingLevel, d.BusyAlertLevel);
@@ -1222,7 +1224,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
                 }
                 else if (v.IsReady && v.TotalBytes > 0)
                 {
-                    volumeLevel = MaxLevel(volumeLevel, AlertEvaluator.DriveCapacity(v.UsedPercent, v.FreeBytes));
+                    volumeLevel = MaxLevel(volumeLevel, AlertEvaluator.DriveCapacity(_thresholds, v.UsedPercent, v.FreeBytes));
                 }
             }
         }
@@ -1326,7 +1328,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             DiskDeviceSnapshot d = devices[i];
             if (IsUnavailable(MetricSources.Disk)) continue;
             double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
-            level = MaxLevel(level, AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd));
+            level = MaxLevel(level, AlertEvaluator.DiskTemperature(_thresholds, temperature, d.WarningTemperatureC, d.CriticalTemperatureC, _thresholds.ForDisk(d.BusType, d.IsSsd)));
             level = MaxLevel(level, d.BusyAlertLevel);
             if (level == AlertLevel.Critical)
             {
@@ -1345,7 +1347,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             else if (v.IsReady && v.TotalBytes > 0)
             {
                 if (IsUnavailable(MetricSources.Volumes)) continue;
-                level = MaxLevel(level, AlertEvaluator.DriveCapacity(v.UsedPercent, v.FreeBytes));
+                level = MaxLevel(level, AlertEvaluator.DriveCapacity(_thresholds, v.UsedPercent, v.FreeBytes));
             }
 
             if (level == AlertLevel.Critical)
@@ -1375,7 +1377,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         double? temperature = d.TemperatureC ?? StorageTemperatureLookup.Find(thermal.StorageTemperatures, d.Model);
         string temperatureText = ByteFormatter.Temperature(temperature);
         double writeBytesPerSec = d.WriteBytesPerSec;
-        AlertLevel temperatureAlertLevel = AlertEvaluator.DiskTemperature(temperature, d.WarningTemperatureC, d.CriticalTemperatureC, d.IsSsd);
+        AlertLevel temperatureAlertLevel = AlertEvaluator.DiskTemperature(_thresholds, temperature, d.WarningTemperatureC, d.CriticalTemperatureC, _thresholds.ForDisk(d.BusType, d.IsSsd));
         AlertLevel busyAlertLevel = d.BusyAlertLevel;
         // 行の総合レベル（左端マーカー）は温度と Busy の高い方。Busy と温度のバッジはそれぞれのレベルだけを見る。
         AlertLevel alertLevel = MaxLevel(temperatureAlertLevel, busyAlertLevel);
@@ -1391,11 +1393,11 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             alertLevel, busyAlertLevel, temperatureAlertLevel, isBusyAlertHolding, temperature is not null);
     }
 
-    /// <summary>Busy 継続警告は発報中だが、現在の Busy% が発報閾値（注意の 95%）を下回り、解除待ち
-    /// （<see cref="AlertThresholds.DiskBusyRecoveryDuration"/> のヒステリシスで保持中）であるか。
+    /// <summary>Busy 継続警告は発報中だが、現在の Busy% が発報閾値（注意の Busy%。既定は 95%。媒体ごとに設定できる）を下回り、解除待ち
+    /// （解除の継続時間のヒステリシスで保持中）であるか。
     /// 「警告色なのに数字は 0%」と読めてしまうのを避けるため、表示を実線と破線で分けるのに使う。</summary>
-    internal static bool IsBusyAlertHolding(DiskDeviceSnapshot d) =>
-        d.BusyAlertLevel != AlertLevel.None && d.BusyPercent < AlertThresholds.DiskBusyCautionPercent;
+    internal bool IsBusyAlertHolding(DiskDeviceSnapshot d) =>
+        d.BusyAlertLevel != AlertLevel.None && d.BusyPercent < _thresholds.ForDisk(d.BusType, d.IsSsd).BusyCautionPercent;
 
     /// <summary>ボリューム行/ネットワーク行1件分の値を計算し、既存の行インスタンスへ直接反映する。列構成は共通なので
     /// <paramref name="kind"/>（Volume / Network）だけで振る舞いを切り替える。
@@ -1418,7 +1420,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
         string tooltipText = BuildVolumeTooltip(v);
         AlertLevel alertLevel = kind == StorageRowKind.Network
             ? (v.IsAuthFailed ? AlertLevel.None : AlertEvaluator.NetworkDriveDisconnected(v.IsReady))
-            : (hasCapacity ? AlertEvaluator.DriveCapacity(usedPercent, v.FreeBytes) : AlertLevel.None);
+            : (hasCapacity ? AlertEvaluator.DriveCapacity(_thresholds, usedPercent, v.FreeBytes) : AlertLevel.None);
 
         row.UpdateAsVolume(
             kind, driveLetterText, labelText, isReady, hasCapacity, usedPercent, usagePercentText, capacityText, tooltipText, alertLevel);
@@ -1680,7 +1682,7 @@ public sealed class SidebarViewModel : INotifyPropertyChanged, IDisposable
             ThermalFans = BuildSensorRows(thermal.Fans, _ => "—");
             return;
         }
-        ThermalAlertLevel = AlertEvaluator.CoolingFault(thermal.CpuPackageTemperatureC, thermal.MotherboardTemperatureC, thermal.Fans);
+        ThermalAlertLevel = AlertEvaluator.CoolingFault(_thresholds, thermal.CpuPackageTemperatureC, thermal.MotherboardTemperatureC, thermal.Fans);
 
         if (!thermal.IsElevated)
         {

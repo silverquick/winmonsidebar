@@ -58,7 +58,8 @@
 - 影響: TopProcessCount を大きくすると 1392px を溢れる。ユーザー設定が気づかないうちに消える。
 - 対応案: 値をクランプする。破損したファイルは `.bak` に退避する。
 
-### B-06 警告閾値を設定から変えられない
+### ~~B-06 警告閾値を設定から変えられない~~ ✅ 対応済み（2026-12-06）
+- 対応: `settings.json` の `AlertThresholds`（`AlertThresholdOverrides`。省略した項目は既定値）で、ドライブ空き容量・メモリのコミット・CPU/GPU 温度・マザーボード温度・ディスク温度の補い・ディスクの媒体（`Hdd` / `Ssd` / `Nvme`）ごとの温度の既定値と高 Busy 継続の閾値（注意・危険・解除の % と秒数）を上書きできる。起動時に 1 回だけ、既定値（`AlertThresholds` の定数）に重ねて読み取り専用の `AlertThresholdSet` に解決し（`AppSettings.ResolveAlertThresholds()` → `MetricsHubOptions.Thresholds`）、Hub の `DiskBusyAlertTracker` と `AlertSnapshotObserver`、`SidebarViewModel`（`MetricsHub.Thresholds` 経由）が使う。評価は `AlertEvaluator` の `AlertThresholdSet` を受けるオーバーロードで行い、評価のたびの辞書の引き直しと確保はない（`Evaluation_DoesNotAllocate`）。引数なしの従来のシグネチャは既定値で動く。検証は B-05 の作法に合わせ、数値でない値は無視して既定値、範囲外は範囲へ丸め、注意と危険が逆転した組は（組ごとに）既定値へ戻す。媒体は、バス種別が `NVMe` なら NVMe、SSD なら SSD、それ以外は HDD（既定値は 3 媒体で今までと同じ）。Busy% の分布のログ（B-28）の境界は設定を変えても動かさない。README の「設定とログ」（キーと既定値と範囲の表）と閾値表を更新した。実行中の変更は反映せず、再起動が要る。
 - 種別: 機能 / 規模: M
 - 根拠: `src/Monitor.Core/Alerts/AlertThresholds.cs:3-9`（コード自身が「未実装」と明記）、README:121-122・既知の制限、`docs/storage-sustained-busy-alert-design.md:101,275`。マザーボードの注意閾値は CPU と同じ値を暫定採用（`AlertThresholds.cs:52`）。
 - 対応案: `AppSettings` に閾値の上書き項目を追加する（未指定なら現行の定数を使う）。ディスクは媒体種別ごとの既定値も検討する。

@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Monitor.Core.Alerts;
 
 namespace Monitor.App.Settings;
 
@@ -69,6 +70,17 @@ public sealed class AppSettings
 
     /// <summary>表示しないセンサーの生の名前または LHM 識別子（大文字小文字を区別しない）。</summary>
     public List<string> HiddenSensors { get; set; } = new();
+
+    /// <summary>
+    /// 警告閾値の上書き（B-06）。省略した項目は既定値（<see cref="AlertThresholds"/>）。範囲外の値は範囲へ丸め、
+    /// 注意と危険が逆転した組は既定値へ戻す（<see cref="ResolveAlertThresholds"/>）。実行中の変更は反映せず、
+    /// 起動時に 1 回だけ読む。値の一覧は README の「設定とログ」を参照。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AlertThresholdOverrides? AlertThresholds { get; set; }
+
+    /// <summary>設定の上書きを既定値に重ねた、評価用の閾値を作る。起動時に 1 回呼ぶ。</summary>
+    public AlertThresholdSet ResolveAlertThresholds() => AlertThresholdSet.FromOverrides(AlertThresholds);
 
     /// <summary>
     /// 読み込んだ設定値を安全な範囲に正規化し、null コレクションを補う。

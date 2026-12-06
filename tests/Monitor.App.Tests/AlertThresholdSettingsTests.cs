@@ -1,0 +1,138 @@
+using System.Text.Json;
+using System.Windows.Threading;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Monitor.App.Settings;
+using Monitor.App.ViewModels;
+using Monitor.Core;
+using Monitor.Core.Alerts;
+using Monitor.Core.Models;
+
+namespace Monitor.App.Tests;
+
+/// <summary>B-06: settings.json の警告閾値の上書き。設定ファイルには書かず、JSON の文字列とメモリ上の設定だけを使う。</summary>
+[TestClass]
+public sealed class AlertThresholdSettingsTests
+{
+    private static AppSettings Read(string json)
+    {
+        AppSettings? settings = JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.AppSettings);
+        Assert.IsNotNull(settings);
+        settings.Normalize();
+        return settings;
+    }
+
+    [TestMethod]
+    public void NoAlertThresholdsKey_GivesTheDefaults_AndIsNotWrittenBack()
+    {
+        AppSettings settings = Read("{ \"TopProcessCount\": 4 }");
+        Assert.IsNull(settings.AlertThresholds);
+        Assert.AreSame(AlertThresholdSet.Default, settings.ResolveAlertThresholds());
+
+        string written = JsonSerializer.Serialize(settings, AppSettingsJsonContext.Default.AppSettings);
+        Assert.IsFalse(written.Contains("AlertThresholds", StringComparison.Ordinal), "指定が無ければ設定ファイルに書き出さない");
+    }
+
+    [TestMethod]
+    public void Json_OverridesAreReadAndResolved()
+    {
+        AppSettings settings = Read("""
+            {
+              "AlertThresholds": {
+                "CpuTemperature": { "Caution": 75, "Critical": 90 },
+                "Drive": { "FreeGbCaution": 64 },
+                "MotherboardTemperatureCaution": 70,
+                "Hdd": { "TemperatureCaution": 50, "BusyCautionPercent": 90, "BusyCautionSeconds": 20 },
+                "Nvme": { "TemperatureCritical": 85 }
+              }
+            }
+            """);
+        AlertThresholdSet t = settings.ResolveAlertThresholds();
+
+        Assert.AreEqual(75.0, t.CpuTempCautionC);
+        Assert.AreEqual(90.0, t.CpuTempCriticalC);
+        Assert.AreEqual(64.0, t.DriveFreeGbCaution);
+        Assert.AreEqual(90.0, t.DriveUsedPercentCaution);
+        Assert.AreEqual(70.0, t.MotherboardTempCautionC);
+        Assert.AreEqual(50.0, t.ForMedia(DiskMedia.Hdd).TemperatureCautionC);
+        Assert.AreEqual(65.0, t.ForMedia(DiskMedia.Hdd).TemperatureCriticalC);
+        Assert.AreEqual(90.0, t.ForMedia(DiskMedia.Hdd).BusyCautionPercent);
+        Assert.AreEqual(TimeSpan.FromSeconds(20), t.ForMedia(DiskMedia.Hdd).BusyCautionDuration);
+        Assert.AreEqual(85.0, t.ForMedia(DiskMedia.Nvme).TemperatureCriticalC);
+        Assert.AreEqual(70.0, t.ForMedia(DiskMedia.Nvme).TemperatureCautionC);
+        Assert.AreEqual(80.0, t.ForMedia(DiskMedia.Ssd).TemperatureCriticalC);
+    }
+
+    [TestMethod]
+    public void Json_InvalidValuesAreRoundedOrReverted_NotRejected()
+    {
+        AppSettings settings = Read("""
+            {
+              "TopProcessCount": 4,
+              "AlertThresholds": {
+                "CpuTemperature": { "Caution": 99, "Critical": 90 },
+                "MemoryCommitPercent": { "Caution": 120, "Critical": 500 },
+                "Hdd": { "BusyCautionSeconds": -3 }
+              }
+            }
+            """);
+        AlertThresholdSet t = settings.ResolveAlertThresholds();
+
+        Assert.AreEqual(4, settings.TopProcessCount, "不正な閾値でほかの設定を捨てない");
+        Assert.AreEqual(85.0, t.CpuTempCautionC, "逆転は既定値");
+        Assert.AreEqual(95.0, t.CpuTempCriticalC);
+        Assert.AreEqual(100.0, t.CommitPercentCaution, "範囲外は丸める");
+        Assert.AreEqual(100.0, t.CommitPercentCritical);
+        Assert.AreEqual(TimeSpan.FromSeconds(1), t.ForMedia(DiskMedia.Hdd).BusyCautionDuration);
+    }
+
+    [TestMethod]
+    public void RoundTrip_KeepsOnlyTheSpecifiedKeys()
+    {
+        var settings = new AppSettings
+        {
+            AlertThresholds = new AlertThresholdOverrides { CpuTemperature = new LevelOverride { Caution = 80 } },
+        };
+        string json = JsonSerializer.Serialize(settings, AppSettingsJsonContext.Default.AppSettings);
+        StringAssert.Contains(json, "\"Caution\": 80");
+        Assert.IsFalse(json.Contains("null", StringComparison.Ordinal), "未指定の項目は null を書かない");
+        Assert.AreEqual(80.0, Read(json).ResolveAlertThresholds().CpuTempCautionC);
+    }
+
+    [STATestMethod]
+    public void Hub_ExposesTheResolvedThresholds_AndTheViewModelUsesThem()
+    {
+        var settings = new AppSettings
+        {
+            AlertThresholds = new AlertThresholdOverrides
+            {
+                CpuTemperature = new LevelOverride { Caution = 50, Critical = 58 },
+                MemoryCommitPercent = new LevelOverride { Caution = 40 },
+            },
+        };
+        var hub = MetricsHub.CreateForTest(new MetricsHubOptions { Thresholds = settings.ResolveAlertThresholds() });
+        MetricsSnapshot snapshot = MetricsSnapshot.Empty with
+        {
+            Cpu = CpuSnapshot.Empty with { PackageTemperatureC = 55 },
+            Memory = MemorySnapshot.Empty with { CommittedBytes = 50, CommitLimitBytes = 100 },
+        };
+        hub.PublishSnapshotForTest(snapshot);
+
+        using var vm = new SidebarViewModel(hub, Dispatcher.CurrentDispatcher, settings, _ => { });
+        Assert.AreEqual(AlertLevel.Caution, vm.CpuAlertLevel, "上書きした注意温度 50°C を超えている（既定値なら 55°C は警告にならない）");
+        Assert.AreEqual(AlertLevel.Caution, vm.MemoryAlertLevel);
+
+        hub.PublishSnapshotForTest(snapshot with
+        {
+            Timestamp = snapshot.Timestamp.AddSeconds(1),
+            Cpu = CpuSnapshot.Empty with { PackageTemperatureC = 58 },
+        });
+        vm.ApplyLatestSnapshot();
+        Assert.AreEqual(AlertLevel.Critical, vm.CpuAlertLevel);
+
+        var defaultHub = MetricsHub.CreateForTest();
+        defaultHub.PublishSnapshotForTest(snapshot);
+        using var defaultVm = new SidebarViewModel(defaultHub, Dispatcher.CurrentDispatcher, new AppSettings(), _ => { });
+        Assert.AreEqual(AlertLevel.None, defaultVm.CpuAlertLevel);
+        Assert.AreEqual(AlertLevel.None, defaultVm.MemoryAlertLevel);
+    }
+}

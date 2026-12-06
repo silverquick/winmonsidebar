@@ -15,6 +15,7 @@ public sealed class DiskBusyAlertTracker
     public static readonly TimeSpan DefaultMaxSampleGap = TimeSpan.FromSeconds(3);
 
     private readonly TimeSpan _maxSampleGap;
+    private readonly AlertThresholdSet _thresholds;
     private readonly Dictionary<int, DiskBusyState> _states = new();
     private readonly HashSet<int> _activeDriveNumbersBuffer = new();
     private readonly List<int> _removedKeysBuffer = new();
@@ -32,10 +33,14 @@ public sealed class DiskBusyAlertTracker
 
     /// <param name="distributionLog">Busy% の分布の出力先（null なら採取しない）。</param>
     /// <param name="distributionInterval">分布を書き出す間隔（既定 1 時間。計測が進んだ時間で数える）。</param>
+    /// <param name="thresholds">警告の閾値（既定は <see cref="AlertThresholdSet.Default"/>）。媒体（HDD / SSD / NVMe）ごとに引く。
+    /// 分布の境界（85 / 95 / 99%）は設定で変えても動かさず、既定値のまま採取する（ログを期間や設定をまたいで比べるため）。</param>
     public DiskBusyAlertTracker(
-        TimeSpan? maxSampleGap = null, Action<string>? distributionLog = null, TimeSpan? distributionInterval = null)
+        TimeSpan? maxSampleGap = null, Action<string>? distributionLog = null, TimeSpan? distributionInterval = null,
+        AlertThresholdSet? thresholds = null)
     {
         _maxSampleGap = maxSampleGap ?? DefaultMaxSampleGap;
+        _thresholds = thresholds ?? AlertThresholdSet.Default;
         _distributionLog = distributionLog;
         _distributionInterval = distributionInterval ?? DefaultDistributionInterval;
     }
@@ -276,6 +281,7 @@ public sealed class DiskBusyAlertTracker
             elapsed = TimeSpan.Zero;
         }
 
+        DiskMediaThresholds media = _thresholds.ForDisk(device.BusType, device.IsSsd);
         if (!device.IsBusyMeasured)
         {
             // Busy% が欠測した秒は、解除の時間も分布も延長の回数も進めない（実測のないまま解除や延長を判断しない）。
@@ -310,19 +316,19 @@ public sealed class DiskBusyAlertTracker
         }
 
         // 継続時間の更新
-        if (busy >= AlertThresholds.DiskBusyCriticalPercent)
+        if (busy >= media.BusyCriticalPercent)
         {
             state.CautionDuration += elapsed;
             state.CriticalDuration += elapsed;
             state.RecoveryDuration = TimeSpan.Zero;
         }
-        else if (busy >= AlertThresholds.DiskBusyCautionPercent)
+        else if (busy >= media.BusyCautionPercent)
         {
             state.CautionDuration += elapsed;
             state.CriticalDuration = TimeSpan.Zero;
             state.RecoveryDuration = TimeSpan.Zero;
         }
-        else if (busy >= AlertThresholds.DiskBusyRecoveryPercent)
+        else if (busy >= media.BusyRecoveryPercent)
         {
             // 85%〜95%のヒステリシス帯:
             // 発報前なら継続時間をリセット、発報後なら現在レベルを維持
@@ -346,6 +352,7 @@ public sealed class DiskBusyAlertTracker
         }
 
         AlertLevel newLevel = AlertEvaluator.DiskSustainedBusy(
+            media,
             busy,
             state.CautionDuration,
             state.CriticalDuration,
